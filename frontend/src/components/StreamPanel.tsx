@@ -241,7 +241,7 @@ export function StreamPanel({ status, onLoad, onMixIn, onError, onStation, refCa
                     draggable={!!(t.added && t.track_id)}
                     onDragStart={(e) => {
                       if (t.track_id) {
-                        e.dataTransfer.setData("text/jevdj-track", String(t.track_id));
+                        e.dataTransfer.setData("text/nqdj-track", String(t.track_id));
                         e.dataTransfer.effectAllowed = "copy";
                       }
                     }}
@@ -296,7 +296,7 @@ export function StreamPanel({ status, onLoad, onMixIn, onError, onStation, refCa
                           <button
                             className="btn tiny go"
                             onClick={() => onMixIn(t.track_id!)}
-                            title="Smoothly mix this track in right now using Jev's BPM/key transition brain"
+                            title="Smoothly mix this track in right now using NQ DJ's BPM/key transition brain"
                           >
                             MIX ▶
                           </button>

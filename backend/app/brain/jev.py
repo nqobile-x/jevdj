@@ -1,8 +1,8 @@
-"""The only module that talks to Jev (TypeSafe System One).
+"""The only module that talks to the TypeSafe System One model (jev-latest) that powers NQ DJ.
 
 Every question asked, and every fallback taken, is logged to SQLite and pushed to the
 /events WebSocket so the AI panel can show it. Below the confidence threshold, or when
-Jev is unreachable, the rule-based logic in rules.py makes the call and is marked as such.
+NQ DJ is unreachable, the rule-based logic in rules.py makes the call and is marked as such.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Any
 from app.brain import rules
 from app.brain.cards import track_card, vocal_profile
 
-log = logging.getLogger("jevdj.jev")
+log = logging.getLogger("nqdj.jev")
 
 SMOOTHNESS_LEVELS = ["clashing", "noticeable but okay", "smooth", "seamless"]
 STYLE_CRITERIA = {
@@ -34,6 +34,8 @@ STYLE_CRITERIA = {
     "double_drop": "Double Drop: 16-bar festival peak-hour blend where both drops play together with complementary EQ (incoming sub-bass + outgoing mid/high hook) before handing over at bar 12.",
     "siren_spin": "Siren Spin: 2-bar high-energy sound-system reload. Riser + dub echo + quick spin-back on the outgoing, slamming the new track's drop on beat 1.",
     "stem_mashup": "Stem Mashup (Acapella + Instrumental): 16-bar live mashup that isolates the outgoing song's vocal hook (cutting its sub-bass & highs) and rides it over the incoming song's instrumental groove and bassline.",
+    "smart_fade": "Smart Fade: 16-bar beat-synced studio fade-in and fade-out. Incoming S-curves in with tucked bass, swaps bass cleanly on bar 8, then sweeps outgoing out through a 3/4-beat dub echo, reverb wash, high-pass sweep, and smooth level curve.",
+    "smart_transition": "Smart Transition + Auto Pitch: 16-bar adaptive hybrid mix. Automatically locks & glides pitch across both decks to bridge BPM gaps seamlessly, carves vocal/harmonic EQ pockets when vocals or keys overlap, swaps bass with a 2-beat tension lift on bar 8, and exits through a 3/4 dub-echo + wash tail.",
 }
 PHASE_CRITERIA = [
     "warm-up: relaxed, groovy, lower energy",
@@ -145,10 +147,10 @@ class JevBrain:
                         ids.append(sid)
                 return {"track": chosen, "source": "jev", "confidence": round(ans.confidence, 4),
                         "reason": rules.reason_line(current, chosen), "decision_ids": ids}
-            fallback_reason = f"Jev confidence {ans.confidence:.2f} < {self.threshold}"
+            fallback_reason = f"NQ DJ confidence {ans.confidence:.2f} < {self.threshold}"
         except Exception as exc:  # network, auth, schema: the music must not stop
-            log.warning("Jev next-track failed: %s", exc)
-            fallback_reason = f"Jev unavailable: {_short(exc)}"
+            log.warning("NQ DJ next-track failed: %s", exc)
+            fallback_reason = f"NQ DJ unavailable: {_short(exc)}"
 
         chosen = rules.pick_next(current, cands, phase, context.get("taste"))
         d = self._log({
@@ -163,7 +165,7 @@ class JevBrain:
     async def _rank_smoothness(
         self, current: dict, top: list[dict], probs: dict[str, float], set_id: int | None
     ) -> tuple[dict, int | None]:
-        """Jev Score on the top 3: how smooth will A -> B be? Highest expected score wins."""
+        """NQ DJ Score on the top 3: how smooth will A -> B be? Highest expected score wins."""
         question = "How smooth will the transition from A to B be?"
         questions = {
             f"t{t['id']}": {
@@ -176,7 +178,7 @@ class JevBrain:
         try:
             resp = await self._ask({"note": "DJ transition quality between two tracks"}, questions)
         except Exception as exc:
-            log.warning("Jev smoothness failed: %s", exc)
+            log.warning("NQ DJ smoothness failed: %s", exc)
             return top[0], None
         scored = []
         for t in top:
@@ -210,10 +212,15 @@ class JevBrain:
         learned: dict[str, dict[str, float]] | None = None,
         rng: Any = None,
     ) -> dict[str, Any]:
+        eff_mix = rules.resolve_mix_style(a, b, phase, mix_style)
+        eff_flair = rules.resolve_flair(a, b, phase, flair)
+        mix_label = f"auto ({eff_mix})" if mix_style == "auto" else mix_style
+        flair_label = f"auto ({eff_flair})" if flair == "auto" else flair
         bonus = {s: v["bonus"] for s, v in (learned or {}).items()}
         rule_style = rules.pick_style(a, b, phase, recent_styles, mix_style, flair, bonus, rng)
-        default = rules.plan_transition(a, b, rule_style, start_s=start_s, mix_style=mix_style, flair=flair, rng=rng)
-        # Jev chooses only among moves that suit this pair at this flair level (guards stay in rules).
+        default = rules.plan_transition(a, b, rule_style, start_s=start_s, mix_style=mix_style, flair=flair, rng=rng,
+                                        phase=phase)
+        # NQ DJ chooses only among moves that suit this pair at this flair level (guards stay in rules).
         allowed = {s: STYLE_CRITERIA[s] for s in rules.style_options(a, b, phase, mix_style, flair)}
         feedback = ", ".join(f"{s}: {int(v['up'])} liked / {int(v['down'])} disliked" for s, v in (learned or {}).items()) or "none yet"
         state = {
@@ -225,14 +232,14 @@ class JevBrain:
             "planned_mix_point": f"bar {default.out_bar} of the outgoing track",
             "outgoing_vocal_density_at_mix_point (0-1)": vocal_profile(a, default.out_bar, 8),
             "last_transition_styles": recent_styles or [],
-            "flair": flair,
+            "flair": flair_label,
             "listener_ratings_of_moves": feedback,
             "creative_brief": (
                 f"Mix like a world-class local & international resident DJ across any genre: vary the moves (never repeat "
                 f"the last 2 styles), use stem_mashup when the outgoing track has a strong vocal hook and the incoming "
                 f"track has a clean instrumental/groove intro in a compatible key, use log_drum_swap for amapiano/3-step/afro-house "
                 f"bassline handoffs, word_play when leaving a hip-hop/r&b/vocal hook, double_drop at peak energy when keys match, "
-                f"and keep the energy locked for the {phase} phase. Mix style: {mix_style}."
+                f"and keep the energy locked for the {phase} phase. Mix style: {mix_label}."
             ),
         }
         style_q = "Which transition style fits this mix best?"
@@ -263,13 +270,13 @@ class JevBrain:
             if sa.confidence >= self.threshold and sa.choice in allowed:
                 style, source, conf = sa.choice, "jev", round(sa.confidence, 4)
             else:
-                fallback = f"Jev confidence {sa.confidence:.2f} < {self.threshold}"
+                fallback = f"NQ DJ confidence {sa.confidence:.2f} < {self.threshold}"
         except Exception as exc:
-            log.warning("Jev transition failed: %s", exc)
-            fallback = f"Jev unavailable: {_short(exc)}"
+            log.warning("NQ DJ transition failed: %s", exc)
+            fallback = f"NQ DJ unavailable: {_short(exc)}"
 
         plan = rules.plan_transition(a, b, style, shift_vocals=shift, start_s=start_s, mix_style=mix_style,
-                                     flair=flair, rng=rng)
+                                     flair=flair, rng=rng, phase=phase)
         if source == "rules":
             d = self._log({
                 "set_id": set_id, "kind": "transition_style", "source": "rules", "question": style_q,
@@ -304,7 +311,7 @@ class JevBrain:
             phase = rules.next_phase(current_phase, played)
             d = self._log({
                 "set_id": set_id, "kind": "set_phase", "source": "rules", "question": question,
-                "options": rules.PHASES, "answer": phase, "reason": f"set arc rule (Jev unavailable: {_short(exc)})",
+                "options": rules.PHASES, "answer": phase, "reason": f"set arc rule (NQ DJ unavailable: {_short(exc)})",
             })
             return {"phase": phase, "source": "rules", "decision_ids": [d["id"]]}
 

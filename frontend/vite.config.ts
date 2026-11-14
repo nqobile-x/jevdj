@@ -1,7 +1,7 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
-const backend = process.env.JEVDJ_BACKEND ?? "http://127.0.0.1:8000";
+const backend = process.env.NQDJ_BACKEND ?? process.env.JEVDJ_BACKEND ?? "http://127.0.0.1:8000";
 
 export default defineConfig({
   plugins: [react()],

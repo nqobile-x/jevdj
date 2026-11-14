@@ -2,7 +2,7 @@
  * Master audio graph.
  *
  *   deck A ─┐
- *           ├─> musicBus (voice ducking) ─> master ─> safety limiter ─> analyser ─> speakers
+ *           ├─> musicBus (voice ducking) ─> master ─> safety limiter ─> analyser ─> monitor (volume) ─> speakers
  *   deck B ─┘                                  ^                          └─> recorder tap
  *   DJ voice ──────────────────────────────────┘
  *
@@ -12,12 +12,37 @@
 
 export const DUCK_DB = -8;
 
+/**
+ * SOUND profiles: tune the output for what you are listening on. They sit after the recorder tap,
+ * so recordings are always the untouched master. FLAT bypasses the tone stage completely
+ * (bit-for-bit the 32-bit float master: lossless sources stay lossless to the output device).
+ */
+export type SoundProfile = "flat" | "headphones" | "small" | "big" | "night";
+export const SOUND_PROFILES: { id: SoundProfile; label: string; tip: string }[] = [
+  { id: "flat", label: "FLAT", tip: "Lossless: no processing at all. Best on studio monitors, a DAC or a good hi-fi" },
+  { id: "headphones", label: "PHONES", tip: "Headphones / earbuds: a little sub warmth and air, as they roll off at both ends" },
+  { id: "small", label: "LAPTOP", tip: "Laptop, phone and small Bluetooth speakers: removes sub-bass they cannot play (cleaner, louder), adds warmth and presence" },
+  { id: "big", label: "BIG", tip: "PA, party speakers, car: deeper lows and crisp highs for big rooms" },
+  { id: "night", label: "NIGHT", tip: "Late night: softer bass and highs so it does not carry through walls" },
+];
+// [high-pass Hz, low shelf Hz, dB, mid peak Hz, dB, high shelf Hz, dB]
+const TONE: Record<Exclude<SoundProfile, "flat">, [number, number, number, number, number, number, number]> = {
+  headphones: [18, 85, 2.5, 3000, 0, 10000, 1.5],
+  small: [105, 230, 3, 2800, 2, 9000, 2.5],
+  big: [28, 70, 4, 400, -1, 9500, 2],
+  night: [35, 120, -5, 1200, 0, 8000, -2.5],
+};
+
 export class Engine {
   readonly ctx: BaseAudioContext; // AudioContext live, OfflineAudioContext for pre-listening
   readonly musicBus: GainNode;
   readonly master: GainNode;
   readonly limiter: DynamicsCompressorNode;
   readonly analyser: AnalyserNode;
+  /** Speaker volume. Sits after the recorder tap and the VU meter, so recordings stay at full level. */
+  readonly monitor: GainNode;
+  private tone: { hp: BiquadFilterNode; low: BiquadFilterNode; mid: BiquadFilterNode; high: BiquadFilterNode; guard: DynamicsCompressorNode } | null = null;
+  private sound: SoundProfile = "flat";
   readonly output: AudioNode;
   /** Shared reverb (decks send into it) for wash-outs. */
   readonly reverb: ConvolverNode;
@@ -33,7 +58,8 @@ export class Engine {
       threshold: -0.3, knee: 0, ratio: 20, attack: 0.001, release: 0.08,
     });
     this.analyser = new AnalyserNode(this.ctx, { fftSize: 2048, smoothingTimeConstant: 0.6 });
-    this.musicBus.connect(this.master).connect(this.limiter).connect(this.analyser).connect(this.ctx.destination);
+    this.monitor = new GainNode(this.ctx, { gain: 1 });
+    this.musicBus.connect(this.master).connect(this.limiter).connect(this.analyser).connect(this.monitor).connect(this.ctx.destination);
     this.output = this.analyser;
 
     this.reverb = new ConvolverNode(this.ctx, { buffer: impulse(this.ctx, 3.2, 2.2) });
@@ -64,6 +90,54 @@ export class Engine {
 
   get now(): number {
     return this.ctx.currentTime;
+  }
+
+  /** Output tuning for the device you are listening on (see SOUND_PROFILES). */
+  setSound(profile: SoundProfile): void {
+    if (profile === this.sound) return;
+    const ctx = this.ctx;
+    if (profile === "flat") {
+      if (this.tone) {
+        this.analyser.disconnect(this.tone.hp);
+        this.tone.guard.disconnect();
+      }
+      this.analyser.connect(this.monitor);
+      this.sound = "flat";
+      return;
+    }
+    if (!this.tone) {
+      // Built on first use. The guard catches the extra level an EQ boost can add (it is idle below -1 dBFS).
+      this.tone = {
+        hp: new BiquadFilterNode(ctx, { type: "highpass", frequency: 20, Q: 0.707 }),
+        low: new BiquadFilterNode(ctx, { type: "lowshelf", frequency: 100 }),
+        mid: new BiquadFilterNode(ctx, { type: "peaking", frequency: 2500, Q: 0.8 }),
+        high: new BiquadFilterNode(ctx, { type: "highshelf", frequency: 9000 }),
+        guard: new DynamicsCompressorNode(ctx, { threshold: -1, knee: 0, ratio: 20, attack: 0.001, release: 0.1 }),
+      };
+      this.tone.hp.connect(this.tone.low).connect(this.tone.mid).connect(this.tone.high).connect(this.tone.guard);
+    }
+    const [hp, lowF, lowG, midF, midG, highF, highG] = TONE[profile];
+    const t = this.now;
+    const set = (p: AudioParam, v: number) => p.setTargetAtTime(v, t, 0.03);
+    set(this.tone.hp.frequency, hp);
+    set(this.tone.low.frequency, lowF);
+    set(this.tone.low.gain, lowG);
+    set(this.tone.mid.frequency, midF);
+    set(this.tone.mid.gain, midG);
+    set(this.tone.high.frequency, highF);
+    set(this.tone.high.gain, highG);
+    if (this.sound === "flat") {
+      this.analyser.disconnect(this.monitor);
+      this.analyser.connect(this.tone.hp);
+      this.tone.guard.connect(this.monitor);
+    }
+    this.sound = profile;
+  }
+
+  /** Speaker volume 0..1 (squared, so the slider feels even). */
+  setVolume(v: number): void {
+    const x = Math.min(1, Math.max(0, v));
+    this.monitor.gain.setTargetAtTime(x * x, this.now, 0.015);
   }
 
   /** Drop the music by DUCK_DB for `seconds`, starting at `at` (context time). */

@@ -1,20 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, connectEvents } from "./api";
+import { api, connectEvents, type CommandResult } from "./api";
 import { AutoDJ } from "./audio/autodj";
 import { BeatLock } from "./audio/beatlock";
 import { Deck } from "./audio/deck";
-import { Engine } from "./audio/engine";
+import { Engine, type SoundProfile } from "./audio/engine";
 import { MixRecorder } from "./audio/recorder";
 import { SOUND_PADS, Soundboard } from "./audio/soundboard";
 import { AIPanel } from "./components/AIPanel";
 import { DeckView } from "./components/DeckView";
+import { HelpOverlay } from "./components/HelpOverlay";
 import { Library, type LibraryTab } from "./components/Library";
 import { Mascot, type MascotMood } from "./components/Mascot";
 import { Mixer } from "./components/Mixer";
+import { NameModal } from "./components/NameModal";
 import { Splitter } from "./components/Splitter";
 import { TopBar } from "./components/TopBar";
+import { loadPrefs, savePrefs } from "./prefs";
 import { useStore } from "./store";
-import type { Decision, DeckId, Health, OrderShape, OrderStatus, Phase, RadioStatus, ServerEvent, TrackSummary } from "./types";
+import type { Decision, DeckId, Health, OrderShape, OrderStatus, Phase, RadioStatus, SamplerMode, ServerEvent, TrackSummary } from "./types";
 
 const AMBER = "#ffb000";
 const CYAN = "#00e5ff";
@@ -26,12 +29,23 @@ function createRig() {
   const decks: Record<DeckId, Deck> = { A: new Deck("A", engine), B: new Deck("B", engine) };
   const soundboard = new Soundboard(engine, decks);
   const auto = new AutoDJ(engine, decks, soundboard);
+  const prefs = loadPrefs();
+  auto.setVoice(prefs.voice);
+  if (prefs.voice && prefs.fm) auto.setFm(true);
+  engine.setVolume(prefs.volume);
+  engine.setSound(prefs.sound);
   const recorder = new MixRecorder(engine);
   const lock = new BeatLock(engine, decks);
   // The live (outgoing) deck leads; the other one follows its kicks.
   lock.leader = () => auto.store.get().live ?? (decks.A.playing && !decks.B.playing ? "A" : decks.B.playing && !decks.A.playing ? "B" : "A");
+  window.setInterval(() => {
+    const autoSt = auto.store.get();
+    const mixing = autoSt.status === "mixing" || autoSt.manualMix;
+    Deck.syncAutoStems(decks.A, decks.B, mixing);
+    Deck.syncAutoPitchDecks(decks.A, decks.B, autoSt.live, mixing);
+  }, 250);
   const rig = { engine, decks, auto, recorder, lock, soundboard };
-  if (import.meta.env.DEV) (window as unknown as { __jevdj: typeof rig }).__jevdj = rig; // dev-only test hook
+  if (import.meta.env.DEV) (window as unknown as { __nqdj: typeof rig }).__nqdj = rig; // dev-only test hook
   return rig;
 }
 
@@ -51,7 +65,17 @@ export default function App() {
   const [crossfader, setCrossfader] = useState(0.5);
   const [rec, setRec] = useState({ on: false, s: 0, bytes: 0 });
   const [toast, setToast] = useState<string | null>(null);
-  const [autoMatch, setAutoMatch] = useState(true);
+  const saved = useMemo(loadPrefs, []);
+  const [autoMatch, setAutoMatch] = useState(saved.autoMatch);
+  const [volume, setVolume] = useState(saved.volume);
+  const [sound, setSound] = useState<SoundProfile>(saved.sound);
+  const [help, setHelp] = useState(false);
+  const [playedTick, setPlayedTick] = useState(0);
+  const [listener, setListener] = useState("");
+  const [askName, setAskName] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [talking, setTalking] = useState(false);
+  const toggleAutoRef = useRef<() => void>(() => undefined);
   const [upload, setUpload] = useState<number | null>(null);
   const [broken, setBroken] = useState<{ title: string; error: string }[]>([]);
   const [sourceStatus, setSourceStatus] = useState<Record<string, { stage: string; error?: string; track_id?: number; title?: string }>>({});
@@ -85,9 +109,13 @@ export default function App() {
     api.health().then((h) => {
       setHealth(h);
       setPhase(h.phase);
-    }).catch(() => notify("Backend not reachable on :8000 - start it with uvicorn"));
+      auto.applyServerSettings(h); // the server remembers MIX and FLAIR across reloads
+      setListener(h.listener ?? "");
+      if (h.needs_name) setAskName(true); // first run on this machine: NQ DJ asks who is listening
+    }).catch(() => notify("NQ DJ backend not reachable - start it (see README) or use the desktop app"));
     api.decisions().then(setDecisions).catch(() => undefined);
     api.order().then(setOrder).catch(() => undefined);
+    void soundboard.syncLearning();
     return connectEvents((e: ServerEvent) => {
       switch (e.type) {
         case "decision":
@@ -108,8 +136,17 @@ export default function App() {
           if (!e.quiet) notify(e.error ? `Scan failed: ${e.error}` : `Scan done: ${e.analysed ?? 0} analysed, ${e.failed ?? 0} failed`);
           break;
         case "phase":
+          setPhase(e.phase);
+          break;
         case "set_started":
           setPhase(e.phase);
+          setPlayedTick((n) => n + 1);
+          break;
+        case "played":
+          setPlayedTick((n) => n + 1);
+          break;
+        case "profile":
+          setListener(e.name);
           break;
         case "hello":
           setPhase(e.phase);
@@ -141,9 +178,35 @@ export default function App() {
         case "library_change":
           if (e.added.length) notify(`New music found: ${e.added.slice(0, 3).join(", ")}${e.added.length > 3 ? ` +${e.added.length - 3} more` : ""}`);
           break;
+        case "mix_style":
+          auto.applyServerSettings({ mix_style: e.mix_style });
+          break;
+        case "flair":
+          auto.applyServerSettings({ flair: e.flair });
+          break;
       }
     }, setWsUp);
-  }, [loadLibrary, notify]);
+  }, [loadLibrary, notify, auto, soundboard]);
+
+  // Speaker volume + remembered preferences.
+  useEffect(() => {
+    engine.setVolume(volume);
+  }, [engine, volume]);
+  useEffect(() => {
+    savePrefs({ voice: autoState.voiceOn, autoMatch, volume, fm: autoState.fm, sound });
+  }, [autoState.voiceOn, autoState.fm, autoMatch, volume, sound]);
+  useEffect(() => {
+    engine.setSound(sound);
+  }, [engine, sound]);
+
+  // The avatar talks for about as long as the line takes to say.
+  useEffect(() => {
+    const line = autoState.lastVoice;
+    if (!line) return;
+    setTalking(true);
+    const id = window.setTimeout(() => setTalking(false), 1500 + line.text.split(/\s+/).length * 380);
+    return () => clearTimeout(id);
+  }, [autoState.lastVoice]);
 
   // Equal-power crossfader.
   useEffect(() => {
@@ -159,26 +222,51 @@ export default function App() {
     return () => clearInterval(id);
   }, [rec.on, recorder]);
 
-  // Keyboard: space = play/pause live deck, Q/W = cue A/B, 1..9 = Soundboard & Smart Chunks.
+  // Keyboard: space = play/pause live deck, Q/W = cue A/B, 1..9 = Soundboard & Smart Chunks,
+  // Shift+A = AUTO, M = mix now, N = pick another, ? = shortcut list.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement).tagName === "INPUT" || (e.target as HTMLElement).tagName === "SELECT") return;
+      const el = e.target as HTMLElement;
+      if (["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName) || el.isContentEditable) return;
+      if (e.key === "Escape") return setHelp(false);
+      if (e.ctrlKey || e.metaKey || e.altKey) return; // leave browser / OS shortcuts alone
+      if (e.key === "?") {
+        e.preventDefault();
+        return setHelp((v) => !v);
+      }
       if (e.code === "Space") {
         e.preventDefault();
         void engine.resume();
-        (decks[autoState.live ?? "A"]).toggle();
+        // The deck that is actually live: AUTO's deck, else whichever one is playing.
+        const live = auto.store.get().live;
+        const deck = live ? decks[live] : decks.B.playing && !decks.A.playing ? decks.B : decks.A;
+        deck.toggle();
+        return;
       }
-      if (e.key === "q") decks.A.cue();
-      if (e.key === "w") decks.B.cue();
-      const pad = SOUND_PADS.find((p) => p.key === e.key);
-      if (pad && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        soundboard.trigger(pad.id, "user");
+      const k = e.key.toLowerCase();
+      if (e.shiftKey) {
+        if (k === "a") {
+          e.preventDefault();
+          toggleAutoRef.current();
+        }
+        return;
+      }
+      if (e.repeat) return;
+      if (k === "q") decks.A.cue();
+      else if (k === "w") decks.B.cue();
+      else if (k === "m") void auto.mixNow();
+      else if (k === "n") void auto.veto("pick_another");
+      else {
+        const pad = SOUND_PADS.find((p) => p.key === e.key);
+        if (pad) {
+          e.preventDefault();
+          soundboard.trigger(pad.id, "user");
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [engine, decks, autoState.live, soundboard]);
+  }, [engine, decks, auto, soundboard]);
 
   /** AUDIUS / YOUTUBE tab open = AUTO mixes from that search; LIBRARY tab = your own music. */
   const setStation = async (query: string | null, genre: string | null, source: "audius" | "stream" = "audius") => {
@@ -207,14 +295,15 @@ export default function App() {
   };
 
   /** SMART ORDER on/off or a new shape: arrange the set from the live track, then re-pick NEXT. */
-  const setSmartOrder = async (active: boolean, shape?: OrderShape) => {
+  const setSmartOrder = async (active: boolean, shape?: OrderShape, pinNextId?: number) => {
     try {
       const live = autoState.live ? decks[autoState.live].track : null;
-      const st = await api.setOrder(active, shape ?? null, live?.id ?? null);
+      const st = await api.setOrder(active, shape ?? null, live?.id ?? null, pinNextId ?? null);
       setOrder(st);
+      const arcLabel = st.shape === "auto" ? `AUTO (${st.resolved_shape ?? "journey"})` : st.shape;
       notify(active
-        ? `SMART ORDER: ${st.items.length} tracks on the ${st.shape} arc${st.smooth_pct !== null ? `, ${st.smooth_pct}% smooth mixes` : ""}`
-        : "SMART ORDER off - Jev picks track by track");
+        ? `SMART ORDER: ${st.items.length} tracks on the ${arcLabel} arc${st.smooth_pct !== null ? `, ${st.smooth_pct}% smooth mixes` : ""}`
+        : "SMART ORDER off - NQ DJ picks track by track");
       if (autoState.enabled) void auto.replan();
     } catch (e) {
       notify((e as Error).message);
@@ -271,6 +360,89 @@ export default function App() {
       await auto.enable();
     }
   };
+  toggleAutoRef.current = () => void toggleAuto();
+
+  /** Voice mode: NQ DJ works out what was asked (typed or spoken), answers on the mic, and it happens. */
+  const runCommand = async (text: string): Promise<CommandResult> => {
+    await engine.resume();
+    const st = auto.store.get();
+    const deck = st.live ? decks[st.live] : decks.A.playing ? decks.A : decks.B.playing ? decks.B : null;
+    const r = await api.command(text, deck?.track?.id ?? null);
+    // Act first, talk second: the request takes effect now, the spoken answer follows when its
+    // audio is ready (or straight away through the browser's own voice if the voice API is down).
+    void api.say(r.reply.text).then((line) => auto.say(line)).catch(() => auto.say(r.reply));
+    const needsAuto = () => {
+      if (!st.enabled) notify("AUTO is off - say \"auto on\" or press AUTO first");
+      return st.enabled;
+    };
+    switch (r.action) {
+      case "mix_now": if (needsAuto()) void auto.mixNow(); break;
+      case "pick_another": if (needsAuto()) void auto.veto("pick_another"); break;
+      case "switch": if (needsAuto()) void auto.switchItUp(); break;
+      case "pause": for (const d of [decks.A, decks.B]) if (d.playing) d.pause(); break;
+      case "play": {
+        const d = deck ?? (decks.A.track ? decks.A : decks.B.track ? decks.B : null);
+        if (d && !d.playing) d.play();
+        else if (!d) await toggleAuto();
+        break;
+      }
+      case "auto_on": if (!st.enabled) await toggleAuto(); break;
+      case "auto_off": if (st.enabled) auto.disable(); break;
+      case "fm_on": auto.setFm(true); break;
+      case "fm_off": auto.setFm(false); break;
+      case "voice_on": auto.setVoice(true); break;
+      case "voice_off": auto.setVoice(false); break;
+      case "volume": setVolume((v) => Math.min(1, Math.max(0, r.level ?? v + (r.delta ?? 0)))); break;
+      case "vibe": if (r.vibe) void auto.setVibe(r.vibe); break;
+      case "adlib": soundboard.trigger("song_adlib", "user", "voice command ad-lib"); break;
+      case "auto_sampler":
+        soundboard.setSamplerMode((r.mode as SamplerMode) ?? "auto");
+        soundboard.setAuto(true);
+        notify(`SMART AUTO SAMPLER: ${((r.mode as SamplerMode) ?? "auto").toUpperCase()}`);
+        break;
+      case "auto_sampler_off":
+        soundboard.setAuto(false);
+        notify("AUTO SAMPLER OFF");
+        break;
+      case "sample_now":
+        if (r.mode) soundboard.setSamplerMode(r.mode);
+        void soundboard.sampleSong(undefined, "user");
+        break;
+      case "mix_style":
+        if (r.mix_style) void auto.setMixStyle(r.mix_style);
+        break;
+      case "train_sampler":
+        void api.trainSampler().then((res) => {
+          soundboard.applyLearned(res.sampler, res.bank);
+          notify(`SAMPLER TRAINED (${res.bank.length} HOOKS)`);
+        }).catch(() => undefined);
+        break;
+      case "smart_fade": void auto.smartFadeNow(); break;
+      case "fade_out": auto.smartFadeOutActive(4); break;
+      case "smart_transition": void auto.smartTransitionNow(); break;
+      case "auto_pitch": {
+        const leader = st.live ? decks[st.live] : decks.A.playing ? decks.A : decks.B.playing ? decks.B : decks.A;
+        const follower = leader === decks.A ? decks.B : decks.A;
+        leader.setAutoPitch(true);
+        follower.setAutoPitch(true, leader);
+        notify("SMART AUTO PITCH ON");
+        break;
+      }
+      case "smart_order": void setSmartOrder(true, (r.shape as OrderShape) ?? "auto"); break;
+      case "smart_order_off": void setSmartOrder(false); break;
+      case "play_track": if (r.track_id) mixIn(r.track_id); break;
+      case "set_name": if (r.name) setListener(r.name); break;
+    }
+    return r;
+  };
+
+  const saveName = async (name: string) => {
+    await engine.resume();
+    const p = await api.setProfile(name);
+    setListener(p.name);
+    setAskName(false);
+    void auto.say(p.reply);
+  };
 
   const toggleRec = async () => {
     await engine.resume();
@@ -281,7 +453,7 @@ export default function App() {
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
         link.href = url;
-        link.download = `jevdj-mix-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.wav`;
+        link.download = `nqdj-mix-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.wav`;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 10000);
       }
@@ -297,10 +469,17 @@ export default function App() {
   const plan = autoState.plan;
   const liveId = autoState.live;
   const mood: MascotMood =
-    autoState.lastVoice && autoState.status !== "off" && speakingRecently(autoState.lastVoice.text) ? "talking"
+    listening ? "listening"
+      : talking ? "talking"
       : autoState.status === "mixing" ? "mixing"
       : autoState.status === "choosing" || autoState.status === "loading" ? "thinking"
       : a.playing || b.playing ? "idle" : "sleep";
+
+  // Window / taskbar title follows the music.
+  const titleText = liveTrack ? `${liveTrack.artist ? `${liveTrack.artist} - ` : ""}${liveTrack.title} · NQ DJ` : "NQ DJ";
+  useEffect(() => {
+    document.title = titleText;
+  }, [titleText]);
 
   return (
     <div className="app" ref={appRef} onPointerDown={() => void engine.resume().then(() => lock.start()).catch(() => undefined)}>
@@ -314,6 +493,9 @@ export default function App() {
         mixStyle={autoState.mixStyle} onMixStyle={(m) => void auto.setMixStyle(m)}
         autoMatch={autoMatch} onAutoMatch={() => setAutoMatch((v) => !v)}
         flair={autoState.flair} onFlair={(f) => void auto.setFlair(f)}
+        volume={volume} onVolume={setVolume} onHelp={() => setHelp(true)}
+        fm={autoState.fm} onFm={() => auto.setFm(!autoState.fm)}
+        sound={sound} onSound={setSound}
       />
 
       <div className="decks">
@@ -324,7 +506,8 @@ export default function App() {
           onDropTrack={(d, id) => void loadToDeck(d, id)}
           autoMatch={autoMatch}
         />
-        <Mascot mood={mood} bpm={masterBpm} line={autoState.lastVoice?.text ?? null} crossfader={autoState.live === "B" ? 1 : autoState.live === "A" ? 0 : crossfader} />
+        <Mascot mood={mood} bpm={masterBpm} line={autoState.lastVoice?.text ?? null} crossfader={autoState.live === "B" ? 1 : autoState.live === "A" ? 0 : crossfader}
+          analyser={engine.analyser} onAir={autoState.fm} name={listener} />
         <DeckView
           deck={decks.B} other={decks.A} color={CYAN} live={liveId === "B"}
           mixOut={liveId === "B" ? plan?.mix_out_s ?? null : null}
@@ -340,13 +523,24 @@ export default function App() {
         lock={lock.store}
         soundboard={soundboard}
         canManualMix={!autoState.enabled && !autoState.manualMix && a.playing !== b.playing && !!a.track && !!b.track}
-        onManualMix={(s) => void auto.manualMix(s).then((used) => {
-          if (used && s === "auto") notify(`Jev picked ${used.replace("_", " ").toUpperCase()} for this mix`);
-        })}
+        canFadeOut={a.playing || b.playing}
+        onManualMix={(s) => {
+          if (s === "fade_out") {
+            auto.smartFadeOutActive(4);
+            return;
+          }
+          if (s === "smart_fade") {
+            void auto.smartFadeNow();
+            return;
+          }
+          void auto.manualMix(s).then((used) => {
+            if (used && s === "auto") notify(`NQ DJ picked ${used.replace("_", " ").toUpperCase()} for this mix`);
+          });
+        }}
       />
 
       <Splitter
-        axis="y" cssVar="--bottom-h" storageKey="jevdj.bottomH" target={() => appRef.current}
+        axis="y" cssVar="--bottom-h" storageKey="nqdj.bottomH" target={() => appRef.current}
         compute={(e, el) => el.getBoundingClientRect().bottom - e.clientY - 4}
         min={120} max={() => window.innerHeight - 200}
       />
@@ -362,6 +556,7 @@ export default function App() {
           onScan={(force) => api.scan(force).catch((e) => notify(e.message))}
           onLoad={loadIdle}
           onMixIn={mixIn}
+          onSampleSong={(id) => void soundboard.sampleSong(id, "user")}
           onAddFiles={(f) => void addFiles(f)}
           onOpenFolder={() => void api.openFolder().catch((e) => notify(e.message))}
           upload={upload}
@@ -371,31 +566,29 @@ export default function App() {
           onTab={(t) => void onLibraryTab(t)}
           onStation={(q, g, src) => void setStation(q, g, src)}
           order={order}
-          onOrder={(on, s) => void setSmartOrder(on, s)}
+          onOrder={(on, s, pin) => void setSmartOrder(on, s, pin)}
         />
         <Splitter
-          axis="x" cssVar="--lib-w" storageKey="jevdj.libW" target={() => bottomRef.current}
+          axis="x" cssVar="--lib-w" storageKey="nqdj.libW" target={() => bottomRef.current}
           compute={(e, el) => e.clientX - el.getBoundingClientRect().left - 3}
           min={320} max={() => (bottomRef.current?.getBoundingClientRect().width ?? 1200) - 300}
         />
         <AIPanel
-          auto={autoState} decisions={decisions}
+          auto={autoState} decisions={decisions} soundboard={soundboard}
           onVeto={() => void auto.veto("veto")}
           onPickAnother={() => void auto.veto("pick_another")}
           onMixNow={() => void auto.mixNow()}
           onSwitch={() => void auto.switchItUp()}
           radio={radio}
           onRate={(v) => void auto.rate(v)}
+          playedTick={playedTick}
+          onCommand={runCommand} canTranscribe={!!health?.voice?.stt} listener={listener}
+          onRename={() => setAskName(true)} onListening={setListening}
         />
       </div>
+      {help && <HelpOverlay onClose={() => setHelp(false)} />}
+      {askName && <NameModal current={listener} onSave={saveName} onClose={() => setAskName(false)} />}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
-}
-
-// The mascot "talks" for a few seconds after a voice line is triggered.
-const spokenAt = new Map<string, number>();
-function speakingRecently(text: string): boolean {
-  if (!spokenAt.has(text)) spokenAt.set(text, Date.now());
-  return Date.now() - (spokenAt.get(text) ?? 0) < 9000;
 }

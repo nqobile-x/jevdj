@@ -1,5 +1,5 @@
 /**
- * Pre-listen: Jev hears the mix before you do.
+ * Pre-listen: NQ DJ hears the mix before you do.
  *
  * The planned transition is rendered offline (faster than real time) with the SAME engine code as
  * the live mix, with the outgoing deck on the left channel and the incoming deck on the right.

@@ -11,7 +11,8 @@ import type { Engine } from "./engine";
 export const STYLE_BARS: Record<TransitionStyle, number> = {
   long_blend: 32, quick_cut: 4, filter_fade: 16, echo_out: 8, wash_out: 8, brake: 2, loop_roll: 4,
   chop: 8, tease: 8, rewind: 2,
-  log_drum_swap: 16, word_play: 8, double_drop: 16, siren_spin: 2, stem_mashup: 16,
+  log_drum_swap: 16, word_play: 8, double_drop: 16, siren_spin: 2, stem_mashup: 16, smart_fade: 16,
+  smart_transition: 16,
 };
 
 export interface ScheduledTransition {
@@ -57,7 +58,10 @@ export function bpmRatio(outBpm: number, inBpm: number): number {
 export function syncRate(out: Deck, inc: Deck): number {
   if (!out.track || !inc.track) return 1;
   const r = bpmRatio(out.bpm, inc.track.bpm);
-  return Math.abs(r - 1) <= 0.085 ? r : 1; // small headroom for bridged tempos
+  const d = Math.abs(r - 1);
+  if (d <= 0.16) return r;
+  if (d <= 0.24) return Math.min(1.16, Math.max(0.84, r));
+  return 1;
 }
 
 export function scheduleTransition(
@@ -346,15 +350,136 @@ export function scheduleTransition(
       o.mix.linearRampToValueAtTime(0, at(bars));
       break;
     }
+
+    case "smart_fade": {
+      const half = bars / 2;
+      const tailPeak = at(Math.max(half + 0.5, bars - 1));
+      const bassSwapStart = Math.max(at(0), at(half) - bar / 2);
+
+      // Bars 0..half: S-curve incoming mix, carved bass, warm highs
+      i.mix.setValueAtTime(0, at(0));
+      i.mix.linearRampToValueAtTime(0.45, at(half * 0.4));
+      i.mix.linearRampToValueAtTime(0.92, at(half * 0.85));
+      i.mix.linearRampToValueAtTime(1, at(half));
+      i.low.setValueAtTime(KILL_DB, at(0));
+      i.high.setValueAtTime(-4, at(0));
+      i.high.linearRampToValueAtTime(0, at(half));
+
+      // Outgoing pre-handoff high-pass + bass swap at bar half
+      o.hp.setValueAtTime(10, at(0));
+      o.hp.exponentialRampToValueAtTime(380, at(half));
+      o.low.setValueAtTime(0, bassSwapStart);
+      o.low.linearRampToValueAtTime(KILL_DB, at(half));
+      i.low.setValueAtTime(KILL_DB, bassSwapStart);
+      i.low.linearRampToValueAtTime(1.2, at(half));
+      i.low.linearRampToValueAtTime(0, at(Math.min(bars, half + 2)));
+
+      // Bars half..bars: outgoing tempo-synced echo + wash tail dissolve
+      out.echoDelay.delayTime.setValueAtTime(Math.min(3.9, (bar / 4) * 0.75), at(half));
+      o.send.setValueAtTime(0, at(half));
+      o.send.linearRampToValueAtTime(0.68, tailPeak);
+      o.send.linearRampToValueAtTime(0, at(bars));
+      o.fb.setValueAtTime(0.48, at(half));
+      o.fb.linearRampToValueAtTime(0, at(bars));
+      o.rev.setValueAtTime(0, at(half));
+      o.rev.linearRampToValueAtTime(0.55, tailPeak);
+      o.rev.linearRampToValueAtTime(0, at(bars));
+      o.hp.exponentialRampToValueAtTime(1900, at(bars));
+      o.high.setValueAtTime(0, at(half));
+      o.high.linearRampToValueAtTime(-10, at(bars));
+      o.mix.setValueAtTime(1, at(half));
+      o.mix.linearRampToValueAtTime(0.58, at(half + (bars - half) * 0.5));
+      o.mix.linearRampToValueAtTime(0, at(bars));
+      break;
+    }
+
+    case "smart_transition": {
+      const half = Math.max(6, bars / 2);
+      const outVox = out.vocalDensityNow() >= 0.48;
+      const inBars = inc.track?.vocal_bars;
+      const inBarIdx = inBars?.length
+        ? Math.max(0, Math.min(inBars.length - 1, Math.floor((mixInPos - (inc.track!.first_downbeat || 0)) / Math.max(0.1, 4 * inc.beatPeriod))))
+        : -1;
+      const inVox = inBarIdx >= 0 ? (inBars![inBarIdx] ?? 0.3) >= 0.48 : false;
+      const dualVox = outVox && inVox;
+
+      // Bars 0..4: 2-beat incoming tease at bar 2, incoming mix 0 -> 0.85 with carved bass, warm highs
+      inc.scheduleSlice(at(2), mixInPos, 2 * inc.beatPeriod);
+      i.mix.setValueAtTime(0, at(0));
+      i.mix.linearRampToValueAtTime(0.85, at(4));
+      i.low.setValueAtTime(KILL_DB, at(0));
+      i.high.setValueAtTime(-4, at(0));
+      i.high.linearRampToValueAtTime(0, at(4));
+
+      // Bars 4..half: sweep o.hp 10 -> 340 Hz and o.high 0 -> -6 dB to carve vocal/harmonic pocket
+      o.hp.setValueAtTime(10, at(4));
+      o.hp.exponentialRampToValueAtTime(340, at(half));
+      o.high.setValueAtTime(0, at(4));
+      o.high.linearRampToValueAtTime(dualVox ? -7.5 : -6, at(half));
+      o.mix.setValueAtTime(1, at(4));
+      o.mix.linearRampToValueAtTime(dualVox ? 0.82 : 0.9, at(half));
+
+      // Bar half: 2-bar riser build, cut o.low over final 2 beats before half, slam i.low -> 1.6 -> 0 dB
+      engine.riser(at(half - 2), 2 * bar, 0.15);
+      const cutStart = Math.max(at(4), at(half) - bar / 2);
+      o.low.setValueAtTime(0, cutStart);
+      o.low.linearRampToValueAtTime(KILL_DB, at(half));
+      i.low.setValueAtTime(KILL_DB, cutStart);
+      i.low.linearRampToValueAtTime(1.6, at(half));
+      i.low.linearRampToValueAtTime(0, at(Math.min(bars, half + 2)));
+      i.mix.setValueAtTime(0.85, at(half) - bar / 4);
+      i.mix.linearRampToValueAtTime(1, at(half));
+
+      // Bars half..bars: 3/4 dub-echo + wash tail dissolve
+      const peak = at(Math.max(half + 1, bars - 1.5));
+      out.echoDelay.delayTime.setValueAtTime(Math.min(3.9, (bar / 4) * 0.75), at(half));
+      o.send.setValueAtTime(0, at(half));
+      o.send.linearRampToValueAtTime(0.65, peak);
+      o.send.linearRampToValueAtTime(0, at(bars));
+      o.fb.setValueAtTime(0.45, at(half));
+      o.fb.linearRampToValueAtTime(0, at(bars));
+      o.rev.setValueAtTime(0, at(half));
+      o.rev.linearRampToValueAtTime(0.5, peak);
+      o.rev.linearRampToValueAtTime(0, at(bars));
+      o.hp.exponentialRampToValueAtTime(1850, at(bars));
+      o.mix.setValueAtTime(dualVox ? 0.82 : 0.9, at(half));
+      o.mix.linearRampToValueAtTime(0.5, at(half + (bars - half) * 0.5));
+      o.mix.linearRampToValueAtTime(0, at(bars));
+      break;
+    }
   }
 
   inc.play(inStart, mixInPos);
+
+  if (
+    (style === "smart_transition" || style === "smart_fade" || style === "long_blend")
+    && out.track
+    && inc.track
+  ) {
+    const ratio = bpmRatio(out.bpm, inc.track.bpm);
+    const gap = Math.abs(ratio - 1);
+    if (gap > 0.04 && gap <= 0.24) {
+      const effectiveInBpm = out.bpm / ratio;
+      const incRate0 = inc.rate;
+      const outRate0 = out.rate;
+      let targetInRate = gap <= 0.08 ? 1 : Math.min(1.16, Math.max(0.84, (incRate0 + 1) * 0.5));
+      const targetOutRate = Math.min(1.16, Math.max(0.84, (effectiveInBpm * targetInRate) / out.track.bpm));
+      targetInRate = Math.min(1.16, Math.max(0.84, (out.track.bpm * targetOutRate) / effectiveInBpm));
+      const rampStart = at(bars * 0.5);
+      const rampEnd = at(bars);
+      if (inStart <= rampStart && (Math.abs(targetInRate - incRate0) > 0.005 || Math.abs(targetOutRate - outRate0) > 0.005)) {
+        out.rampRate(targetOutRate, rampStart, rampEnd);
+        inc.rampRate(targetInRate, rampStart, rampEnd);
+      }
+    }
+  }
+
   return { style, t0, bar, bars, inStart, end };
 }
 
 /**
  * Execute a backend plan: optional run-it-back pre-routine, outro loop, then the transition.
- * Used by the live auto mix AND the offline pre-listen, so what Jev checks is what you hear.
+ * Used by the live auto mix AND the offline pre-listen, so what NQ DJ checks is what you hear.
  */
 export function runPlan(
   engine: Engine,

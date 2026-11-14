@@ -36,7 +36,7 @@ class KickTap extends AudioWorkletProcessor {
     return true;
   }
 }
-registerProcessor("jevdj-kick-tap", KickTap);
+registerProcessor("nqdj-kick-tap", KickTap);
 `;
 
 interface Hit {
@@ -77,7 +77,7 @@ export class BeatLock {
     await ctx.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
     for (const id of ["A", "B"] as DeckId[]) {
-      const node = new AudioWorkletNode(ctx, "jevdj-kick-tap", { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
+      const node = new AudioWorkletNode(ctx, "nqdj-kick-tap", { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
       node.port.onmessage = (e: MessageEvent<number>) => this.onHit(id, e.data);
       this.decks[id].tap.connect(node);
     }

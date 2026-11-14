@@ -34,6 +34,7 @@ export interface AutoState {
   editArmed: { at_s: number; to_s: number } | null;
   ears: { status: "listening" | "done" | "skipped"; report?: PrelistenReport; switchedFrom?: string | null } | null;
   voiceOn: boolean;
+  fm: boolean; // NQ FM radio mode: a line on every track, with station idents
   voiceLine: VoiceLine | null;
   lastVoice: VoiceLine | null;
   history: number[];
@@ -41,12 +42,14 @@ export interface AutoState {
 
 const LOOKAHEAD_S = 4; // schedule the transition this far ahead of the mix point
 const TICK_MS = 100;
+const STALL_MS = 60_000; // a pick / load that has made no progress for this long is treated as hung
+const PAUSED_MSG = "paused - press play to carry on";
 
 export class AutoDJ {
   readonly store = new Store<AutoState>({
     enabled: false, status: "off", message: "", live: null, next: null, nextManual: false, plan: null,
-    scheduled: null, barsToMix: null, mixProgress: null, vibe: "auto", mixStyle: "club", flair: "creative", manualMix: false, lastMix: null, editArmed: null, ears: null, voiceOn: true, voiceLine: null,
-    lastVoice: null, history: [],
+    scheduled: null, barsToMix: null, mixProgress: null, vibe: "auto", mixStyle: "auto", flair: "auto", manualMix: false, lastMix: null, editArmed: null, ears: null, voiceOn: true, voiceLine: null,
+    lastVoice: null, history: [], fm: false,
   });
   private timer: number | null = null;
   private finishTimer: number | null = null;
@@ -59,6 +62,9 @@ export class AutoDJ {
   private startedAt: Record<DeckId, number> = { A: 0, B: 0 }; // where each deck's track started playing
   private statusSince = Date.now();
   private preMixFxFired = false;
+  private lastPhraseBar = -1;
+  private fmLines = 0;
+  private inflight = 0; // picks / loads / plans in progress (the watchdogs leave those alone)
 
   constructor(private engine: Engine, private decks: Record<DeckId, Deck>, private soundboard?: Soundboard) {
     for (const d of Object.values(decks)) d.onEnded = () => this.onDeckEnded(d);
@@ -81,14 +87,33 @@ export class AutoDJ {
     return this.s.live === "A" ? this.decks.B : this.decks.A;
   }
 
+  /** The live deck has a track but was paused part-way (by the listener), not played out. */
+  private livePaused(): boolean {
+    const live = this.liveDeck();
+    return !!live?.track && !live.playing && !live.state.loading && live.position() < live.state.duration - 0.5;
+  }
+
+  /** Mix length and flair live on the server (they survive a page reload): show what it is using. */
+  applyServerSettings(h: { mix_style?: MixStyle; flair?: Flair }): void {
+    const patch: Partial<AutoState> = {};
+    if (h.mix_style) patch.mixStyle = h.mix_style;
+    if (h.flair) patch.flair = h.flair;
+    this.store.set(patch);
+  }
+
   // ---------------------------------------------------------------- control
 
   async enable(): Promise<void> {
     await this.engine.resume();
     this.setStatus("starting", { enabled: true, message: "" });
     if (this.timer === null) this.timer = window.setInterval(() => this.tick(), TICK_MS);
+    this.inflight++;
     try {
-      const live = (["A", "B"] as DeckId[]).find((id) => this.decks[id].playing) ?? null;
+      // Both decks sounding (a manual blend is running): the louder one is the one to follow.
+      const playing = (["A", "B"] as DeckId[]).filter((id) => this.decks[id].playing);
+      const live = playing.length === 2
+        ? (this.decks.A.mix.gain.value >= this.decks.B.mix.gain.value ? "A" : "B")
+        : playing[0] ?? null;
       if (!live) {
         await api.startSet(this.s.vibe);
         this.store.set({ history: [] });
@@ -99,6 +124,8 @@ export class AutoDJ {
       }
     } catch (e) {
       this.fail(e);
+    } finally {
+      this.inflight--;
     }
   }
 
@@ -108,7 +135,25 @@ export class AutoDJ {
     if (this.finishTimer !== null) clearTimeout(this.finishTimer);
     this.timer = null;
     this.finishTimer = null;
-    this.setStatus("off", { enabled: false, next: null, plan: null, barsToMix: null, scheduled: null });
+    this.ramping = false;
+    // Switched off mid-transition: the blend is already scheduled on the audio clock, so let it
+    // land, then stop the outgoing deck. Before, that deck kept running, faded to silence, until
+    // its track ended.
+    const sched = this.s.scheduled;
+    const out = this.liveDeck();
+    if (this.s.status === "mixing" && sched && out) {
+      const inc = this.idleDeck();
+      window.setTimeout(() => {
+        if (!inc.playing || this.s.status === "mixing") return;
+        out.stop();
+        out.resetAutomation();
+      }, Math.max(0, (sched.end - this.engine.now) * 1000) + 60);
+    }
+    // live: null - with AUTO off the decks are the listener's; a stale "live" deck pointed the
+    // master BPM, the key match and MIX IN at whichever deck AUTO used last.
+    this.setStatus("off", {
+      enabled: false, live: null, next: null, plan: null, barsToMix: null, scheduled: null, mixProgress: null, message: "",
+    });
   }
 
   async setFlair(flair: Flair): Promise<void> {
@@ -117,7 +162,7 @@ export class AutoDJ {
     await this.replan();
   }
 
-  /** 🔥 / 👎 on the last transition: Jev learns which moves you like (bounded, resettable). */
+  /** 🔥 / 👎 on the last transition: NQ DJ learns which moves you like (bounded, resettable). */
   async rate(value: 1 | -1): Promise<void> {
     const last = this.s.lastMix;
     if (!last) return;
@@ -142,40 +187,45 @@ export class AutoDJ {
   }
 
   /** MIX button (auto off): blend from the playing deck into the other one now, in the chosen style.
-   *  "auto": Jev picks the move for this pair (same brain as AUTO mode). Returns the style used. */
+   *  "auto": NQ DJ picks the move for this pair (same brain as AUTO mode). Returns the style used. */
   async manualMix(choice: TransitionStyle | "auto"): Promise<TransitionStyle | null> {
     const out = this.decks.A.playing && !this.decks.B.playing ? this.decks.A
       : this.decks.B.playing && !this.decks.A.playing ? this.decks.B : null;
     if (!out?.track || this.s.manualMix || this.s.enabled) return null;
     const inc = out === this.decks.A ? this.decks.B : this.decks.A;
     if (!inc.track) return null;
-    let style: TransitionStyle = choice === "auto" ? "long_blend" : choice;
-    if (choice === "auto") {
-      this.store.set({ manualMix: true }); // lock the button while Jev thinks
-      try {
-        style = (await api.transition(out.track.id, inc.track.id, null)).style;
-      } catch {
-        style = "long_blend"; // brain offline: a safe blend
-      }
-      if (!out.playing || !inc.track) {
-        this.store.set({ manualMix: false });
-        return null;
-      }
+    this.store.set({ manualMix: true }); // lock the button while NQ DJ thinks
+    const plan = await api.transition(out.track.id, inc.track.id, null).catch(() => null);
+    if (!out.playing || !inc.track) {
+      this.store.set({ manualMix: false });
+      return null;
     }
+    const style: TransitionStyle = choice === "auto" ? (plan?.style ?? "long_blend") : choice;
+    const bars = choice === "auto" && plan?.bars ? plan.bars : STYLE_BARS[style];
     const mixOut = out.nextDownbeat(out.position(this.engine.now + 0.6));
-    const mixIn = inc.nextDownbeat(Math.max(0, inc.position() - 0.05));
-    const sched = scheduleTransition(this.engine, out, inc, style, STYLE_BARS[style], mixOut, mixIn);
+    const mixIn = Math.abs(inc.position() - inc.state.cue) < 0.5 && plan?.mix_in_s != null
+      ? plan.mix_in_s
+      : inc.nextDownbeat(Math.max(0, inc.position() - 0.05));
+    const sched = scheduleTransition(this.engine, out, inc, style, bars, mixOut, mixIn);
     this.store.set({ manualMix: true, scheduled: sched, mixProgress: 0 });
     const prog = window.setInterval(() => {
       const p = (this.engine.now - sched.t0) / (sched.end - sched.t0);
       this.store.set({ mixProgress: Math.min(1, Math.max(0, p)) });
     }, 100);
+    const incTrackId = inc.track.id;
+    const incTitle = inc.track.title ?? "";
     window.setTimeout(() => {
       clearInterval(prog);
       out.stop();
       out.resetAutomation();
-      this.store.set({ manualMix: false, scheduled: null, mixProgress: null });
-      void api.override("manual_mix", inc.track?.id ?? null, `manual ${choice === "auto" ? `auto: ${style}` : style}`)
+      this.store.set({
+        manualMix: false,
+        scheduled: null,
+        mixProgress: null,
+        lastMix: { style, into: incTitle, rated: null },
+      });
+      void api.played(incTrackId, style, "user").catch(() => undefined);
+      void api.override("manual_mix", incTrackId, `manual ${choice === "auto" ? `auto: ${style}` : style}`)
         .catch(() => undefined);
     }, Math.max(0, (sched.end - this.engine.now) * 1000) + 60);
     return style;
@@ -187,7 +237,20 @@ export class AutoDJ {
   }
 
   setVoice(on: boolean): void {
-    this.store.set({ voiceOn: on });
+    this.store.set(on ? { voiceOn: true } : { voiceOn: false, fm: false }); // no radio without a voice
+  }
+
+  /** NQ FM: radio-station mode. NQ DJ talks on every track and drops a station ident every third. */
+  setFm(on: boolean): void {
+    this.store.set(on ? { fm: true, voiceOn: true } : { fm: false });
+    if (on && this.s.status === "ready" && this.s.next && !this.s.voiceLine) this.prefetchVoice(this.s.next.track);
+  }
+
+  /** Say a ready-made line right now (voice-mode answers, greetings), ducking the music. */
+  async say(line: VoiceLine): Promise<void> {
+    await this.engine.resume();
+    void speak(this.engine, line, this.engine.now + 0.05);
+    this.store.set({ lastVoice: { ...line } });
   }
 
   /** Reject the planned next track and ask again. */
@@ -195,7 +258,9 @@ export class AutoDJ {
     const next = this.s.next;
     if (!next || this.s.status === "mixing") return;
     this.excluded.push(next.track.id);
-    await api.override(action, next.track.id, action === "veto" ? "user vetoed this pick" : "user asked for another option");
+    // Logging the override must never block the re-pick.
+    await api.override(action, next.track.id, action === "veto" ? "user vetoed this pick" : "user asked for another option")
+      .catch(() => undefined);
     await this.prepareNext();
   }
 
@@ -220,12 +285,69 @@ export class AutoDJ {
     const pos = live.position(this.engine.now + 1.2);
     const mixOut = live.nextDownbeat(pos);
     this.store.set({ plan: { ...plan, mix_out_s: mixOut } });
-    await api.override("mix_now", live.track?.id ?? null, `mixed early at ${mixOut.toFixed(1)}s`);
+    void api.override("mix_now", live.track?.id ?? null, `mixed early at ${mixOut.toFixed(1)}s`).catch(() => undefined);
     this.startTransition(true);
+  }
+
+  /** Execute a 16-bar beat-synced Smart Fade now (AUTO ready, manual two-deck pair, or solo fade-out). */
+  async smartFadeNow(): Promise<TransitionStyle | null> {
+    if (this.s.enabled && this.s.status === "ready" && this.s.plan) {
+      this.store.set({ plan: { ...this.s.plan, style: "smart_fade", bars: 16 } });
+      await this.mixNow();
+      return "smart_fade";
+    }
+    if (!this.s.enabled) {
+      const playing = (["A", "B"] as DeckId[]).filter((id) => this.decks[id].playing && this.decks[id].track);
+      if (playing.length === 1) {
+        const other = playing[0] === "A" ? this.decks.B : this.decks.A;
+        if (other.track) return await this.manualMix("smart_fade");
+      }
+    }
+    const playingDeck = this.decks.A.playing ? this.decks.A : this.decks.B.playing ? this.decks.B : null;
+    if (playingDeck) playingDeck.smartFadeOut(4);
+    return null;
+  }
+
+  /** Disable AUTO and fade out any currently playing deck(s) cleanly over `bars` bars. */
+  smartFadeOutActive(bars = 4): boolean {
+    if (this.s.enabled) this.disable();
+    const playing = ([this.decks.A, this.decks.B] as Deck[]).filter((d) => d.playing);
+    if (playing.length === 0) return false;
+    for (const d of playing) d.smartFadeOut(bars);
+    return true;
+  }
+
+  /** Trigger a 16-bar adaptive Smart Transition now, or fall back to Smart Fade if only one deck is active. */
+  async smartTransitionNow(): Promise<TransitionStyle | null> {
+    if (this.s.enabled && this.s.status === "ready" && this.s.plan) {
+      this.store.set({ plan: { ...this.s.plan, style: "smart_transition", bars: 16 } });
+      await this.mixNow();
+      return "smart_transition";
+    }
+    const playing = (["A", "B"] as DeckId[]).filter((id) => this.decks[id].playing && this.decks[id].track);
+    if (!this.s.enabled && playing.length === 1) {
+      const other = playing[0] === "A" ? this.decks.B : this.decks.A;
+      if (other.track) return await this.manualMix("smart_transition");
+    }
+    if (this.s.status === "mixing" || this.s.manualMix) return null;
+    const stoppedWithTrack = ([this.decks.A, this.decks.B] as Deck[]).find((d) => !d.playing && !!d.track);
+    const playingDeck = this.decks.A.playing ? this.decks.A : this.decks.B.playing ? this.decks.B : null;
+    if (stoppedWithTrack && playingDeck) stoppedWithTrack.smartFadeIn(playingDeck, 4);
+    else if (playingDeck) playingDeck.smartFadeOut(4);
+    return null;
   }
 
   /** User dropped a track to play next while auto mode runs. */
   async manualNext(trackId: number): Promise<void> {
+    this.inflight++;
+    try {
+      await this.manualNextInner(trackId);
+    } finally {
+      this.inflight--;
+    }
+  }
+
+  private async manualNextInner(trackId: number): Promise<void> {
     if (this.s.status === "mixing") return;
     const gen = ++this.generation;
     const live = this.liveDeck();
@@ -250,19 +372,31 @@ export class AutoDJ {
   }
 
   /** Smoothly mix into a chosen track right now (works whether AUTO is on or off).
-   *  Uses Jev's transition brain + pre-listen loudness/beat alignment so songs are never thrown in raw! */
+   *  Uses NQ DJ's transition brain + pre-listen loudness/beat alignment so songs are never thrown in raw! */
   async mixInTrack(trackId: number): Promise<string | null> {
     await this.engine.resume();
     if (this.s.status === "mixing") return null;
     if (this.timer === null) this.timer = window.setInterval(() => this.tick(), TICK_MS);
-    const liveId = this.s.live ?? (this.decks.A.playing ? "A" : this.decks.B.playing ? "B" : null);
-    if (!liveId || !this.decks[liveId].playing || !this.decks[liveId].track) {
+    // The deck that is really playing. (A remembered "live" deck that has since stopped must not
+    // win: the track would be started raw on top of the deck that is actually playing.)
+    const playing = (["A", "B"] as DeckId[]).filter((id) => this.decks[id].playing && this.decks[id].track);
+    const liveId = this.s.live && playing.includes(this.s.live) ? this.s.live : playing[0] ?? null;
+    if (!liveId) {
       // Nothing playing yet: start this track cleanly on Deck A and turn on AUTO so the set keeps flowing
       const gen = ++this.generation;
-      this.setStatus("loading", { enabled: true, message: "starting your track..." });
-      await api.startSet(this.s.vibe).catch(() => undefined);
+      this.setStatus("loading", { enabled: true, live: null, message: "starting your track..." });
       const deck = this.decks.A;
-      const detail = await deck.load(trackId);
+      let detail: Awaited<ReturnType<Deck["load"]>>;
+      this.inflight++;
+      try {
+        await api.startSet(this.s.vibe).catch(() => undefined);
+        detail = await deck.load(trackId);
+      } catch (e) {
+        if (gen === this.generation) this.fail(e);
+        throw e;
+      } finally {
+        this.inflight--;
+      }
       if (gen !== this.generation) return null;
       deck.resetAutomation();
       deck.play(this.engine.now + 0.08, detail.first_downbeat || 0);
@@ -305,6 +439,15 @@ export class AutoDJ {
   // ---------------------------------------------------------------- flow
 
   private async startFresh(): Promise<void> {
+    this.inflight++;
+    try {
+      await this.startFreshInner();
+    } finally {
+      this.inflight--;
+    }
+  }
+
+  private async startFreshInner(): Promise<void> {
     const gen = ++this.generation;
     this.setStatus("choosing", { message: "picking an opener" });
     const next = await api.next({ current_id: null, history: this.s.history, vibe: this.s.vibe });
@@ -314,8 +457,12 @@ export class AutoDJ {
     const detail = await deck.load(next.track.id);
     if (gen !== this.generation) return;
     deck.resetAutomation();
-    deck.play(this.engine.now + 0.1, detail.first_downbeat || 0);
-    this.startedAt[deck.id] = detail.first_downbeat || 0;
+    const rawHookStart = Math.max(detail.first_downbeat || 0, (detail.intro_end || 0) - 2 * deck.barLength());
+    const startPos = this.s.mixStyle === "sample"
+      ? (detail.duration > 16 ? Math.min(detail.duration - 12, rawHookStart) : rawHookStart)
+      : (detail.first_downbeat || 0);
+    deck.play(this.engine.now + 0.1, startPos);
+    this.startedAt[deck.id] = startPos;
     this.store.set({ live: deck.id, next });
     if (this.s.voiceOn) {
       // Like Spotify's DJ: say hello over the opening bars.
@@ -337,6 +484,15 @@ export class AutoDJ {
   }
 
   private async prepareNext(switchUp = false): Promise<void> {
+    this.inflight++;
+    try {
+      await this.prepareNextInner(switchUp);
+    } finally {
+      this.inflight--;
+    }
+  }
+
+  private async prepareNextInner(switchUp = false): Promise<void> {
     const live = this.liveDeck();
     if (!live?.track || !this.s.enabled) return;
     const gen = ++this.generation;
@@ -344,7 +500,7 @@ export class AutoDJ {
     this.ramping = false; // a new plan cancels any tempo ramp in progress
     try {
       this.setStatus("choosing", {
-        message: switchUp ? "switching it up" : "Jev is choosing",
+        message: switchUp ? "switching it up" : "NQ DJ is choosing",
         next: null, plan: null, nextManual: false, voiceLine: null,
       });
       const next = await api.next({
@@ -378,6 +534,7 @@ export class AutoDJ {
       }
       inc.setGain(1); // a fresh track starts at unity gain; the pre-listen matches loudness
       this.preMixFxFired = false;
+      this.lastPhraseBar = -1;
       this.setStatus("ready", { plan, message: "" });
       void this.earsCheck(gen);
       this.prefetchVoice(next.track, switchUp ? "switch" : "next", switchUp);
@@ -387,9 +544,11 @@ export class AutoDJ {
   }
 
   private prefetchVoice(track: TrackSummary, mode: "next" | "switch" = "next", force = false): void {
-    if (!this.s.voiceOn || (!force && this.tracksSinceVoice + 1 < this.voiceEvery)) return;
+    const fm = this.s.fm;
+    if (!this.s.voiceOn || (!force && !fm && this.tracksSinceVoice + 1 < this.voiceEvery)) return;
     const live = this.liveDeck();
-    api.voiceLine(live?.track?.id ?? null, track.id, mode)
+    const kind = fm && !force && ++this.fmLines % 3 === 0 ? "ident" : mode;
+    api.voiceLine(live?.track?.id ?? null, track.id, kind)
       .then((line) => this.store.set({ voiceLine: line }))
       .catch(() => undefined);
   }
@@ -399,19 +558,27 @@ export class AutoDJ {
     const s = this.s;
     if (!s.enabled) return;
 
-    // Watchdog 1: If no deck is playing and we aren't actively loading/mixing, wake up immediately
-    if (!live || (!live.playing && s.status !== "mixing" && s.status !== "loading" && s.status !== "starting")) {
-      if (Date.now() - this.statusSince > 2500) {
-        const inc = this.idleDeck();
-        if (inc.playing) {
-          this.store.set({ live: inc.id });
-          void this.prepareNext();
-        } else {
-          void this.startFresh().catch((e) => this.fail(e));
-        }
+    // A pick / load / plan is in progress: leave it alone. Restarting it on a timer (as before)
+    // threw the work away and began again, forever, whenever one step took longer than the timer:
+    // a slow brain reply, a big file, a streamed track.
+    const working = this.inflight > 0 && Date.now() - this.statusSince < STALL_MS;
+
+    // Watchdog 1: the live deck is silent and no transition is running.
+    if (!live || (!live.playing && s.status !== "mixing")) {
+      if (working) return;
+      const inc = this.idleDeck();
+      if (live && inc.playing) {
+        this.store.set({ live: inc.id }); // the music moved to the other deck: follow it
+        void this.prepareNext();
+      } else if (this.livePaused()) {
+        // The listener paused the music. Wait for them - do not start another track over it.
+        if (s.message !== PAUSED_MSG) this.store.set({ message: PAUSED_MSG, barsToMix: null });
+      } else if (Date.now() - this.statusSince > 2500) {
+        void this.startFresh().catch((e) => this.fail(e));
       }
       return;
     }
+    if (s.message === PAUSED_MSG) this.store.set({ message: "" });
 
     // Watchdog 2: Check transition completion directly against Web Audio clock (immune to background tab throttling)
     if (s.status === "mixing" && s.scheduled) {
@@ -425,7 +592,7 @@ export class AutoDJ {
     }
 
     // Watchdog 3: If stuck in choosing/error while live deck is playing, retry before the track runs out
-    if ((s.status === "choosing" || s.status === "error") && Date.now() - this.statusSince > 15_000) {
+    if (!working && (s.status === "choosing" || s.status === "error") && Date.now() - this.statusSince > 15_000) {
       void this.prepareNext();
       return;
     }
@@ -456,6 +623,19 @@ export class AutoDJ {
           flair: s.flair,
           style: s.plan.style,
           moment: "pre_mix",
+        });
+      }
+      const phraseBar = live.track
+        ? Math.floor(Math.max(0, pos - (live.track.first_downbeat || 0)) / Math.max(0.2, live.barLength()))
+        : 0;
+      if (phraseBar >= 16 && phraseBar % 16 === 0 && phraseBar !== this.lastPhraseBar && barsToMix > 8) {
+        this.lastPhraseBar = phraseBar;
+        this.soundboard?.maybeAutoTrigger({
+          barsToMix,
+          phase: s.next?.phase ?? "build",
+          flair: s.flair,
+          style: s.plan.style,
+          moment: "peak_phrase",
         });
       }
       const secondsLeft = (s.plan.mix_out_s - pos) / live.rate;
@@ -523,7 +703,7 @@ export class AutoDJ {
   }
 
   /**
-   * Jev's ears: pre-listen the planned mix offline, line up the beats, match loudness, and if it
+   * NQ DJ's ears: pre-listen the planned mix offline, line up the beats, match loudness, and if it
    * still sounds wrong, try alternative plans and keep the best. Runs in the background while the
    * current track plays; if time runs out the mix just goes ahead with the current plan.
    */
@@ -645,7 +825,7 @@ export class AutoDJ {
     const delay = isWarming ? 4000 : 2500;
     setTimeout(() => {
       if (this.s.enabled && (this.s.status === "error" || (this.s.status === "choosing" && this.s.message === msg))) {
-        if (this.liveDeck()?.playing) void this.prepareNext();
+        if (this.liveDeck()?.playing || this.livePaused()) void this.prepareNext();
         else void this.startFresh().catch((err) => this.fail(err));
       }
     }, delay);
@@ -667,7 +847,7 @@ async function speak(engine: Engine, line: VoiceLine, at: number): Promise<void>
       /* fall through to browser speech */
     }
   }
-  if (!("speechSynthesis" in window)) return;
+  if (line.silent || !("speechSynthesis" in window)) return;
   const delay = Math.max(0, (at - engine.now) * 1000);
   setTimeout(() => {
     const u = new SpeechSynthesisUtterance(line.text);

@@ -1,4 +1,4 @@
-"""Compact text cards: Jev only sees text, so every track is described in one line."""
+"""Compact text cards: NQ DJ only sees text, so every track is described in one line."""
 
 from __future__ import annotations
 

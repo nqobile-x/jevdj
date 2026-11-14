@@ -15,6 +15,8 @@ import type { Engine } from "./engine";
 
 export const KILL_DB = -40;
 
+export type StemMode = "auto" | "full" | "vocal" | "inst";
+
 export interface DeckState {
   id: DeckId;
   track: TrackDetail | null;
@@ -31,8 +33,13 @@ export interface DeckState {
   peaks: Float32Array[] | null;
   loadedAt: number;
   loop: { start: number; end: number } | null;
+  hotCues: (number | null)[];
   fx: { echo: boolean; wash: boolean; roll: boolean };
-  stem?: "full" | "vocal" | "inst";
+  stem?: StemMode;
+  stemEffective?: "full" | "vocal" | "inst";
+  fading?: "in" | "out" | null;
+  autoPitch?: boolean;
+  pitchModeLabel?: string | null;
 }
 
 export function eqToDb(v: number): number {
@@ -76,6 +83,9 @@ export class Deck {
   readonly xfade: GainNode;
 
   private loadToken = 0;
+  private fadeTimer: number | null = null;
+  private fadeToken = 0;
+  private lastSoloEaseAt = -Infinity;
 
   constructor(readonly id: DeckId, private engine: Engine) {
     const ctx = engine.ctx;
@@ -113,7 +123,13 @@ export class Deck {
     this.store = new Store<DeckState>({
       id, track: null, loading: false, error: null, playing: false, duration: 0, rate: 1, cue: 0,
       eq: { high: 0, mid: 0, low: 0 }, filter: 0, gain: 1, volume: 1, peaks: null, loadedAt: 0, loop: null,
+      hotCues: [null, null, null, null],
       fx: { echo: false, wash: false, roll: false },
+      stem: "auto",
+      stemEffective: "full",
+      fading: null,
+      autoPitch: true,
+      pitchModeLabel: null,
     });
   }
 
@@ -194,10 +210,31 @@ export class Deck {
     return t.first_downbeat + Math.max(0, n) * bar;
   }
 
+  private buildDefaultHotCues(detail: TrackDetail): (number | null)[] {
+    const inCue = Math.max(0, detail.first_downbeat || 0);
+    const dropCue = detail.intro_end && detail.intro_end > inCue + 1 ? detail.intro_end : null;
+    let peakCue: number | null = null;
+    const bars = detail.energy_bars;
+    if (bars && bars.length > 0) {
+      let bestIdx = 0;
+      for (let i = 1; i < bars.length; i++) {
+        if (bars[i] > bars[bestIdx]) bestIdx = i;
+      }
+      const barDur = 4 * (detail.beat_period || 60 / (detail.bpm || 120));
+      const candidate = inCue + bestIdx * barDur;
+      if (candidate > 0 && candidate < detail.duration - 4) peakCue = candidate;
+    }
+    const outCue = detail.outro_start && detail.outro_start > 0 && detail.outro_start < detail.duration - 2 ? detail.outro_start : null;
+    return [inCue, dropCue, peakCue, outCue];
+  }
+
   async load(trackId: number): Promise<TrackDetail> {
+    this.cancelFade();
     this.stop();
+    this.resetAutomation();
+    this.lastSoloEaseAt = -Infinity;
     const token = ++this.loadToken;
-    this.store.set({ loading: true, error: null });
+    this.store.set({ loading: true, error: null, pitchModeLabel: null });
     try {
       const [detail, buf] = await Promise.all([
         api.track(trackId),
@@ -210,10 +247,13 @@ export class Deck {
       if (token !== this.loadToken) throw new Error("load superseded");
       this.buffer = buf;
       this.resetAutomation();
+      this.applyStemProfile("full");
+      if (this.state.stem && this.state.stem !== "auto") this.store.set({ stem: "auto" });
       this.anchor(this.engine.now, detail.first_downbeat || 0, 1, true);
       this.store.set({
         track: detail, loading: false, duration: buf.duration, rate: 1, cue: detail.first_downbeat || 0,
-        peaks: computePeaks(buf, 4000), loadedAt: Date.now(), loop: null,
+        peaks: computePeaks(buf, 4000), loadedAt: Date.now(), loop: null, hotCues: this.buildDefaultHotCues(detail),
+        pitchModeLabel: null,
       });
       return detail;
     } catch (e) {
@@ -225,8 +265,13 @@ export class Deck {
   /** Use an already-decoded buffer (offline pre-listen decks share the live decks' audio). */
   useBuffer(buf: AudioBuffer, detail: TrackDetail, rate = 1): void {
     this.buffer = buf;
+    this.applyStemProfile("full");
+    if (this.state.stem && this.state.stem !== "auto") this.store.set({ stem: "auto" });
     this.anchor(this.engine.now, detail.first_downbeat || 0, rate, true);
-    this.store.set({ track: detail, duration: buf.duration, rate, cue: detail.first_downbeat || 0, loop: null });
+    this.store.set({
+      track: detail, duration: buf.duration, rate, cue: detail.first_downbeat || 0, loop: null,
+      hotCues: this.buildDefaultHotCues(detail), pitchModeLabel: null,
+    });
   }
 
   /** Swap in a corrected beat grid (after a GRID fix) without reloading audio. */
@@ -261,10 +306,15 @@ export class Deck {
   }
 
   pause(): void {
-    if (!this.state.playing) return;
+    const wasFading = this.cancelFade();
+    if (!this.state.playing) {
+      if (wasFading) this.resetAutomation();
+      return;
+    }
     const pos = this.position();
     this.killSource();
     this.anchor(this.engine.now, pos, this.state.rate, true);
+    if (wasFading) this.resetAutomation();
     this.store.set({ playing: false });
   }
 
@@ -302,13 +352,167 @@ export class Deck {
     }
   }
 
+  triggerHotCue(index: number, setMode = false): void {
+    if (index < 0 || index > 3 || !this.buffer) return;
+    const existing = this.state.hotCues[index];
+    if (setMode || existing === null || existing === undefined) {
+      const snapped = Math.max(
+        0,
+        Math.min(this.state.duration - 0.25, this.nextDownbeat(Math.max(0, this.position() - 0.5 * this.beatPeriod))),
+      );
+      const next = [...this.state.hotCues];
+      next[index] = snapped;
+      this.store.set({ hotCues: next });
+      return;
+    }
+    this.seek(existing);
+    if (!this.state.playing) this.store.set({ cue: existing });
+  }
+
+  clearHotCue(index: number): void {
+    if (index < 0 || index > 3) return;
+    const next = [...this.state.hotCues];
+    next[index] = null;
+    this.store.set({ hotCues: next });
+  }
+
+  jumpBars(bars: number): void {
+    if (!this.buffer) return;
+    const delta = bars * 4 * this.beatPeriod;
+    const target = Math.max(0, Math.min(this.state.duration - 0.25, this.position() + delta));
+    this.seek(target);
+  }
+
   setRate(rate: number, at = this.engine.now): void {
     rate = Math.min(1.16, Math.max(0.84, rate));
     if (this.state.playing) {
-      this.anchor(at, this.rawPosition(at), rate);
+      const pos = this.rawPosition(at);
+      this.segments = this.segments.filter((s) => s.ctx < at);
+      this.anchor(at, pos, rate);
+      this.source?.playbackRate.cancelScheduledValues(at);
       this.source?.playbackRate.setValueAtTime(rate, at);
     }
+    if (this.state.rate !== rate) this.store.set({ rate });
+  }
+
+  /** Compute target playback rate to align ownBpm with targetBpm across [0.5, 1, 2], falling back to [0.75, 1.3333]. */
+  smartPitchRatio(targetBpm: number, ownBpm: number): number {
+    if (!targetBpm || !ownBpm || !isFinite(targetBpm) || !isFinite(ownBpm)) return 1;
+    let best = Infinity;
+    for (const m of [0.5, 1, 2]) {
+      const r = targetBpm / (ownBpm * m);
+      if (Math.abs(r - 1) < Math.abs(best - 1)) best = r;
+    }
+    if (Math.abs(best - 1) > 0.16) {
+      for (const m of [0.75, 1.3333]) {
+        const r = targetBpm / (ownBpm * m);
+        if (Math.abs(r - 1) < Math.abs(best - 1)) best = r;
+      }
+    }
+    return Math.min(1.16, Math.max(0.84, best));
+  }
+
+  /** Linearly ramp playbackRate from current rate at startCtx to targetRate at endCtx and keep position anchors synced. */
+  rampRate(targetRate: number, startCtx: number, endCtx: number): void {
+    const rate = Math.min(1.16, Math.max(0.84, targetRate));
+    if (!this.state.playing) {
+      if (this.state.rate !== rate) this.store.set({ rate });
+      return;
+    }
+    const tStart = Math.max(this.engine.now, startCtx);
+    const tEnd = Math.max(tStart, endCtx);
+    if (tEnd <= tStart + 0.005) {
+      this.setRate(rate, tStart);
+      return;
+    }
+    const r0 = this.state.rate;
+    const pos0 = this.rawPosition(tStart);
+    this.segments = this.segments.filter((s) => s.ctx < tStart);
+    const avgRate = (r0 + rate) * 0.5;
+    const posEnd = pos0 + (tEnd - tStart) * avgRate;
+    this.anchor(tStart, pos0, avgRate);
+    this.anchor(tEnd, posEnd, rate);
+    const pr = this.source?.playbackRate;
+    if (pr) {
+      pr.cancelScheduledValues(tStart);
+      pr.setValueAtTime(r0, tStart);
+      pr.linearRampToValueAtTime(rate, tEnd);
+    }
     this.store.set({ rate });
+  }
+
+  private static classifyPitchMode(targetBpm: number, ownBpm: number, targetRate: number): string {
+    if (!targetBpm || !ownBpm) return "LOCKED";
+    const ratio1x = targetBpm / ownBpm;
+    if (Math.abs(ratio1x - 1) <= 0.16) return Math.abs(targetRate - 1) > 0.08 ? "BRIDGE" : "LOCKED";
+    if (Math.abs(targetBpm / (ownBpm * 0.5) - 1) <= 0.16) return "2X-TIME";
+    if (Math.abs(targetBpm / (ownBpm * 2) - 1) <= 0.16) return "HALF-TIME";
+    return "BRIDGE";
+  }
+
+  /** Smoothly align this deck's tempo to `other` using half/double/triplet bridging within +-16%. */
+  syncSmartPitch(other: Deck, glideSec = 0.6): void {
+    if (!this.track || !other.track) return;
+    const targetRate = this.smartPitchRatio(other.bpm, this.track.bpm);
+    const label = Deck.classifyPitchMode(other.bpm, this.track.bpm, targetRate);
+    const now = this.engine.now;
+    this.rampRate(targetRate, now, now + (this.playing ? Math.max(0, glideSec) : 0));
+    if (this.state.pitchModeLabel !== label) this.store.set({ pitchModeLabel: label });
+  }
+
+  setAutoPitch(on: boolean, other?: Deck): void {
+    if (this.state.autoPitch !== on || (!on && this.state.pitchModeLabel)) {
+      this.store.set({ autoPitch: on, ...(on ? {} : { pitchModeLabel: null }) });
+    }
+    if (on && other?.track) this.syncSmartPitch(other);
+  }
+
+  /** Keep follower deck auto-pitched to leader outside transitions, and ease solo decks gently toward 1.0x. */
+  static syncAutoPitchDecks(a: Deck, b: Deck, liveId: DeckId | null, transitionRunning: boolean): void {
+    if (transitionRunning) return;
+    const playingCount = (a.playing ? 1 : 0) + (b.playing ? 1 : 0);
+
+    if (playingCount === 1) {
+      const solo = a.playing ? a : b;
+      if ((solo.state.autoPitch ?? true) && Math.abs(solo.rate - 1) > 0.005) {
+        const now = solo.engine.now;
+        if (now - solo.lastSoloEaseAt >= 0.95) {
+          solo.lastSoloEaseAt = now;
+          const delta = Math.sign(1 - solo.rate) * Math.min(Math.abs(1 - solo.rate), 0.0015);
+          if (Math.abs(delta) > 0.0008) {
+            solo.rampRate(solo.rate + delta, now, now + 0.95);
+            if (solo.state.pitchModeLabel !== null) solo.store.set({ pitchModeLabel: null });
+          }
+        }
+      }
+    }
+
+    if (!a.track || !b.track) {
+      for (const d of [a, b]) {
+        if (d.state.pitchModeLabel !== null) d.store.set({ pitchModeLabel: null });
+      }
+      return;
+    }
+
+    const leader =
+      liveId === "A" && a.playing ? a
+      : liveId === "B" && b.playing ? b
+      : a.playing && !b.playing ? a
+      : b.playing && !a.playing ? b
+      : liveId === "A" ? a
+      : liveId === "B" ? b
+      : a;
+    const follower = leader === a ? b : a;
+    if (leader.state.pitchModeLabel !== null) leader.store.set({ pitchModeLabel: null });
+    if ((follower.state.autoPitch ?? true) === false) return;
+
+    const target = follower.smartPitchRatio(leader.bpm, follower.track!.bpm);
+    const label = Deck.classifyPitchMode(leader.bpm, follower.track!.bpm, target);
+    if (Math.abs(target - follower.rate) > 0.0008) {
+      follower.syncSmartPitch(leader, follower.playing ? 0.6 : 0);
+    } else if (follower.state.pitchModeLabel !== label) {
+      follower.store.set({ pitchModeLabel: label });
+    }
   }
 
   /** Tempo sync to another deck (allowing half/double time). */
@@ -360,19 +564,24 @@ export class Deck {
     this.store.set({ volume: v });
   }
 
-  /**
-   * Live Stem / Acapella / Instrumental Mode (works on Local, Audius, YouTube & TikTok tracks):
-   * - "vocal": Isolates the vocal hook (cuts sub-bass -40 dB, 320 Hz HPF, boosts vocal presence)
-   * - "inst": Carves out the vocal pocket (-0.68 mid EQ @ 1 kHz, +0.25 sub-bass) so another song's vocal sits cleanly on top
-   * - "full": Normal full-spectrum playback
-   */
-  setStemMode(mode: "full" | "vocal" | "inst"): void {
-    if (mode === "vocal") {
+  /** Vocal density (0..1) at the current bar from precomputed vocal_bars. */
+  vocalDensityNow(): number {
+    const t = this.track;
+    if (!t || !t.vocal_bars?.length) return 0.3;
+    const barDur = 4 * this.beatPeriod;
+    const idx = Math.max(0, Math.min(t.vocal_bars.length - 1, Math.floor((this.position() - (t.first_downbeat || 0)) / Math.max(0.1, barDur))));
+    return t.vocal_bars[idx] ?? 0.3;
+  }
+
+  /** Apply an effective stem EQ/filter curve if it differs from the current effective state. */
+  applyStemProfile(eff: "full" | "vocal" | "inst"): void {
+    if (this.state.stemEffective === eff) return;
+    if (eff === "vocal") {
       this.setEq("low", -1);
       this.setEq("mid", 0.45);
       this.setEq("high", -0.35);
       this.setFilter(0.45);
-    } else if (mode === "inst") {
+    } else if (eff === "inst") {
       this.setEq("low", 0.25);
       this.setEq("mid", -0.68);
       this.setEq("high", 0.1);
@@ -383,7 +592,51 @@ export class Deck {
       this.setEq("high", 0);
       this.setFilter(0);
     }
+    this.store.set({ stemEffective: eff });
+  }
+
+  /**
+   * Live Stem / Acapella / Instrumental Mode (works on Local, Audius, YouTube & TikTok tracks):
+   * - "auto": Automatically isolates/carves vocals when both decks play together
+   * - "vocal": Isolates the vocal hook (cuts sub-bass -40 dB, 320 Hz HPF, boosts vocal presence)
+   * - "inst": Carves out the vocal pocket (-0.68 mid EQ @ 1 kHz, +0.25 sub-bass) so another song's vocal sits cleanly on top
+   * - "full": Normal full-spectrum playback
+   */
+  setStemMode(mode: StemMode): void {
     this.store.set({ stem: mode });
+    this.applyStemProfile(mode === "auto" ? "full" : mode);
+  }
+
+  /** Coordinate auto-stems across both decks when playing simultaneously outside an auto-transition. */
+  static syncAutoStems(a: Deck, b: Deck, autoTransitionRunning = false): void {
+    const bothPlaying = a.playing && b.playing && !!a.track && !!b.track;
+    if (!bothPlaying || autoTransitionRunning) {
+      for (const d of [a, b]) {
+        if ((d.state.stem ?? "auto") === "auto") d.applyStemProfile("full");
+      }
+      return;
+    }
+    const va = a.vocalDensityNow();
+    const vb = b.vocalDensityNow();
+    let effA: "full" | "vocal" | "inst" = "full";
+    let effB: "full" | "vocal" | "inst" = "full";
+    if (va >= 0.5 && vb >= 0.5) {
+      if (va >= vb) {
+        effA = "vocal";
+        effB = "inst";
+      } else {
+        effA = "inst";
+        effB = "vocal";
+      }
+    } else if (va >= 0.48 && vb < 0.48) {
+      effA = "full";
+      effB = "inst";
+    } else if (vb >= 0.48 && va < 0.48) {
+      effB = "full";
+      effA = "inst";
+    }
+    if ((a.state.stem ?? "auto") === "auto") a.applyStemProfile(effA);
+    if ((b.state.stem ?? "auto") === "auto") b.applyStemProfile(effB);
   }
 
   // ---------------------------------------------------------------- loops
@@ -597,6 +850,93 @@ export class Deck {
     }
   }
 
+  private cancelFade(): boolean {
+    this.fadeToken++;
+    if (this.fadeTimer !== null) {
+      window.clearTimeout(this.fadeTimer);
+      this.fadeTimer = null;
+    }
+    const wasFading = !!this.state.fading;
+    if (wasFading) this.store.set({ fading: null });
+    return wasFading;
+  }
+
+  smartFadeOut(bars = 4): void {
+    if (!this.track || !this.state.playing || this.state.fading === "out") return;
+    this.cancelFade();
+    this.resetAutomation();
+    const t0 = Math.max(this.engine.now, this.timeAt(this.nextDownbeat(this.position(this.engine.now + 0.08))));
+    const bar = this.barLength();
+    const dur = bars * bar;
+    const end = t0 + dur;
+    const echoPeak = t0 + Math.max(bar * 0.5, dur - bar * 0.75);
+
+    this.echoDelay.delayTime.setValueAtTime(Math.min(3.9, (bar / 4) * 0.75), t0);
+    this.autoLow.gain.setValueAtTime(0, t0);
+    this.autoLow.gain.linearRampToValueAtTime(-24, t0 + Math.min(dur, bar * 1.5));
+    this.autoHigh.gain.setValueAtTime(0, t0);
+    this.autoHigh.gain.linearRampToValueAtTime(-10, end);
+    this.autoHP.frequency.setValueAtTime(10, t0);
+    this.autoHP.frequency.exponentialRampToValueAtTime(1600, end);
+    this.echoSend.gain.setValueAtTime(0, t0);
+    this.echoSend.gain.linearRampToValueAtTime(0.65, echoPeak);
+    this.echoSend.gain.linearRampToValueAtTime(0, end);
+    this.echoFeedback.gain.setValueAtTime(0.45, t0);
+    this.echoFeedback.gain.linearRampToValueAtTime(0, end);
+    this.reverbSend.gain.setValueAtTime(0, t0);
+    this.reverbSend.gain.linearRampToValueAtTime(0.55, echoPeak);
+    this.reverbSend.gain.linearRampToValueAtTime(0, end);
+    this.mix.gain.setValueAtTime(1, t0);
+    this.mix.gain.linearRampToValueAtTime(0.6, t0 + dur * 0.45);
+    this.mix.gain.linearRampToValueAtTime(0.001, end);
+
+    this.store.set({ fading: "out" });
+    const token = this.fadeToken;
+    const ms = Math.max(50, (end - this.engine.now) * 1000 + 80);
+    this.fadeTimer = window.setTimeout(() => {
+      if (this.fadeToken !== token || this.state.fading !== "out") return;
+      this.fadeTimer = null;
+      this.pause();
+    }, ms);
+  }
+
+  smartFadeIn(other?: Deck, bars = 4): void {
+    if (!this.track || this.state.playing) return;
+    this.cancelFade();
+    this.resetAutomation();
+    this.mix.gain.setValueAtTime(0.01, this.engine.now);
+    if (other?.playing) this.playSynced(other);
+    else this.play();
+    if (!this.state.playing) {
+      this.resetAutomation();
+      return;
+    }
+
+    const t0 = this.seg.ctx;
+    const bar = this.barLength();
+    const dur = bars * bar;
+    const end = t0 + dur;
+    this.mix.gain.cancelScheduledValues(t0);
+    this.mix.gain.setValueAtTime(0.01, t0);
+    this.mix.gain.linearRampToValueAtTime(0.6, t0 + dur * 0.5);
+    this.mix.gain.linearRampToValueAtTime(1, end);
+    this.autoLow.gain.setValueAtTime(-18, t0);
+    this.autoLow.gain.setValueAtTime(-18, t0 + Math.min(dur, bar * 2));
+    this.autoLow.gain.linearRampToValueAtTime(0, t0 + Math.min(dur, bar * 3));
+    this.autoHP.frequency.setValueAtTime(280, t0);
+    this.autoHP.frequency.exponentialRampToValueAtTime(10, end);
+
+    this.store.set({ fading: "in" });
+    const token = this.fadeToken;
+    const ms = Math.max(50, (end - this.engine.now) * 1000 + 60);
+    this.fadeTimer = window.setTimeout(() => {
+      if (this.fadeToken !== token) return;
+      this.fadeTimer = null;
+      this.resetAutomation();
+      this.store.set({ fading: null });
+    }, ms);
+  }
+
   private killSource(): void {
     if (this.source) {
       this.source.onended = null;
@@ -616,7 +956,9 @@ export class Deck {
     src.onended = () => {
       if (this.source !== src) return;
       this.source = null;
+      const wasFading = this.cancelFade();
       this.anchor(this.engine.now, this.state.duration, this.state.rate, true);
+      if (wasFading) this.resetAutomation();
       this.store.set({ playing: false });
       this.onEnded?.();
     };

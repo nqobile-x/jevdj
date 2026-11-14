@@ -2,9 +2,10 @@ export type Vibe = "auto" | "warm-up" | "build" | "peak" | "cool-down";
 export type Phase = Exclude<Vibe, "auto">;
 export type TransitionStyle =
   | "long_blend" | "quick_cut" | "filter_fade" | "echo_out" | "wash_out" | "brake" | "loop_roll"
-  | "chop" | "tease" | "rewind" | "log_drum_swap" | "word_play" | "double_drop" | "siren_spin" | "stem_mashup";
-export type MixStyle = "radio" | "club" | "quick";
-export type Flair = "smooth" | "creative" | "turnt";
+  | "chop" | "tease" | "rewind" | "log_drum_swap" | "word_play" | "double_drop" | "siren_spin" | "stem_mashup"
+  | "smart_fade" | "smart_transition";
+export type MixStyle = "auto" | "radio" | "club" | "quick" | "sample";
+export type Flair = "auto" | "smooth" | "creative" | "turnt";
 export type DeckId = "A" | "B";
 
 export type TrackSource = "audius" | "youtube" | "tiktok";
@@ -72,6 +73,36 @@ export interface LearnedStyle {
   bonus: number;
 }
 
+export type SamplerMode = "auto" | "shot" | "loop" | "stutter" | "chop";
+
+export interface SamplerBankItem {
+  track_id: number;
+  title: string;
+  artist: string;
+  genre: string;
+  bpm: number;
+  camelot: string;
+  best_pad: string;
+  best_mode: SamplerMode;
+  slice_s: number;
+  score: number;
+}
+
+export interface SongSamplePick {
+  track_id: number;
+  title: string;
+  artist: string;
+  bpm: number;
+  camelot: string;
+  best_pad: string;
+  best_mode: SamplerMode;
+  slice_s: number;
+  hook_in_s: number;
+  hook_out_s: number;
+  dur_s: number;
+  score: number;
+}
+
 export interface CrateProfile {
   total_tracks: number;
   local_tracks: number;
@@ -92,6 +123,8 @@ export interface CrateProfile {
     score: number;
   }[];
   summary: string;
+  sampler_bank?: SamplerBankItem[];
+  trained_sampler?: Record<string, LearnedStyle>;
 }
 
 export interface Decision {
@@ -110,13 +143,32 @@ export interface Decision {
 export interface Health {
   ok: boolean;
   jev_online: boolean;
-  voice: { groq: boolean; kokoro: boolean };
+  voice: { groq: boolean; kokoro: boolean; stt?: boolean; groq_tts?: boolean; groq_tts_retry_s?: number };
   music_dir: string;
   music_dir_exists: boolean;
   tracks: number;
   set_id: number | null;
   phase: Phase;
   vibe: Vibe;
+  mix_style?: MixStyle;
+  flair?: Flair;
+  app?: string;
+  listener?: string;
+  needs_name?: boolean;
+}
+
+/** One played track in the set history (title etc. are null once a track has been removed). */
+export interface HistoryRow {
+  id: number;
+  track_id: number;
+  started_at: number;
+  transition: string | null;
+  source: string | null;
+  phase: string | null;
+  title: string | null;
+  artist: string | null;
+  bpm: number | null;
+  camelot: string | null;
 }
 
 export type ServerEvent =
@@ -128,14 +180,16 @@ export type ServerEvent =
   | { type: "phase"; phase: Phase; vibe: Vibe; source: string }
   | { type: "set_started"; set_id: number; vibe: Vibe; phase: Phase }
   | { type: "played"; track_id: number; played: number }
+  | { type: "profile"; name: string }
   | { type: "library_change"; added: string[]; removed: number; changed: number }
   | { type: "scan_reason"; reason: string }
   | { type: "mix_style"; mix_style: MixStyle }
+  | { type: "flair"; flair: Flair }
   | { type: "source_progress"; source: string; id: string; stage: string; title?: string; track_id?: number; error?: string }
   | ({ type: "radio" } & RadioStatus)
   | ({ type: "order" } & OrderStatus);
 
-export type OrderShape = "journey" | "build" | "peak";
+export type OrderShape = "auto" | "journey" | "build" | "peak" | "wave" | "chill";
 
 export interface OrderItem {
   id: number;
@@ -143,14 +197,21 @@ export interface OrderItem {
   energy: number;
   played: boolean;
   smooth: 0 | 1 | 2 | 3 | null; // how smooth the mix INTO this track is
+  target_energy?: number;
+  phase?: Phase;
+  key_dist?: number | null;
+  bpm_delta?: number | null;
 }
 
 export interface OrderStatus {
   active: boolean;
   shape: OrderShape;
+  resolved_shape?: Exclude<OrderShape, "auto">;
   scope: "library" | "audius" | "stream";
   total: number;
   smooth_pct: number | null;
+  harmonic_pct?: number | null;
+  duration_s?: number;
   items: OrderItem[];
 }
 
@@ -168,4 +229,6 @@ export interface VoiceLine {
   text: string;
   source: string;
   audio_url: string | null;
+  /** No natural voice available right now: show the line, do not read it in a robot voice. */
+  silent?: boolean;
 }

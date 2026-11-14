@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../api";
 import type { OrderShape, OrderStatus, TrackSummary } from "../types";
 import { AudiusPanel, type SourceStatus } from "./AudiusPanel";
 import { fmtTime } from "./DeckView";
@@ -17,6 +18,7 @@ interface Props {
   onScan: (force: boolean) => void;
   onLoad: (trackId: number) => void;
   onMixIn: (trackId: number) => void;
+  onSampleSong?: (trackId: number) => void;
   onAddFiles: (files: File[]) => void;
   onOpenFolder: () => void;
   upload: number | null; // 0..1 while uploading
@@ -26,7 +28,7 @@ interface Props {
   onTab: (tab: LibraryTab) => void;
   onStation: (query: string | null, genre: string | null, source?: "audius" | "stream") => void;
   order: OrderStatus | null;
-  onOrder: (active: boolean, shape?: OrderShape) => void;
+  onOrder: (active: boolean, shape?: OrderShape, pinNextId?: number) => void;
 }
 
 type SortKey = "artist" | "title" | "bpm" | "camelot" | "energy" | "duration" | "genre";
@@ -39,6 +41,13 @@ function camelotDist(a: string, b: string): number {
   return d + (pa[1] === pb[1] ? 0 : 1);
 }
 
+function sourceLabel(src: string): string {
+  if (src === "youtube" || src === "ytmusic") return "YT";
+  if (src === "tiktok") return "TIKTOK";
+  if (src === "audius") return "AUDIUS";
+  return src.toUpperCase();
+}
+
 export function Library(p: Props) {
   const { tracks, playingIds, refCamelot, refBpm, scan, musicDir, onScan, onLoad } = p;
   const [q, setQ] = useState("");
@@ -47,14 +56,34 @@ export function Library(p: Props) {
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "artist", dir: 1 });
   const [matchOnly, setMatchOnly] = useState(false);
   const [tab, setTab] = useState<LibraryTab>("mine");
+  const [sourceFilter, setSourceFilter] = useState<"all" | "local" | "streams">("all");
+  const [deletedIds, setDeletedIds] = useState<Set<number>>(() => new Set());
+  const [deletingId, setDeletingId] = useState<number | null>(null);
   const ordered = !!p.order?.active;
   const planPos = useMemo(() => new Map((p.order?.active ? p.order.items : []).map((i) => [i.id, i])), [p.order]);
-  const byId = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
-  const localTracks = useMemo(() => tracks.filter((t) => !t.source), [tracks]);
+
+  useEffect(() => {
+    setDeletedIds((prev) => {
+      if (!prev.size) return prev;
+      const ids = new Set(tracks.map((t) => t.id));
+      const next = new Set([...prev].filter((id) => ids.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [tracks]);
+
+  const visibleTracks = useMemo(() => tracks.filter((t) => !deletedIds.has(t.id)), [tracks, deletedIds]);
+  const byId = useMemo(() => new Map(visibleTracks.map((t) => [t.id, t])), [visibleTracks]);
+  const localCount = useMemo(() => visibleTracks.filter((t) => !t.source).length, [visibleTracks]);
+  const streamCount = useMemo(() => visibleTracks.filter((t) => Boolean(t.source)).length, [visibleTracks]);
+  const filtered = useMemo(() => {
+    if (sourceFilter === "local") return visibleTracks.filter((t) => !t.source);
+    if (sourceFilter === "streams") return visibleTracks.filter((t) => Boolean(t.source));
+    return visibleTracks;
+  }, [visibleTracks, sourceFilter]);
 
   const rows = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    let list = localTracks.filter((t) =>
+    let list = filtered.filter((t) =>
       !needle || `${t.artist} ${t.title} ${t.genre} ${t.camelot} ${Math.round(t.bpm)}`.toLowerCase().includes(needle));
     if (matchOnly && refCamelot && refBpm) {
       list = list.filter((t) => camelotDist(refCamelot, t.camelot) <= 1 && Math.abs(t.bpm / refBpm - 1) <= 0.08);
@@ -70,7 +99,7 @@ export function Library(p: Props) {
       if (sort.key === "camelot") return (parseInt(va as string) - parseInt(vb as string) || String(va).localeCompare(String(vb))) * sort.dir;
       return (typeof va === "number" ? (va as number) - (vb as number) : String(va).localeCompare(String(vb))) * sort.dir;
     });
-  }, [localTracks, q, sort, matchOnly, refCamelot, refBpm, ordered, planPos]);
+  }, [filtered, q, sort, matchOnly, refCamelot, refBpm, ordered, planPos]);
 
   const th = (key: SortKey, label: string, cls = "") => (
     <th className={cls} onClick={() => setSort((s) => ({ key, dir: s.key === key ? (-s.dir as 1 | -1) : 1 }))}>
@@ -107,20 +136,48 @@ export function Library(p: Props) {
       <header className="panel-head">
         <span className="tabs">
           <button className={`tab tab-mine ${tab === "mine" ? "on" : ""}`} onClick={() => { setTab("mine"); p.onTab("mine"); }}
-            title="AUTO mixes your own local music">LIBRARY</button>
+            title="AUTO mixes your saved library crate">LIBRARY</button>
           <button className={`tab tab-audius ${tab === "audius" ? "on" : ""}`} onClick={() => { setTab("audius"); p.onTab("audius"); }}
             title="AUTO mixes Audius tracks from your search (free, legal, artist-uploaded)">AUDIUS</button>
           <button className={`tab tab-stream ${tab === "stream" ? "on" : ""}`} onClick={() => { setTab("stream"); p.onTab("stream"); }}
             title="Search YouTube Music (Amapiano, R&B, Afro House) or paste YouTube / TikTok links">YOUTUBE / TIKTOK</button>
         </span>
-        <button className={`btn small order-btn ${ordered ? "on" : ""}`} onClick={() => p.onOrder(!ordered)}
-          title="Arrange the whole set: energy arc + smooth key/tempo neighbours. AUTO plays it in order">
-          {ordered ? "● SMART ORDER" : "SMART ORDER"}
+        <button
+          className={`btn small order-btn ${ordered ? "on" : ""}`}
+          onClick={() => p.onOrder(!ordered, ordered ? undefined : (p.order?.shape ?? "auto"))}
+          title="Arrange the whole set: energy arc + smooth key/tempo neighbours. AUTO plays it in order"
+        >
+          {ordered
+            ? `● SMART ORDER ${p.order?.shape === "auto" ? `AUTO->${(p.order.resolved_shape ?? "journey").toUpperCase()}` : (p.order?.shape ?? "AUTO").toUpperCase()}`
+            : "SMART ORDER"}
         </button>
         {tab === "audius" ? <span className="dim">AUTO mixes from Audius - pick a genre or search an artist</span>
           : tab === "stream" ? <span className="dim">Search YouTube Music or paste a YouTube / TikTok URL to mix</span>
           : <>
-        <span className="mono dim">{rows.length}/{localTracks.length}</span>
+        <div className="lib-filter-pills" role="group" aria-label="Library source filter">
+          <button
+            type="button"
+            className={`lib-filter-btn ${sourceFilter === "all" ? "active" : ""}`}
+            onClick={() => setSourceFilter("all")}
+          >
+            ALL ({visibleTracks.length})
+          </button>
+          <button
+            type="button"
+            className={`lib-filter-btn ${sourceFilter === "local" ? "active" : ""}`}
+            onClick={() => setSourceFilter("local")}
+          >
+            LOCAL ({localCount})
+          </button>
+          <button
+            type="button"
+            className={`lib-filter-btn ${sourceFilter === "streams" ? "active" : ""}`}
+            onClick={() => setSourceFilter("streams")}
+          >
+            STREAMS ({streamCount})
+          </button>
+        </div>
+        <span className="mono dim">{rows.length}/{filtered.length}</span>
         <input className="search" placeholder="search artist, title, key, bpm..." value={q} onChange={(e) => setQ(e.target.value)} />
         <label className="chk" title="Only tracks that mix harmonically with the live deck">
           <input type="checkbox" checked={matchOnly} onChange={(e) => setMatchOnly(e.target.checked)} /> MATCH
@@ -142,7 +199,15 @@ export function Library(p: Props) {
         </>}
       </header>
       {ordered && p.order && (
-        <OrderStrip order={p.order} tracks={byId} playingIds={playingIds} onShape={(s) => p.onOrder(true, s)} />
+        <OrderStrip
+          order={p.order}
+          tracks={byId}
+          playingIds={playingIds}
+          onShape={(s) => p.onOrder(true, s)}
+          onPinNext={(tid) => p.onOrder(true, p.order?.shape ?? "auto", tid)}
+          onMixIn={p.onMixIn}
+          onReoptimize={() => p.onOrder(true, p.order?.shape ?? "auto")}
+        />
       )}
       {tab === "audius" && <AudiusPanel status={p.sourceStatus} onLoad={onLoad} onMixIn={p.onMixIn} onError={p.onError} onStation={(q, g) => p.onStation(q, g, "audius")} refCamelot={refCamelot} refBpm={refBpm} />}
       {tab === "stream" && <StreamPanel status={p.sourceStatus} onLoad={onLoad} onMixIn={p.onMixIn} onError={p.onError} onStation={(q, g, src) => p.onStation(q, g, src)} refCamelot={refCamelot} refBpm={refBpm} />}
@@ -150,11 +215,25 @@ export function Library(p: Props) {
         <div className="scanbar"><div style={{ width: `${scan.total ? (scan.done / scan.total) * 100 : 0}%` }} /><span>{scan.current}</span></div>
       )}
       {tab === "mine" && <div className="table-wrap">
-        {localTracks.length === 0 ? (
+        {visibleTracks.length === 0 ? (
           <div className="empty">
             <p>No tracks analysed yet.</p>
             <p className="dim">MUSIC_DIR = <span className="mono">{musicDir || "?"}</span></p>
-            <p className="dim">Press + ADD MUSIC, drag files here, or copy them into that folder. New files are picked up automatically.</p>
+            <p className="dim">Press + ADD MUSIC, drag files here, copy them into that folder, or add tracks from AUDIUS / YOUTUBE / TIKTOK.</p>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="empty">
+            <p>{sourceFilter === "local" ? "No local tracks in your crate yet." : "No saved stream tracks in your crate yet."}</p>
+            <p className="dim">
+              {sourceFilter === "local"
+                ? "Press + ADD MUSIC, drag files here, or switch to ALL / STREAMS to mix saved tracks."
+                : "Add tracks from the AUDIUS or YOUTUBE / TIKTOK tabs to save them into your crate."}
+            </p>
+          </div>
+        ) : rows.length === 0 ? (
+          <div className="empty">
+            <p>No matching tracks found.</p>
+            <p className="dim">Try clearing your search filter or turning off MATCH.</p>
           </div>
         ) : (
           <table>
@@ -171,7 +250,7 @@ export function Library(p: Props) {
                     draggable
                     className={`${playingIds.includes(t.id) ? "playing" : ""} ${op?.played && !playingIds.includes(t.id) ? "done" : ""}`}
                     onDragStart={(e) => {
-                      e.dataTransfer.setData("text/jevdj-track", String(t.id));
+                      e.dataTransfer.setData("text/nqdj-track", String(t.id));
                       e.dataTransfer.effectAllowed = "copy";
                     }}
                     onDoubleClick={() => p.onMixIn(t.id)}
@@ -184,7 +263,14 @@ export function Library(p: Props) {
                     )}
                     <td>{t.artist}</td>
                     <td className="t-title">
-                      {t.title}
+                      <span className="t-title-inner">
+                        <span className="ellipsis">{t.title}</span>
+                        {t.source && (
+                          <span className={`source-tag source-${t.source}`} title={`Saved ${t.source} track`}>
+                            {sourceLabel(t.source)}
+                          </span>
+                        )}
+                      </span>
                     </td>
                     <td className="num mono">{t.bpm.toFixed(1)}</td>
                     <td className={`num mono key ${kd === null ? "" : kd === 0 ? "k0" : kd === 1 ? "k1" : kd === 2 ? "k2" : ""}`}>{t.camelot}</td>
@@ -192,11 +278,43 @@ export function Library(p: Props) {
                     <td className="num mono dim">{fmtTime(t.duration).slice(0, -2)}</td>
                     <td className="dim">{t.genre}</td>
                     <td className="num row-actions">
-                      <button className="btn tiny go" onClick={() => p.onMixIn(t.id)} title="Smoothly mix this track in right now using Jev's transition brain">
+                      {p.onSampleSong && (
+                        <button
+                          className="btn tiny sb-lib-sample"
+                          onClick={() => p.onSampleSong?.(t.id)}
+                          title="Play a Smart Song Sample (best hook/vocal chop) of this song"
+                        >
+                          SAMPLE
+                        </button>
+                      )}
+                      <button className="btn tiny go" onClick={() => p.onMixIn(t.id)} title="Smoothly mix this track in right now using NQ DJ's transition brain">
                         MIX ▶
                       </button>
                       <button className="btn tiny" onClick={() => onLoad(t.id)} title="Load onto the idle deck / queue next">
                         LOAD
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-del"
+                        title="Remove track from crate"
+                        disabled={deletingId === t.id}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          if (deletingId === t.id) return;
+                          setDeletingId(t.id);
+                          try {
+                            await api.deleteTrack(t.id);
+                            setDeletedIds((prev) => new Set(prev).add(t.id));
+                            await Promise.all([api.library().catch(() => undefined), api.order().catch(() => undefined)]);
+                          } catch (err) {
+                            p.onError((err as Error).message || "Failed to remove track");
+                          } finally {
+                            setDeletingId((cur) => (cur === t.id ? null : cur));
+                          }
+                        }}
+                      >
+                        ×
                       </button>
                     </td>
                   </tr>

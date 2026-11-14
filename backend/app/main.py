@@ -1,4 +1,4 @@
-"""JevDJ backend: library analysis, the Jev brain, DJ voice and set history.
+"""NQ DJ backend: library analysis, the DJ brain, DJ voice and set history.
 
 Run: uvicorn app.main:app --reload   (from backend/)
 """
@@ -22,6 +22,7 @@ from typing import Any
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.analysis.audio_io import NATIVE, NotAudioError, check_audio, sniff, to_flac
@@ -35,10 +36,11 @@ from app.brain.jev import JevBrain
 from app.config import AUDIO_EXTENSIONS, Settings, settings as default_settings
 from app.db import Database
 from app.events import bus
-from app.voice.dj_voice import DJVoice
+from app.voice import commands as voice_commands
+from app.voice.dj_voice import DJVoice, clean_name
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-log = logging.getLogger("jevdj")
+log = logging.getLogger("nqdj")
 
 # Anything the browser cannot decode reliably (AIFF, AAC/Opus in MP4/WebM) is served as FLAC.
 MEDIA_TYPES = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac", ".ogg": "audio/ogg", ".m4a": "audio/mp4"}
@@ -51,8 +53,8 @@ class SetState:
         self.phase = "warm-up"
         self.played = 0
         self.phase_checked_at = 0
-        self.mix_style = "club"
-        self.flair = "creative"
+        self.mix_style = "auto"
+        self.flair = "auto"
 
 
 # ---------------------------------------------------------------- request bodies
@@ -111,10 +113,19 @@ class SoundboardLogBody(BaseModel):
     label: str
     source: str = "jev"  # user | jev
     reason: str = ""
+    mode: str = "auto"
+    track_id: int | None = None
+    slice_s: float | None = None
+
+
+class SamplerPickBody(BaseModel):
+    current_id: int | None = None
+    track_id: int | None = None
+    mode: str | None = None
 
 
 class FeedbackBody(BaseModel):
-    kind: str = "transition"  # transition | track
+    kind: str = "transition"  # transition | track | sampler
     value: float = Field(ge=-1, le=1)  # +1 fire, -1 nah
     style: str | None = None
     track_id: int | None = None
@@ -136,7 +147,22 @@ class PlayedBody(BaseModel):
 class VoiceBody(BaseModel):
     current_id: int | None = None
     next_id: int
-    mode: str = "next"  # intro | next | switch
+    mode: str = "next"  # intro | next | switch | ident (NQ FM station ident)
+
+
+class ProfileBody(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    speak: bool = True
+
+
+class CommandBody(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
+    current_id: int | None = None
+    speak: bool = True
+
+
+class SayBody(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
 
 
 class VibeBody(BaseModel):
@@ -156,8 +182,9 @@ class RadioBody(BaseModel):
 
 class OrderBody(BaseModel):
     active: bool = True
-    shape: str | None = None  # journey | build | peak
+    shape: str | None = None  # auto | journey | build | peak | wave | chill
     current_id: int | None = None
+    pin_next_id: int | None = None
 
 
 class GridBody(BaseModel):
@@ -178,8 +205,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     brain = JevBrain(settings.typesafe_api_key, settings.typesafe_model, settings.jev_threshold, log_decision, client=jev_client)
     voice = DJVoice(settings.groq_api_key, settings.groq_model, settings.voice_dir,
-                    settings.groq_tts_model, settings.groq_tts_voice)
+                    settings.groq_tts_model, settings.groq_tts_voice,
+                    db.get_setting("listener_name") or settings.listener_name)
     scan_lock = threading.Lock()
+    closing = threading.Event()  # set on shutdown: background workers stop quietly
     rng = random.Random()
     crate_profile: dict[str, Any] = {"data": None}
     base_data_dir = settings.voice_dir.parent if str(settings.db_path) == ":memory:" else settings.db_path.parent
@@ -213,6 +242,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 scan_library(db, settings.music_dir, progress=bus.publish, force=force)
                 refresh_crate_profile(log_it=True)
             except Exception as exc:
+                if closing.is_set():
+                    return  # the app shut down mid-scan: nothing to report
                 log.exception("scan failed")
                 bus.publish({"type": "scan_finished", "error": str(exc)})
             finally:
@@ -244,6 +275,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         try:
             from app.analysis.analyser import infer_genre
 
+            genre_updates: list[tuple[int, str]] = []
             for t in db.get_tracks_full():
                 g = (t.get("genre") or "").strip().lower()
                 if not g or g in ("youtube", "tiktok", "music", "entertainment", "people & blogs", "other", "unknown"):
@@ -258,20 +290,23 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                         title=str(t.get("title") or ""),
                         artist=str(t.get("artist") or ""),
                     )
-                    db._exec("UPDATE tracks SET genre = ? WHERE id = ?", (new_g, t["id"]))
+                    genre_updates.append((t["id"], new_g))
+            if genre_updates:
+                db.update_genres(genre_updates)
             crate_profile["data"] = db.train_crate_profile()
         except Exception as exc:
             log.warning("genre backfill / crate training skipped: %s", exc)
         if watcher:
             watcher.start()
         yield
+        closing.set()
         if watcher:
             watcher.stop()
         radio["active"] = False
         brain.close()
-        db.close()
+        db.close()  # waits for any query in flight, then refuses new ones
 
-    app = FastAPI(title="JevDJ", lifespan=lifespan)
+    app = FastAPI(title="NQ DJ", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -298,6 +333,9 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     def health() -> dict[str, Any]:
         return {
             "ok": True,
+            "app": "NQ DJ",
+            "listener": voice.listener,
+            "needs_name": not voice.listener,
             "jev_online": brain.online,
             "voice": voice.status,
             "music_dir": str(settings.music_dir),
@@ -367,7 +405,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     audius_busy: set[str] = set()
 
     def _mark_added(items: list[dict]) -> list[dict]:
-        """Flag tracks already in the library and use Jev's own analysis (energy, BPM, key) for them."""
+        """Flag tracks already in the library and use NQ DJ's own analysis (energy, BPM, key) for them."""
         have = db.source_ids("audius")
         out = []
         for t in items:
@@ -538,23 +576,30 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     # ------------------------------------------------------------ SMART ORDER
 
-    order: dict[str, Any] = {"active": False, "shape": "journey", "ids": [], "scope": "library", "since": 0,
-                             "total": 0, "smooth_pct": None}
+    order: dict[str, Any] = {"active": False, "shape": "auto", "resolved_shape": "journey", "ids": [],
+                             "scope": "library", "since": 0, "total": 0, "smooth_pct": None,
+                             "harmonic_pct": None, "duration_s": 0, "fallback_crate": False}
     order_lock = threading.RLock()
 
-    def order_pool() -> tuple[list[dict[str, Any]], str]:
-        library = db.get_tracks_full()
+    def _library_pool(library: list[dict[str, Any]], current: dict[str, Any] | None) -> list[dict[str, Any]]:
+        local_only = [t for t in library if not t.get("source")]
+        if not local_only or (current and current.get("source")):
+            return list(library)
+        return local_only
+
+    def order_pool(current: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], str]:
+        library = db.list_tracks()
         if radio["active"]:
             pool = radio_pool()
             scope = "stream" if radio.get("source") == "stream" else "audius"
             return [t for t in library if t["id"] in pool], scope
-        return [t for t in library if not t.get("source")], "library"
+        return _library_pool(library, current), "library"
 
-    def order_played() -> list[int]:
-        """Tracks played since SMART ORDER was switched on (or since the last lap)."""
-        if state.set_id is None:
-            return []
-        return [h["track_id"] for h in db.history(state.set_id) if h["id"] > order["since"]]
+    def order_played(extra_ids: list[int] | None = None) -> list[int]:
+        """Tracks played in the active set (since order['since']) plus any client history."""
+        db_ids = ([h["track_id"] for h in db.history(state.set_id) if h["id"] > order["since"]]
+                  if state.set_id is not None else [])
+        return list(dict.fromkeys(db_ids + list(extra_ids or [])))
 
     def order_start_mark(current_id: int | None) -> int:
         """History id the plan counts plays after. The live track counts as played: it is on already."""
@@ -565,81 +610,176 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             return h[-1]["id"] - 1
         return h[-1]["id"]
 
-    def order_rebuild(current: dict[str, Any] | None) -> None:
+    def order_rebuild(
+        current: dict[str, Any] | None,
+        pin_next_id: int | None = None,
+        extra_played: list[int] | None = None,
+    ) -> dict[str, Any]:
         """Arrange everything not yet played into the best set, continuing from the current track."""
         with order_lock:
-            if current is None and state.set_id is not None:
-                last = db.recent_track_ids(state.set_id, 1)
-                current = db.get_track(last[0]) if last else None
-            pool, scope = order_pool()
-            played = order_played()
+            played = order_played(extra_played)
+            if current is None and played:
+                current = db.get_track(played[-1])
+            pool, scope = order_pool(current)
             cur_id = current["id"] if current else None
             head = [i for i in dict.fromkeys(played) if i != cur_id] + ([cur_id] if cur_id else [])
-            remaining = [t for t in pool if t["id"] not in set(head)]
+            head_set = set(head)
+            all_tracks = db.list_tracks()
+            by_id = {t["id"]: t for t in all_tracks}
+            played_tracks = [by_id[tid] for tid in head if tid in by_id]
+            if current is not None and cur_id not in by_id:
+                played_tracks.append(current)
+            remaining = rules.dedupe_tracks(
+                [t for t in pool if t["id"] not in head_set and t.get("bpm")
+                 and (t.get("duration") or 0) <= rules.MAX_TRACK_SECONDS],
+                played_tracks,
+            )
+            fallback_crate = False
+            if not remaining and scope in ("audius", "stream"):
+                # Radio station finished its analysed tracks: continue with unplayed crate tracks first.
+                crate_pool = _library_pool(all_tracks, current)
+                crate_rem = rules.dedupe_tracks(
+                    [t for t in crate_pool if t["id"] not in head_set and t.get("bpm")
+                     and (t.get("duration") or 0) <= rules.MAX_TRACK_SECONDS],
+                    played_tracks,
+                )
+                if not crate_rem:
+                    crate_rem = rules.dedupe_tracks(
+                        [t for t in all_tracks if t["id"] not in head_set and t.get("bpm")
+                         and (t.get("duration") or 0) <= rules.MAX_TRACK_SECONDS],
+                        played_tracks,
+                    )
+                if crate_rem:
+                    remaining = crate_rem
+                    fallback_crate = True
             total = len(head) + len(remaining)
-            if scope in ("audius", "stream"):
+            if scope in ("audius", "stream") and not fallback_crate:
                 total = max(total, len(radio["ids"]))
-            planned = smart.smart_order(remaining, order["shape"], current, offset=len(head), total=total,
-                                        taste=db.taste())
-            info = smart.describe(planned, current)
-            order.update(ids=head + [t["id"] for t in planned], scope=scope, total=total,
-                         smooth_pct=info["smooth_pct"])
-        bus.publish(order_status())
+            eff_shape = smart.resolve_shape(order["shape"], remaining, start=current, vibe=state.vibe,
+                                            offset=len(head), total=total)
+            pinned = next((t for t in remaining if t["id"] == pin_next_id), None) if pin_next_id is not None else None
+            if pinned is not None:
+                rest = [t for t in remaining if t["id"] != pin_next_id]
+                planned = [pinned] + smart.smart_order(rest, eff_shape, pinned, offset=len(head) + 1,
+                                                       total=total, taste=db.taste(), vibe=state.vibe)
+            else:
+                planned = smart.smart_order(remaining, eff_shape, current, offset=len(head), total=total,
+                                            taste=db.taste(), vibe=state.vibe)
+            info = smart.describe(planned, current, shape=eff_shape, offset=len(head), total=total)
+            order.update(ids=head + [t["id"] for t in planned], resolved_shape=eff_shape, scope=scope, total=total,
+                         smooth_pct=info["smooth_pct"], harmonic_pct=info["harmonic_pct"],
+                         duration_s=info["duration_s"], fallback_crate=fallback_crate)
+        status = order_status()
+        bus.publish(status)
+        return status
 
     def order_status() -> dict[str, Any]:
-        tracks = {t["id"]: t for t in db.get_tracks_full()}
+        tracks = {t["id"]: t for t in db.list_tracks()}
         played = set(order_played())
-        items, prev = [], None
+        eff_shape = order.get("resolved_shape") or "journey"
+        present = [tracks[i] for i in order["ids"] if i in tracks]
+        step_map = {
+            s["id"]: s
+            for s in smart.describe(present, None, shape=eff_shape, offset=0,
+                                    total=max(order["total"], len(present)))["steps"]
+        }
+        items = []
         for pos, i in enumerate(order["ids"]):
             t = tracks.get(i)
             if not t:
                 continue
-            items.append({"id": i, "pos": pos + 1, "energy": round(t.get("energy") or 0.5, 3),
-                          "played": i in played, "smooth": rules.transition_smoothness(prev, t) if prev else None})
-            prev = t
-        return {"type": "order", "active": order["active"], "shape": order["shape"], "scope": order["scope"],
-                "total": order["total"], "smooth_pct": order["smooth_pct"],
-                "items": items if order["active"] else []}
+            s = step_map.get(i, {})
+            items.append({
+                "id": i, "pos": pos + 1, "energy": round(t.get("energy") or 0.5, 3),
+                "target_energy": s.get("target_energy", 0.5), "phase": s.get("phase", "build"),
+                "played": i in played, "smooth": s.get("smooth"),
+                "key_dist": s.get("key_dist"), "bpm_delta": s.get("bpm_delta"),
+            })
+        return {
+            "type": "order", "active": order["active"], "shape": order["shape"],
+            "resolved_shape": order["resolved_shape"], "scope": order["scope"],
+            "total": order["total"], "smooth_pct": order["smooth_pct"],
+            "harmonic_pct": order["harmonic_pct"], "duration_s": order["duration_s"],
+            "items": items if order["active"] else [],
+        }
 
-    def order_stale(pool: list[dict[str, Any]], scope: str) -> bool:
+    def order_stale(pool: list[dict[str, Any]], scope: str, extra_played: list[int] | None = None) -> bool:
+        if scope != order["scope"]:
+            return True
         known = set(order["ids"])
-        return scope != order["scope"] or any(t["id"] not in known for t in pool)
+        played_ids = set(order_played(extra_played)) | known
+        all_tracks = db.list_tracks()
+        by_id = {t["id"]: t for t in all_tracks}
+        seen_tracks = [by_id[tid] for tid in played_ids if tid in by_id]
+        unseen = rules.dedupe_tracks(
+            [t for t in pool if t["id"] not in known and t.get("bpm")
+             and (t.get("duration") or 0) <= rules.MAX_TRACK_SECONDS],
+            seen_tracks,
+        )
+        return bool(unseen)
 
-    def order_pick(current: dict[str, Any] | None, exclude: list[int]) -> dict[str, Any] | None:
+    def order_pick(
+        current: dict[str, Any] | None,
+        exclude: list[int],
+        history_ids: list[int] | None = None,
+    ) -> dict[str, Any] | None:
         """Next track from the SMART ORDER (None = fall back to the normal brain)."""
-        pool, scope = order_pool()
-        pool_ids = {t["id"] for t in pool}
+        pool, scope = order_pool(current)
         cur_id = current["id"] if current else None
+        all_tracks = db.list_tracks()
+        by_id = {t["id"]: t for t in all_tracks}
 
-        def upcoming() -> list[int]:
-            played = set(order_played())
-            return [i for i in order["ids"]
-                    if i not in played and i != cur_id and i not in exclude and i in pool_ids]
+        def active_pool_ids() -> set[int]:
+            if order.get("fallback_crate") and scope in ("audius", "stream"):
+                return {t["id"] for t in all_tracks if t.get("bpm") and (t.get("duration") or 0) <= rules.MAX_TRACK_SECONDS}
+            return {t["id"] for t in pool}
 
-        up = upcoming()
+        def upcoming(extra: list[int] | None) -> list[int]:
+            played = set(order_played(extra))
+            if cur_id is not None:
+                played.add(cur_id)
+            blocked = played | set(exclude)
+            blocked_tracks = ([current] if current else []) + [by_id[i] for i in blocked if i in by_id]
+            pid_set = active_pool_ids()
+            out: list[int] = []
+            for i in order["ids"]:
+                if i in blocked or i not in pid_set:
+                    continue
+                t = by_id.get(i)
+                if t is None or any(rules.same_song(t, bt) for bt in blocked_tracks):
+                    continue
+                out.append(i)
+            return out
+
+        up = upcoming(history_ids)
         # Rebuild when the pool changed or the live track is not where the plan expected it
         # (a manual pick): the rest of the set is re-arranged to flow from what is playing.
         expected_prev = None
         if up:
             k = order["ids"].index(up[0])
             expected_prev = order["ids"][k - 1] if k > 0 else None
-        if order_stale(pool, scope) or not up or (cur_id is not None and expected_prev != cur_id):
+        if order_stale(pool, scope, history_ids) or not up or (cur_id is not None and expected_prev != cur_id):
+            order_rebuild(current, extra_played=history_ids)
+            up = upcoming(history_ids)
             if not up and order["ids"]:
-                order["since"] = order_start_mark(cur_id)  # every track played: start a new lap
-            order_rebuild(current)
-            up = upcoming()
+                # Entire library crate has been played in this set: only then start a fresh lap.
+                order["since"] = order_start_mark(cur_id)
+                order_rebuild(current)
+                up = upcoming(None)
         if not up:
             return None
-        nxt = next(t for t in pool if t["id"] == up[0])
+        nxt = by_id.get(up[0]) or next(t for t in pool if t["id"] == up[0])
         pos = order["ids"].index(nxt["id"])
         total = max(order["total"], len(order["ids"]))
-        phase = smart.phase_at(order["shape"], pos / max(total - 1, 1))
+        eff_shape = order.get("resolved_shape") or (order["shape"] if order["shape"] != "auto" else "journey")
+        phase = smart.phase_at(eff_shape, pos / max(total - 1, 1))
         if phase != state.phase:
             state.phase = phase
             bus.publish({"type": "phase", "phase": phase, "vibe": state.vibe, "source": "order"})
         smooth = rules.transition_smoothness(current, nxt) if current else None
         feel = "opener" if smooth is None else {0: "rough", 1: "okay", 2: "smooth", 3: "seamless"}[smooth]
-        reason = f"smart order {pos + 1}/{total} ({order['shape']}, {feel}): {rules.reason_line(current, nxt)}"
+        shown = f"auto->{eff_shape}" if order["shape"] == "auto" else order["shape"]
+        reason = f"smart order {pos + 1}/{total} ({shown}, {feel}): {rules.reason_line(current, nxt)}"
         d = log_decision({"set_id": state.set_id, "kind": "next_track", "source": "order",
                           "question": "next track in the SMART ORDER",
                           "answer": f"{nxt.get('artist')} - {nxt.get('title')}", "reason": reason})
@@ -666,26 +806,28 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 raise HTTPException(400, f"shape must be one of {smart.SHAPES}")
             order["shape"] = body.shape
         if not body.active:
-            order.update(active=False, ids=[])
+            order.update(active=False, ids=[], smooth_pct=None, harmonic_pct=None, duration_s=0, fallback_crate=False)
             status = order_status()
             bus.publish(status)
             return status
-        if not order["active"]:  # switching on: count plays from now; a new shape keeps the set's history
-            order.update(active=True, since=order_start_mark(body.current_id))
+        if not order["active"]:  # idle start marks after pre-order history; live deck keeps full-set history
+            since = order_start_mark(None) if body.current_id is None else 0
+            order.update(active=True, since=since, fallback_crate=False)
         current = db.get_track(body.current_id) if body.current_id else None
-        order_rebuild(current)
+        status = order_rebuild(current, pin_next_id=body.pin_next_id)
         pct = order["smooth_pct"]
+        shown = f"auto->{order['resolved_shape']}" if order["shape"] == "auto" else order["shape"]
         log_decision({"set_id": state.set_id, "kind": "order", "source": "rules", "question": "arrange the set",
-                      "answer": f"SMART ORDER: {order['shape']}",
-                      "reason": f"{len(order['ids'])} tracks from {order['scope']} arranged on the {order['shape']} "
+                      "answer": f"SMART ORDER: {shown}",
+                      "reason": f"{len(order['ids'])} tracks from {order['scope']} arranged on the {shown} "
                                 f"energy arc, {pct if pct is not None else '-'}% smooth transitions"})
-        return order_status()
+        return status
 
     # ------------------------------------------------------------ Online station (auto mix from Audius or YouTube/TikTok)
 
     radio: dict[str, Any] = {"active": False, "source": "audius", "query": None, "genre": None, "ids": [], "failed": set()}
     radio_lock = threading.Lock()
-    RADIO_AHEAD = 5  # keep this many analysed, unplayed station tracks ready so Jev has harmonic choices
+    RADIO_AHEAD = 5  # keep this many analysed, unplayed station tracks ready so NQ DJ has harmonic choices
     RADIO_AHEAD_ORDERED = 8  # SMART ORDER gets more tracks to arrange
 
     def _radio_have() -> dict[str, int]:
@@ -821,6 +963,28 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     def library_track(track_id: int) -> dict[str, Any]:
         return get_or_404(track_id)
 
+    @app.delete("/library/{track_id}")
+    def delete_library_track(track_id: int) -> dict[str, Any]:
+        t = db.get_track(track_id, full=False)
+        if not t or not db.delete_track(track_id):
+            raise HTTPException(404, f"track {track_id} not found")
+        if t.get("source_id") and t["source_id"] in radio.get("ids", []):
+            radio["ids"] = [i for i in radio["ids"] if i != t["source_id"]]
+        if t.get("source") in ("youtube", "tiktok"):
+            # The download lives in the app cache only: remove it with the crate entry.
+            try:
+                cached = Path(t["path"]).resolve()
+                if stream_dir.resolve() in cached.parents:
+                    cached.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("could not remove cached stream %s: %s", t.get("path"), exc)
+        if order["active"]:
+            order_rebuild(None)
+        refresh_crate_profile(log_it=False)
+        remaining = len(db.list_tracks())
+        bus.publish({"type": "scan_finished", "analysed": 0, "failed": 0, "quiet": True})
+        return {"ok": True, "deleted_id": track_id, "count": remaining}
+
     @app.get("/audio/{track_id}")
     def audio(track_id: int, request: Request):
         t = db.get_track(track_id, full=False)
@@ -846,7 +1010,15 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             dst = transcode_dir / f"{track_id}-{int(path.stat().st_mtime)}.flac"
             if not dst.exists():
                 transcode_dir.mkdir(parents=True, exist_ok=True)
-                to_flac(path, dst)
+                # Decode to a temp file first: a failed or interrupted decode must not leave a
+                # truncated FLAC behind that would then be served forever.
+                tmp = dst.with_name(f"{dst.stem}.{os.getpid()}-{threading.get_ident()}.part")
+                try:
+                    to_flac(path, tmp)
+                    tmp.replace(dst)
+                except Exception as exc:
+                    tmp.unlink(missing_ok=True)
+                    raise HTTPException(415, f"audio could not be decoded: {exc}") from exc
             return FileResponse(dst, media_type="audio/flac")
         return FileResponse(path, media_type=MEDIA_TYPES[{"mp3": ".mp3", "wav": ".wav", "flac": ".flac", "ogg": ".ogg"}[kind]])
 
@@ -870,6 +1042,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if body.vibe != "auto":
             state.phase = body.vibe
         bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
+        if order["active"] and order["shape"] == "auto":
+            order_rebuild(None)
         return {"vibe": state.vibe, "phase": state.phase}
 
     # ------------------------------------------------------------ brain
@@ -885,55 +1059,78 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if not library:
             raise HTTPException(409, "library is empty - scan your music folder first")
         current = db.get_track(body.current_id) if body.current_id else None
+        set_history_limit = max(settings.recent_block, 500)
+        recent = list(dict.fromkeys(list(body.history) + db.recent_track_ids(set_id, set_history_limit)))
         if radio["active"]:
             pool = radio_pool()
-            recent_ids = set(body.history[-settings.recent_block:]) | set(db.recent_track_ids(set_id, settings.recent_block))
+            recent_ids = set(recent)
             hard_block = set(body.exclude) | ({current["id"]} if current else set())
-            fresh = pool - recent_ids - hard_block
+            by_id_full = {t["id"]: t for t in library}
+            blocked_tracks = ([current] if current else []) + [by_id_full[i] for i in (recent_ids | hard_block) if i in by_id_full]
+
+            def _fresh_station(all_rows: list[dict[str, Any]], rpool: set[int]) -> list[dict[str, Any]]:
+                bmap = {t["id"]: t for t in all_rows}
+                btracks = ([current] if current else []) + [bmap[i] for i in (recent_ids | hard_block) if i in bmap]
+                return rules.dedupe_tracks(
+                    [t for t in all_rows if t["id"] in rpool and t["id"] not in recent_ids and t["id"] not in hard_block],
+                    btracks,
+                )
+
+            fresh_tracks = _fresh_station(library, pool)
             threading.Thread(target=radio_fill, daemon=True, name="radio-fill").start()
-            if not fresh and len(radio["ids"]) > len(pool) + len(radio["failed"]):
+            if not fresh_tracks and len(radio["ids"]) > len(pool) + len(radio["failed"]):
                 # Wait up to 8s for parallel radio_fill workers to finish a station track.
                 for _ in range(20):
                     await asyncio.sleep(0.4)
                     pool = radio_pool()
-                    fresh = pool - recent_ids - hard_block
-                    if fresh:
+                    library = db.get_tracks_full()
+                    fresh_tracks = _fresh_station(library, pool)
+                    if fresh_tracks:
                         break
-                if not fresh:
-                    all_tracks = db.get_tracks_full()
-                    is_stream = radio.get("source") == "stream"
-                    pool_repeat = [t for t in all_tracks if t["id"] in pool and t["id"] not in hard_block]
-                    same_src = [t for t in all_tracks if (t.get("source") in ("youtube", "tiktok") if is_stream else t.get("source") == "audius") and t["id"] not in hard_block]
-                    any_avail = [t for t in all_tracks if t["id"] not in hard_block]
-                    if pool_repeat:
-                        library = pool_repeat
-                    elif same_src:
-                        library = same_src
-                    elif any_avail:
-                        library = any_avail
-                    else:
-                        label = "YouTube/TikTok" if is_stream else "Audius"
-                        raise HTTPException(409, f"{label} station warming up - preparing the next track")
-                else:
-                    library = [t for t in db.get_tracks_full() if t["id"] in pool]
-            else:
+            if fresh_tracks:
                 station_tracks = [t for t in library if t["id"] in pool]
-                # If only 1-2 station tracks are analysed so far and none mix smoothly with `current`,
-                # blend in compatible already-analysed tracks so the DJ never throws in a clashing cut!
-                if current and 0 < len(station_tracks) <= 2:
-                    fresh_station = [t for t in station_tracks if t["id"] not in hard_block]
-                    if fresh_station and max((rules.transition_smoothness(current, t) for t in fresh_station), default=0) == 0:
-                        compat = [t for t in library if t["id"] not in pool and t["id"] not in hard_block
-                                  and rules.transition_smoothness(current, t) >= 2]
+                if current and 0 < len(fresh_tracks) <= 2:
+                    if max((rules.transition_smoothness(current, t) for t in fresh_tracks), default=0) == 0:
+                        compat = rules.dedupe_tracks(
+                            [t for t in library if t["id"] not in pool and t["id"] not in recent_ids
+                             and t["id"] not in hard_block and rules.transition_smoothness(current, t) >= 2],
+                            blocked_tracks,
+                        )
                         if compat:
                             station_tracks = station_tracks + compat[:4]
                 library = station_tracks or library
+            else:
+                all_tracks = db.get_tracks_full()
+                is_stream = radio.get("source") == "stream"
+                same_src_fresh = rules.dedupe_tracks(
+                    [t for t in all_tracks if (t.get("source") in ("youtube", "tiktok") if is_stream else t.get("source") == "audius")
+                     and t["id"] not in recent_ids and t["id"] not in hard_block],
+                    blocked_tracks,
+                )
+                any_fresh = rules.dedupe_tracks(
+                    [t for t in all_tracks if t["id"] not in recent_ids and t["id"] not in hard_block],
+                    blocked_tracks,
+                )
+                pool_repeat = [t for t in all_tracks if t["id"] in pool and t["id"] not in hard_block]
+                same_src = [t for t in all_tracks if (t.get("source") in ("youtube", "tiktok") if is_stream else t.get("source") == "audius") and t["id"] not in hard_block]
+                any_avail = [t for t in all_tracks if t["id"] not in hard_block]
+                if same_src_fresh:
+                    library = same_src_fresh
+                elif any_fresh:
+                    library = any_fresh
+                elif pool_repeat:
+                    library = pool_repeat
+                elif same_src:
+                    library = same_src
+                elif any_avail:
+                    library = any_avail
+                else:
+                    label = "YouTube/TikTok" if is_stream else "Audius"
+                    raise HTTPException(409, f"{label} station warming up - preparing the next track")
         else:
-            local_only = [t for t in library if not t.get("source")]
-            if local_only:
-                library = local_only
+            library = _library_pool(library, current)
 
-        # Every 5 tracks in auto vibe, Jev scores where the set should go next.
+        # Every 5 tracks in auto vibe, NQ DJ scores where the set should go next.
         if state.vibe == "auto" and state.played >= 5 and state.played - state.phase_checked_at >= 5:
             state.phase_checked_at = state.played
             last = [track_card(t) for t in (db.get_track(i) for i in db.recent_track_ids(set_id, 5)) if t]
@@ -942,11 +1139,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": res["source"]})
 
         if order["active"] and not body.switch:
-            picked = order_pick(current, body.exclude)
+            picked = order_pick(current, body.exclude, recent)
             if picked:
                 return picked
 
-        recent = list(dict.fromkeys(body.history[-settings.recent_block:] + db.recent_track_ids(set_id, settings.recent_block)))
         if body.switch and current:
             cands = rules.switch_candidates(current, library, recent, body.exclude)
             db.add_override(set_id, "switch_it_up", current["id"], "listener asked for a new direction")
@@ -1000,13 +1196,14 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         options = [s for s in rules.style_options(a, b, state.phase, state.mix_style, state.flair) if s not in body.exclude]
         plans = []
         for style in options[: body.limit]:
-            p = rules.plan_transition(a, b, style, start_s=body.start_s, mix_style=state.mix_style, flair=state.flair)
+            p = rules.plan_transition(a, b, style, start_s=body.start_s, mix_style=state.mix_style, flair=state.flair,
+                                      phase=state.phase)
             plans.append({**p.to_dict(), "source": "rules", "confidence": None, "fallback": "pre-listen alternative"})
         return plans
 
     @app.post("/brain/prelisten")
     def brain_prelisten(body: PrelistenLogBody) -> dict[str, Any]:
-        """Log what Jev heard when it pre-listened to the next mix."""
+        """Log what NQ DJ heard when it pre-listened to the next mix."""
         parts = []
         if body.switched_from:
             parts.append(f"switched from {body.switched_from}")
@@ -1022,14 +1219,14 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     @app.post("/brain/soundboard")
     def brain_soundboard(body: SoundboardLogBody) -> dict[str, Any]:
-        """Log a manual or auto-DJ soundboard / smart-chunk trigger."""
+        """Log a manual or auto-DJ smart auto sampler trigger."""
         src = "user" if body.source == "user" else "jev"
         saved = log_decision({
             "set_id": state.set_id, "kind": "soundboard", "source": src,
-            "question": "soundboard & smart chunk sampler",
+            "question": "smart auto sampler",
             "answer": body.label, "confidence": 0.92 if src == "jev" else None,
             "reason": body.reason or ("manual pad hit" if src == "user" else "auto phrase hype"),
-            "extra": {"pad": body.pad},
+            "extra": {"pad": body.pad, "mode": body.mode, "track_id": body.track_id, "slice_s": body.slice_s},
         })
         return {"decision_id": saved["id"]}
 
@@ -1043,26 +1240,101 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     @app.post("/feedback")
     def feedback(body: FeedbackBody) -> dict[str, Any]:
-        """Listener ratings. Jev learns bounded preferences from these (never its own code or rules)."""
+        """Listener ratings. NQ DJ learns bounded preferences from these (never its own code or rules)."""
         if body.kind == "transition" and body.style not in rules.TRANSITION_BARS:
             raise HTTPException(400, "unknown transition style")
+        if body.kind == "sampler" and not body.style:
+            raise HTTPException(400, "sampler feedback requires style")
         fid = db.add_feedback(state.set_id, body.kind, body.value, body.style, body.track_id, body.note)
         log_decision({"set_id": state.set_id, "kind": "feedback", "source": "user", "question": body.kind,
                       "answer": ("fire" if body.value > 0 else "nah") + (f" on {body.style}" if body.style else ""),
                       "reason": body.note})
-        return {"id": fid, "learned": db.learned_styles()}
+        return {"id": fid, "learned": db.learned_styles(), "sampler": db.learned_sampler()}
 
     @app.get("/learning")
     def learning() -> dict[str, Any]:
         prof = crate_profile.get("data") or refresh_crate_profile(log_it=False)
-        return {"styles": db.learned_styles(), "taste": db.taste(), "profile": prof}
+        return {"styles": db.learned_styles(), "sampler": db.learned_sampler(), "taste": db.taste(), "profile": prof}
 
     @app.post("/brain/train")
     def brain_train() -> dict[str, Any]:
-        """Train Jev and the rule engine on the listener's local music + YouTube/Audius crate."""
+        """Train NQ DJ and the rule engine on the listener's local music + YouTube/Audius crate."""
         ensure_set()
         prof = refresh_crate_profile(log_it=True)
-        return {"ok": True, "profile": prof, "styles": db.learned_styles()}
+        return {"ok": True, "profile": prof, "styles": db.learned_styles(), "sampler": db.learned_sampler()}
+
+    @app.post("/sampler/train")
+    def sampler_train() -> dict[str, Any]:
+        """Mine crate hooks and train smart auto sampler priors."""
+        ensure_set()
+        res = db.train_sampler()
+        crate_profile["data"] = db.train_crate_profile()
+        log_decision({
+            "set_id": state.set_id, "kind": "training", "source": "rules",
+            "question": "train smart auto sampler",
+            "answer": f"Trained sampler on {len(res['sampler_bank'])} crate hooks",
+            "reason": f"{len(res['learned_sampler'])} pad/mode weights learned",
+        })
+        return {
+            "ok": True, "sampler": res["learned_sampler"],
+            "bank": res["sampler_bank"], "profile": crate_profile["data"],
+        }
+
+    @app.get("/sampler/status")
+    def sampler_status() -> dict[str, Any]:
+        prof = crate_profile.get("data") or refresh_crate_profile(log_it=False)
+        return {"sampler": db.learned_sampler(), "bank": prof.get("sampler_bank", [])}
+
+    @app.post("/sampler/pick")
+    def sampler_pick(body: SamplerPickBody) -> dict[str, Any]:
+        """Choose a crate song + its best hook/sample window for Smart Song Sample (Auto)."""
+        def _format_pick(item: dict[str, Any], win: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "track_id": item["track_id"], "title": item["title"], "artist": item["artist"],
+                "bpm": item["bpm"], "camelot": item["camelot"], "best_pad": item["best_pad"],
+                "best_mode": item["best_mode"], "slice_s": item["slice_s"],
+                "hook_in_s": win["in_s"], "hook_out_s": win["out_s"], "dur_s": 8.0, "score": item["score"],
+            }
+
+        current = db.get_track(body.current_id) if body.current_id else None
+        if body.track_id is not None:
+            t = get_or_404(body.track_id)
+            win = rules.smart_song_sample_window(t)
+            items = db.mine_sampler_bank([t], limit=1)
+            item = items[0] if items else {
+                "track_id": t["id"], "title": t.get("title") or "", "artist": t.get("artist") or "",
+                "bpm": round(float(t.get("bpm") or 115.0), 1), "camelot": t.get("camelot") or "",
+                "best_pad": "beat_chunk", "best_mode": body.mode or "chop",
+                "slice_s": win["hook_s"], "score": 0.5,
+            }
+            return _format_pick(item, win)
+
+        cands = [
+            t for t in db.get_tracks_full()
+            if t.get("bpm") and (t.get("duration") or 0) <= rules.MAX_TRACK_SECONDS and t["id"] != body.current_id
+        ]
+        if not cands:
+            if current and current.get("bpm"):
+                cands = [current]
+            else:
+                raise HTTPException(409, "no analysed tracks available to sample")
+        bank = db.mine_sampler_bank(cands, limit=min(len(cands), 24))
+        if not bank:
+            raise HTTPException(409, "no analysed tracks available to sample")
+        by_id = {t["id"]: t for t in cands}
+        weights = db.learned_sampler()
+        scored = sorted(
+            bank,
+            key=lambda item: -(
+                item["score"]
+                + (rules.transition_smoothness(current, by_id[item["track_id"]]) * 0.35 if current else 0.0)
+                + weights.get(item["best_pad"], {}).get("bonus", 0.0)
+                + weights.get(f"mode:{item['best_mode']}", {}).get("bonus", 0.0)
+            ),
+        )
+        chosen = rng.choice(scored[:3])
+        win = rules.smart_song_sample_window(by_id[chosen["track_id"]])
+        return _format_pick(chosen, win)
 
     @app.get("/brain/profile")
     def brain_profile() -> dict[str, Any]:
@@ -1072,8 +1344,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     def learning_reset() -> dict[str, Any]:
         db.reset_learning()
         log_decision({"set_id": state.set_id, "kind": "feedback", "source": "user", "question": "reset",
-                      "answer": "learning reset", "reason": "listener cleared Jev's learned move preferences"})
-        return {"styles": {}}
+                      "answer": "learning reset", "reason": "listener cleared NQ DJ's learned move preferences"})
+        return {"styles": {}, "sampler": {}}
 
     @app.post("/set/mix-style")
     def set_mix_style(body: MixStyleBody) -> dict[str, Any]:
@@ -1127,6 +1399,12 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if not rows:
             raise HTTPException(404, "no set history yet")
         start = rows[0]["started_at"]
+
+        def name_of(r: dict[str, Any]) -> str:
+            # A track removed from the crate since it played has no title/artist any more.
+            title = r["title"] or f"(removed track #{r['track_id']})"
+            return f"{r['artist']} - {title}" if r["artist"] else title
+
         if format == "json":
             payload = {
                 "set_id": sid,
@@ -1140,15 +1418,15 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 "decisions": db.list_decisions(1000, sid),
             }
             return PlainTextResponse(json.dumps(payload, indent=2), media_type="application/json",
-                                     headers={"Content-Disposition": f'attachment; filename="jevdj-set-{sid}.json"'})
-        lines = [f"JevDJ set #{sid} - {time.strftime('%Y-%m-%d %H:%M', time.localtime(start))}", ""]
+                                     headers={"Content-Disposition": f'attachment; filename="nqdj-set-{sid}.json"'})
+        lines = [f"NQ DJ set #{sid} - {time.strftime('%Y-%m-%d %H:%M', time.localtime(start))}", ""]
         for i, r in enumerate(rows, 1):
             off = int(r["started_at"] - start)
-            name = f"{r['artist']} - {r['title']}" if r["artist"] else r["title"]
-            lines.append(f"{i:02d}. [{off // 3600:d}:{off % 3600 // 60:02d}:{off % 60:02d}] {name}  "
-                         f"({r['bpm']:.0f} BPM, {r['camelot']})  via {r['transition'] or 'start'}")
+            tempo = f"{r['bpm']:.0f} BPM" if r["bpm"] else "? BPM"
+            lines.append(f"{i:02d}. [{off // 3600:d}:{off % 3600 // 60:02d}:{off % 60:02d}] {name_of(r)}  "
+                         f"({tempo}, {r['camelot'] or '?'})  via {r['transition'] or 'start'}")
         return PlainTextResponse("\n".join(lines) + "\n",
-                                 headers={"Content-Disposition": f'attachment; filename="jevdj-set-{sid}.txt"'})
+                                 headers={"Content-Disposition": f'attachment; filename="nqdj-set-{sid}.txt"'})
 
     # ------------------------------------------------------------ voice
 
@@ -1156,14 +1434,80 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     async def voice_line(body: VoiceBody) -> dict[str, Any]:
         nxt = get_or_404(body.next_id)
         cur = db.get_track(body.current_id, full=False) if body.current_id else None
+        mode = body.mode if body.mode in ("intro", "next", "switch", "ident") else "next"
         res = await voice.line({
             "next_title": nxt["title"], "next_artist": nxt["artist"], "next_genre": nxt["genre"],
-            "next_bpm": nxt["bpm"] or 0, "current_title": cur["title"] if cur else None, "phase": state.phase,
-            "mode": body.mode,
+            "next_bpm": nxt["bpm"] or 0, "next_key": nxt.get("camelot"),
+            "current_title": cur["title"] if cur else None,
+            "current_bpm": (cur or {}).get("bpm"), "current_key": (cur or {}).get("camelot"),
+            "energy_delta": (nxt.get("energy") or 0.5) - (cur.get("energy") or 0.5) if cur else None,
+            "phase": state.phase, "played": state.played, "mode": mode,
         })
         log_decision({"set_id": state.set_id, "kind": "voice", "source": res["source"],
                       "question": "DJ voice line", "answer": res["text"]})
         return res
+
+    # ------------------------------------------------------------ listener profile + voice mode
+
+    @app.get("/profile")
+    def profile_get() -> dict[str, Any]:
+        return {"name": voice.listener, "needs_name": not voice.listener}
+
+    @app.post("/profile")
+    async def profile_set(body: ProfileBody) -> dict[str, Any]:
+        """NQ DJ asks who is listening; the answer is remembered on this machine."""
+        name = clean_name(body.name)
+        if not name:
+            raise HTTPException(400, "that name has no letters in it")
+        db.set_setting("listener_name", name)
+        voice.listener = name
+        bus.publish({"type": "profile", "name": name})
+        hello = voice_commands.reply({"action": "set_name", "name": name}, name, rng)
+        greeting = await voice.say(hello) if body.speak else {"text": hello, "source": "template", "audio_url": None}
+        return {"name": name, "needs_name": False, "reply": greeting}
+
+    @app.post("/voice/transcribe")
+    async def voice_transcribe(file: UploadFile = File(...)) -> dict[str, Any]:
+        """Speech to text for voice mode (works in the desktop app, where browsers' own
+        speech recognition is not available)."""
+        data = await file.read(8 << 20)
+        if len(data) < 800:
+            raise HTTPException(400, "that recording was too short - hold the button while you talk")
+        try:
+            text = await asyncio.to_thread(voice.transcribe, data, _safe_name(file.filename or "speech.webm"))
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(502, f"could not understand the recording: {str(exc)[:160]}") from exc
+        return {"text": text}
+
+    @app.post("/voice/command")
+    async def voice_command(body: CommandBody) -> dict[str, Any]:
+        """Voice mode: what did the listener ask for? Returns one action for the decks and
+        NQ DJ's spoken answer. Parsing is local (instant, free); only the answer's audio may
+        use the voice API, and repeated answers come from the cache."""
+        current = db.get_track(body.current_id, full=False) if body.current_id else None
+        cmd = voice_commands.parse(body.text, db.list_tracks(), current)
+        if cmd["action"] == "set_name":
+            db.set_setting("listener_name", cmd["name"])
+            voice.listener = cmd["name"]
+            bus.publish({"type": "profile", "name": cmd["name"]})
+        elif cmd["action"] == "vibe":
+            state.vibe = state.phase = cmd["vibe"]
+            bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
+            if order["active"] and order["shape"] == "auto":
+                order_rebuild(None)
+        text = voice_commands.reply(cmd, voice.listener, rng)
+        res = await voice.say(text) if body.speak else {"text": text, "source": "template", "audio_url": None}
+        log_decision({"set_id": state.set_id, "kind": "voice_cmd", "source": "user", "question": body.text[:200],
+                      "answer": cmd["action"], "reason": text})
+        return {**cmd, "heard": body.text, "reply": res}
+
+    @app.post("/voice/say")
+    async def voice_say(body: SayBody) -> dict[str, Any]:
+        """Audio for a line NQ DJ already decided to say. Kept apart from /voice/command so the
+        action runs at once and the voice follows, instead of the action waiting on speech synthesis."""
+        return await voice.say(DJVoice.clean(body.text) or "Sharp.")
 
     @app.get("/voice/audio/{name}")
     def voice_audio(name: str) -> FileResponse:
@@ -1190,7 +1534,34 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         finally:
             bus.unsubscribe(q)
 
+    # ------------------------------------------------------------ desktop app / single-port mode
+
+    # The UI calls the backend under /api (the Vite dev server proxies that prefix away). Accepting
+    # the prefix here lets this server host the built UI on its own port, with no proxy in between.
+    app.add_middleware(_StripApiPrefix)
+    ui = settings.frontend_dir
+    if ui and (ui / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=ui, html=True), name="ui")  # after every API route
+
     return app
+
+
+class _StripApiPrefix:
+    """ASGI middleware: /api/health -> /health (HTTP and WebSocket)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] in ("http", "websocket"):
+            path = scope.get("path", "")
+            if path == "/api" or path.startswith("/api/"):
+                scope = dict(scope)
+                scope["path"] = path[4:] or "/"
+                raw = scope.get("raw_path")
+                if isinstance(raw, bytes) and raw.startswith(b"/api"):
+                    scope["raw_path"] = raw[4:] or b"/"
+        await self.app(scope, receive, send)
 
 
 def _safe_name(name: str) -> str:

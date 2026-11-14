@@ -1,8 +1,25 @@
 import type {
-  CrateProfile, Decision, Flair, Health, LearnedStyle, MixStyle, NextResponse, OrderShape, OrderStatus, RadioStatus, ServerEvent, TrackDetail, TrackSummary, TransitionPlan, Vibe, VoiceLine,
+  CrateProfile, Decision, Flair, Health, HistoryRow, LearnedStyle, MixStyle, NextResponse, OrderShape, OrderStatus, RadioStatus, SamplerBankItem, SamplerMode, ServerEvent, SongSamplePick, TrackDetail, TrackSummary, TransitionPlan, Vibe, VoiceLine,
 } from "./types";
 
 export const API = "/api";
+
+/** What NQ DJ understood from a typed / spoken request, and its answer. */
+export interface CommandResult {
+  action: string;
+  heard: string;
+  reply: VoiceLine;
+  track_id?: number;
+  title?: string;
+  vibe?: Vibe;
+  delta?: number;
+  level?: number;
+  name?: string;
+  shape?: OrderShape;
+  active?: boolean;
+  mode?: SamplerMode;
+  mix_style?: MixStyle;
+}
 
 export interface AudiusTrack {
   id: string;
@@ -13,7 +30,7 @@ export interface AudiusTrack {
   bpm: number | null;
   key: string | null;
   camelot: string | null;
-  energy: number | null; // Jev's measurement: only once the track is added
+  energy: number | null; // NQ DJ's measurement: only once the track is added
   plays: number;
   artwork: string | null;
   permalink: string | null;
@@ -48,6 +65,7 @@ export const api = {
   health: () => req<Health>("/health"),
   library: () => req<TrackSummary[]>("/library"),
   track: (id: number) => req<TrackDetail>(`/library/${id}`),
+  deleteTrack: (trackId: number) => req<{ ok: boolean; deleted_id: number; count: number }>(`/library/${trackId}`, { method: "DELETE" }),
   scan: (force = false) => post<{ started: boolean; files: number }>("/library/scan", { force }),
   audioUrl: (id: number) => `${API}/audio/${id}`,
   startSet: (vibe: Vibe) => post<{ set_id: number; vibe: Vibe }>("/set/start", { vibe }),
@@ -78,8 +96,20 @@ export const api = {
   played: (track_id: number, transition: string | null, source: string | null) =>
     post("/history/played", { track_id, transition, source }),
   decisions: (limit = 80) => req<Decision[]>(`/decisions?limit=${limit}`),
-  voiceLine: (current_id: number | null, next_id: number, mode: "intro" | "next" | "switch" = "next") =>
+  voiceLine: (current_id: number | null, next_id: number, mode: "intro" | "next" | "switch" | "ident" = "next") =>
     post<VoiceLine>("/voice/line", { current_id, next_id, mode }),
+  history: () => req<HistoryRow[]>("/history"),
+  profile: () => req<{ name: string; needs_name: boolean }>("/profile"),
+  setProfile: (name: string) => post<{ name: string; needs_name: boolean; reply: VoiceLine }>("/profile", { name }),
+  /** speak=false: the answer text comes back at once; fetch its audio with say() while the action runs. */
+  command: (text: string, current_id: number | null, speak = false) =>
+    post<CommandResult>("/voice/command", { text, current_id, speak }),
+  say: (text: string) => post<VoiceLine>("/voice/say", { text }),
+  transcribe: (audio: Blob) => {
+    const form = new FormData();
+    form.append("file", audio, audio.type.includes("ogg") ? "speech.ogg" : audio.type.includes("mp4") ? "speech.mp4" : "speech.webm");
+    return req<{ text: string }>("/voice/transcribe", { method: "POST", body: form });
+  },
   exportUrl: (format: "json" | "txt") => `${API}/history/export?format=${format}`,
   audiusSearch: (q: string) => req<AudiusTrack[]>(`/sources/audius/search?q=${encodeURIComponent(q)}&limit=40`),
   audiusTrending: (genre: string) => req<AudiusTrack[]>(`/sources/audius/trending?genre=${encodeURIComponent(genre)}&limit=40`),
@@ -91,19 +121,41 @@ export const api = {
   radioStop: () => post<RadioStatus>("/radio/stop"),
   setFlair: (flair: Flair) => post("/set/flair", { flair }),
   order: () => req<OrderStatus>("/set/order"),
-  setOrder: (active: boolean, shape: OrderShape | null, current_id: number | null) =>
-    post<OrderStatus>("/set/order", { active, shape, current_id }),
+  setOrder: (active: boolean, shape: OrderShape | null, current_id: number | null, pin_next_id: number | null = null) =>
+    post<OrderStatus>("/set/order", { active, shape, current_id, pin_next_id }),
   feedback: (value: 1 | -1, style: string, note?: string) =>
     post<{ learned: Record<string, LearnedStyle> }>("/feedback", { kind: "transition", value, style, note }),
-  learning: () => req<{ styles: Record<string, LearnedStyle>; profile?: CrateProfile }>("/learning"),
-  trainBrain: () => post<{ ok: boolean; profile: CrateProfile; styles: Record<string, LearnedStyle> }>("/brain/train"),
+  samplerFeedback: (value: 1 | -1, style: string, note?: string) =>
+    post<{ learned: Record<string, LearnedStyle>; sampler: Record<string, LearnedStyle> }>("/feedback", {
+      kind: "sampler",
+      value,
+      style,
+      note,
+    }),
+  learning: () =>
+    req<{ styles: Record<string, LearnedStyle>; sampler?: Record<string, LearnedStyle>; profile?: CrateProfile }>("/learning"),
+  trainBrain: () =>
+    post<{ ok: boolean; profile: CrateProfile; styles: Record<string, LearnedStyle>; sampler?: Record<string, LearnedStyle> }>("/brain/train"),
+  trainSampler: () =>
+    post<{ ok: boolean; sampler: Record<string, LearnedStyle>; bank: SamplerBankItem[]; profile: CrateProfile }>("/sampler/train"),
+  samplerStatus: () =>
+    req<{ sampler: Record<string, LearnedStyle>; bank: SamplerBankItem[] }>("/sampler/status"),
+  samplerPick: (body: { current_id?: number | null; track_id?: number | null; mode?: SamplerMode | null } = {}) =>
+    post<SongSamplePick>("/sampler/pick", body),
   resetLearning: () => post("/learning/reset"),
   alternatives: (from_id: number, to_id: number, start_s: number | null, exclude: string[]) =>
     post<TransitionPlan[]>("/brain/alternatives", { from_id, to_id, start_s, exclude }),
   prelistenLog: (body: { score: number; style: string; issues: string[]; fixes: string[]; beat_error_ms: number | null;
     switched_from?: string | null; render_ms?: number }) => post("/brain/prelisten", body),
-  soundboardLog: (pad: string, label: string, source: "user" | "jev", reason: string) =>
-    post<{ decision_id: number }>("/brain/soundboard", { pad, label, source, reason }),
+  soundboardLog: (
+    pad: string,
+    label: string,
+    source: "user" | "jev",
+    reason: string,
+    mode: SamplerMode = "auto",
+    track_id: number | null = null,
+    slice_s: number | null = null,
+  ) => post<{ decision_id: number }>("/brain/soundboard", { pad, label, source, reason, mode, track_id, slice_s }),
 };
 
 /** Reconnecting WebSocket for /events. */

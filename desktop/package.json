@@ -1,0 +1,16 @@
+{
+  "name": "nqdj-desktop",
+  "productName": "NQ DJ",
+  "version": "0.2.0",
+  "description": "NQ DJ desktop app: starts the local backend and opens the booth in its own window",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build-ui": "npm --prefix ../frontend run build",
+    "desktop": "npm run build-ui && electron ."
+  },
+  "devDependencies": {
+    "electron": "^37.0.0"
+  }
+}

@@ -1,19 +1,32 @@
 import type { AutoState } from "../audio/autodj";
+import type { Soundboard } from "../audio/soundboard";
 import { useEffect, useState } from "react";
-import { api } from "../api";
-import type { CrateProfile, Decision, LearnedStyle, RadioStatus } from "../types";
+import { api, type CommandResult } from "../api";
+import type { CrateProfile, Decision, LearnedStyle, RadioStatus, SamplerBankItem } from "../types";
+import { AskDJ } from "./AskDJ";
+import { SetList } from "./SetList";
+
+/** Badge text for who decided: "jev" is the wire name of the AI brain, shown as NQ DJ. */
+const srcLabel = (s: string) => (s === "jev" ? "NQ DJ" : s.toUpperCase());
 
 const STYLE_LABEL: Record<string, string> = {
   long_blend: "LONG BLEND", quick_cut: "QUICK CUT", filter_fade: "FILTER FADE", echo_out: "ECHO OUT",
   wash_out: "WASH OUT", brake: "BRAKE", loop_roll: "LOOP ROLL", chop: "CHOP", tease: "TEASE", rewind: "REWIND",
   log_drum_swap: "LOG DRUM SWAP", word_play: "WORD PLAY", double_drop: "DOUBLE DROP", siren_spin: "SIREN SPIN",
-  stem_mashup: "STEM MASHUP",
+  stem_mashup: "STEM MASHUP", smart_fade: "SMART FADE", smart_transition: "SMART TRANSITION",
 };
 
 const KIND_LABEL: Record<string, string> = {
   next_track: "NEXT", smoothness: "SMOOTH", transition_style: "STYLE", vocal_check: "VOCALS",
   set_phase: "PHASE", override: "OVERRIDE", voice: "VOICE", source: "SOURCE", grid_fix: "GRID", feedback: "RATED",
-  prelisten: "EARS", soundboard: "FX PAD", training: "TRAINED",
+  prelisten: "EARS", soundboard: "FX PAD", sampler: "SAMPLER", training: "TRAINED", voice_cmd: "ASKED", order: "ORDER",
+};
+
+const SAMPLER_KEY_LABEL: Record<string, string> = {
+  air_horn: "AIR HORN", dub_siren: "DUB SIREN", log_drum: "LOG DRUM", whistle: "WHISTLE",
+  laser: "LASER", sub_drop: "808 DROP", vocal_chunk: "VOX CHUNK", beat_chunk: "BEAT CHOP",
+  live_mashup: "4B MASHUP", song_adlib: "SONG AD-LIB",
+  "mode:shot": "MODE: SHOT", "mode:loop": "MODE: LOOP", "mode:stutter": "MODE: STUTTER", "mode:chop": "MODE: CHOP",
 };
 
 function Conf({ value }: { value: number | null | undefined }) {
@@ -35,25 +48,43 @@ function answerText(a: unknown): string {
 interface Props {
   auto: AutoState;
   decisions: Decision[];
+  soundboard: Soundboard;
   onVeto: () => void;
   onPickAnother: () => void;
   onMixNow: () => void;
   onSwitch: () => void;
   radio: RadioStatus | null;
   onRate: (v: 1 | -1) => void;
+  playedTick: number; // bumps when a track starts, so the set list refreshes
+  onCommand: (text: string) => Promise<CommandResult>;
+  canTranscribe: boolean;
+  listener: string;
+  onRename: () => void;
+  onListening: (on: boolean) => void;
 }
 
-function Learned({ onClose }: { onClose: () => void }) {
+function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () => void }) {
   const [styles, setStyles] = useState<Record<string, LearnedStyle> | null>(null);
+  const [samplerWeights, setSamplerWeights] = useState<Record<string, LearnedStyle>>({});
+  const [bank, setBank] = useState<SamplerBankItem[]>([]);
   const [profile, setProfile] = useState<CrateProfile | null>(null);
   const [training, setTraining] = useState(false);
+  const [trainingSampler, setTrainingSampler] = useState(false);
 
   useEffect(() => {
     void api.learning().then((l) => {
       setStyles(l.styles);
+      if (l.sampler) setSamplerWeights(l.sampler);
       if (l.profile) setProfile(l.profile);
+      if (l.profile?.sampler_bank) setBank(l.profile.sampler_bank);
+      soundboard.applyLearned(l.sampler, l.profile?.sampler_bank);
     }).catch(() => setStyles({}));
-  }, []);
+    void api.samplerStatus().then((s) => {
+      setSamplerWeights(s.sampler ?? {});
+      setBank(s.bank ?? []);
+      soundboard.applyLearned(s.sampler, s.bank);
+    }).catch(() => undefined);
+  }, [soundboard]);
 
   const runTrain = async () => {
     setTraining(true);
@@ -61,12 +92,30 @@ function Learned({ onClose }: { onClose: () => void }) {
       const r = await api.trainBrain();
       setStyles(r.styles);
       setProfile(r.profile);
+      const nextSampler = r.sampler ?? r.profile?.trained_sampler;
+      if (nextSampler) setSamplerWeights(nextSampler);
+      if (r.profile?.sampler_bank) setBank(r.profile.sampler_bank);
+      soundboard.applyLearned(nextSampler, r.profile?.sampler_bank);
     } finally {
       setTraining(false);
     }
   };
 
+  const runTrainSampler = async () => {
+    setTrainingSampler(true);
+    try {
+      const r = await api.trainSampler();
+      setSamplerWeights(r.sampler ?? {});
+      setBank(r.bank ?? []);
+      if (r.profile) setProfile(r.profile);
+      soundboard.applyLearned(r.sampler, r.bank);
+    } finally {
+      setTrainingSampler(false);
+    }
+  };
+
   const rows = Object.entries(styles ?? {}).sort((a, b) => b[1].bonus - a[1].bonus);
+  const samplerRows = Object.entries(samplerWeights).sort((a, b) => b[1].bonus - a[1].bonus);
   return (
     <div className="learned">
       <div className="learned-head">
@@ -74,7 +123,20 @@ function Learned({ onClose }: { onClose: () => void }) {
         <button className="btn tiny go" disabled={training} onClick={() => void runTrain()} title="Re-analyse BPM, Camelot keys, vocals, and harmonic pairs across your Local + YouTube/Audius crate">
           {training ? "TRAINING..." : "TRAIN DJ"}
         </button>
-        <button className="btn tiny warn" onClick={() => void api.resetLearning().then(() => setStyles({}))}>RESET</button>
+        <button className="btn tiny go" disabled={trainingSampler} onClick={() => void runTrainSampler()} title="Mine top vocal/drum hooks across your crate and train Auto Sampler weights">
+          {trainingSampler ? "MINING..." : "TRAIN SAMPLER"}
+        </button>
+        <button
+          className="btn tiny warn"
+          onClick={() => void api.resetLearning().then(() => {
+            setStyles({});
+            setSamplerWeights({});
+            setBank([]);
+            soundboard.applyLearned({}, []);
+          })}
+        >
+          RESET
+        </button>
         <button className="btn tiny" onClick={onClose}>CLOSE</button>
       </div>
       {profile && profile.total_tracks > 0 && (
@@ -89,20 +151,38 @@ function Learned({ onClose }: { onClose: () => void }) {
           )}
         </div>
       )}
-      {rows.length === 0 ? <div className="dim">Nothing yet. Click TRAIN DJ or rate mixes with 🔥 / 👎 and Jev leans toward what fits your crate.</div> : rows.map(([s, v]) => (
+      {bank.length > 0 && (
+        <div className="crate-summary mono small">
+          <b className="ok">{bank.length} HOOKS MINED</b>: {bank.slice(0, 3).map((b) => `${b.title} [${b.best_mode.toUpperCase()} @${b.slice_s.toFixed(0)}s]`).join(" · ")}
+        </div>
+      )}
+      {rows.length === 0 ? <div className="dim">Nothing yet. Click TRAIN DJ or rate mixes with 🔥 / 👎 and NQ DJ leans toward what fits your crate.</div> : rows.map(([s, v]) => (
         <div key={s} className="learned-row">
           <span>{STYLE_LABEL[s] ?? s}</span>
           <span className="mono dim">🔥 {v.up} · 👎 {v.down}</span>
           <span className="bias"><i style={{ left: `${50 + v.bonus * 100}%` }} /></span>
         </div>
       ))}
-      <div className="dim small">Preferences and crate training guide Jev's choice. Musical safety rules (keys, tempo) always win.</div>
+      {samplerRows.length > 0 && (
+        <>
+          <div className="lbl sampler-mem-head">SAMPLER PAD & MODE TASTE</div>
+          {samplerRows.map(([s, v]) => (
+            <div key={`sampler-${s}`} className="learned-row">
+              <span>{SAMPLER_KEY_LABEL[s] ?? s.toUpperCase()}</span>
+              <span className="mono dim">🔥 {v.up} · 👎 {v.down}</span>
+              <span className="bias"><i style={{ left: `${50 + v.bonus * 100}%` }} /></span>
+            </div>
+          ))}
+        </>
+      )}
+      <div className="dim small">Preferences and crate training guide NQ DJ's choice. Musical safety rules (keys, tempo) always win.</div>
     </div>
   );
 }
 
-export function AIPanel({ auto, decisions, onVeto, onPickAnother, onMixNow, onSwitch, radio, onRate }: Props) {
+export function AIPanel({ auto, decisions, soundboard, onVeto, onPickAnother, onMixNow, onSwitch, radio, onRate, playedTick, onCommand, canTranscribe, listener, onRename, onListening }: Props) {
   const [showLearned, setShowLearned] = useState(false);
+  const [showSet, setShowSet] = useState(false);
   const next = auto.next;
   const plan = auto.plan;
   const canOverride = auto.enabled && auto.status === "ready";
@@ -112,6 +192,8 @@ export function AIPanel({ auto, decisions, onVeto, onPickAnother, onMixNow, onSw
         <span className="panel-title">AI PANEL</span>
         <span className={`status status-${auto.status}`}>{auto.status.toUpperCase()}</span>
         {auto.message && <span className="dim ellipsis">{auto.message}</span>}
+        <span className="spacer" />
+        <button className={`btn tiny ${showSet ? "on" : ""}`} onClick={() => setShowSet((v) => !v)} title="What has played in this set">SET LIST</button>
       </header>
 
       <div className="ai-now">
@@ -126,7 +208,7 @@ export function AIPanel({ auto, decisions, onVeto, onPickAnother, onMixNow, onSw
         <div className="row">
           <span className="lbl">NEXT</span>
           <span className="val ellipsis">{next ? `${next.track.artist ? next.track.artist + " - " : ""}${next.track.title}` : "-"}</span>
-          {next && <span className={`src src-${auto.nextManual ? "user" : next.source}`}>{auto.nextManual ? "YOU" : next.source.toUpperCase()}</span>}
+          {next && <span className={`src src-${auto.nextManual ? "user" : next.source}`}>{auto.nextManual ? "YOU" : srcLabel(next.source)}</span>}
           <Conf value={next?.confidence} />
         </div>
         <div className="row">
@@ -139,10 +221,10 @@ export function AIPanel({ auto, decisions, onVeto, onPickAnother, onMixNow, onSw
             {plan ? `${STYLE_LABEL[plan.style]} · ${plan.bars} bars` : "-"}
             {plan?.shifted_for_vocals && <span className="tag">VOCAL SHIFT</span>}
           </span>
-          {plan && <span className={`src src-${plan.source}`}>{plan.source.toUpperCase()}</span>}
+          {plan && <span className={`src src-${plan.source}`}>{srcLabel(plan.source)}</span>}
           <Conf value={plan?.confidence} />
         </div>
-        <div className="row" title="Jev renders the next mix in advance and listens to it: beats, loudness, keys, vocals, gaps">
+        <div className="row" title="NQ DJ renders the next mix in advance and listens to it: beats, loudness, keys, vocals, gaps">
           <span className="lbl">EARS</span>
           <span className="val ellipsis">
             {!auto.ears ? <span className="dim">-</span>
@@ -170,9 +252,11 @@ export function AIPanel({ auto, decisions, onVeto, onPickAnother, onMixNow, onSw
           <span className="val ellipsis">{auto.lastMix ? `${STYLE_LABEL[auto.lastMix.style] ?? auto.lastMix.style} into ${auto.lastMix.into}` : "-"}</span>
           <button className={`btn tiny ${auto.lastMix?.rated === 1 ? "on-fire" : ""}`} disabled={!auto.lastMix} onClick={() => onRate(1)} title="That was fire: do more like it">🔥</button>
           <button className={`btn tiny ${auto.lastMix?.rated === -1 ? "on-nah" : ""}`} disabled={!auto.lastMix} onClick={() => onRate(-1)} title="Nah: do less of that">👎</button>
-          <button className="btn tiny" onClick={() => setShowLearned((v) => !v)} title="What Jev has learned from your ratings">LEARNED</button>
+          <button className="btn tiny" onClick={() => setShowLearned((v) => !v)} title="What NQ DJ has learned from your ratings">LEARNED</button>
         </div>
-        {showLearned && <Learned onClose={() => setShowLearned(false)} />}
+        {showLearned && <Learned soundboard={soundboard} onClose={() => setShowLearned(false)} />}
+        {showSet && <SetList refresh={playedTick} onClose={() => setShowSet(false)} />}
+        <AskDJ onCommand={onCommand} canTranscribe={canTranscribe} listener={listener} onRename={onRename} onListening={onListening} />
         <div className="ai-buttons">
           <button className="btn warn" disabled={!canOverride} onClick={onVeto}>VETO</button>
           <button className="btn" disabled={!canOverride} onClick={onPickAnother}>PICK ANOTHER</button>
@@ -184,12 +268,12 @@ export function AIPanel({ auto, decisions, onVeto, onPickAnother, onMixNow, onSw
       </div>
 
       <div className="log">
-        {decisions.length === 0 && <div className="empty dim">Every Jev decision shows up here with its confidence.</div>}
+        {decisions.length === 0 && <div className="empty dim">Every NQ DJ decision shows up here with its confidence.</div>}
         {decisions.map((d) => (
           <div key={d.id} className={`log-row src-${d.source}`} title={d.question ?? ""}>
             <span className="mono dim">{new Date(d.ts * 1000).toLocaleTimeString([], { hour12: false })}</span>
             <span className="kind">{KIND_LABEL[d.kind] ?? d.kind.toUpperCase()}</span>
-            <span className={`src src-${d.source}`}>{d.source.toUpperCase()}</span>
+            <span className={`src src-${d.source}`}>{srcLabel(d.source)}</span>
             <span className="ans ellipsis">{answerText(d.answer)}{d.reason ? <span className="dim"> - {d.reason}</span> : null}</span>
             <Conf value={d.confidence} />
           </div>

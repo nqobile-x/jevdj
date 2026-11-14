@@ -1,0 +1,269 @@
+"""Voice mode: turn what the listener said into one DJ action, plus NQ DJ's spoken answer.
+
+Rule-based on purpose: it answers in microseconds, costs nothing and works offline. The frontend
+carries out the action (it owns the decks); this module only decides what was meant.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+from typing import Any
+
+from app.brain import rules
+from app.voice.dj_voice import clean_name, spoken_artist, spoken_title
+
+Track = dict[str, Any]
+
+VIBE_WORDS = {
+    "warm-up": ("warm up", "warm-up", "warmup", "ease in", "start slow"),
+    "build": ("build", "build it up", "pick it up", "pick up the pace"),
+    "peak": ("peak", "turn up", "turn it up", "go hard", "more energy", "harder", "hype", "lit", "banger", "bangers"),
+    "cool-down": ("cool down", "cool-down", "cooldown", "chill", "calm", "relax", "slow it down", "bring it down", "mellow", "wind down"),
+}
+STOP_WORDS = {"play", "me", "some", "a", "an", "the", "song", "songs", "track", "tracks", "music", "please", "by", "of",
+              "something", "put", "on", "can", "you", "i", "want", "to", "hear", "drop", "that", "one", "nq", "dj", "hey",
+              "and", "for", "us", "now", "next", "mix", "in", "from", "like", "let", "lets", "s", "give", "queue", "up"}
+
+REPLIES: dict[str, list[str]] = {
+    "mix_now": ["Say less{c}. Bringing it in now.", "On it{c}. Mixing right now.", "Sharp{c}. Here it comes."],
+    "smart_fade": ["Say less{c}. Running a smooth smart fade into the next one.", "On it{c}. Studio fade coming in clean."],
+    "fade_out": ["Sharp{c}. Fading it out smooth.", "Say less{c}. Bringing it down with a clean fade-out."],
+    "smart_transition": ["Say less{c}. Running an adaptive smart transition.", "On it{c}. Locking pitch and blending cleanly."],
+    "auto_pitch": ["Sharp{c}. Smart auto pitch is locked on.", "Say less{c}. Matching deck tempos smoothly."],
+    "pick_another": ["No stress{c}, I've got something else.", "Fair{c}. Let me dig for another one."],
+    "switch": ["Yebo{c}, left turn coming.", "Switching lanes{c}. Watch this.", "Bold{c}. New direction, right now."],
+    "pause": ["Holding it there{c}.", "Paused{c}. Shout when you're ready."],
+    "play": ["And we're back{c}.", "Rolling again{c}."],
+    "auto_on": ["AUTO is on{c}. Sit back, I've got the decks.", "My booth now{c}. Let's go."],
+    "auto_off": ["AUTO is off{c}. Decks are yours."],
+    "fm_on": ["NQ FM is on air{c}.", "Radio mode{c}. This is NQ FM."],
+    "fm_off": ["Off air{c}. Back to club mode."],
+    "voice_off": ["Sharp{c}, I'll keep quiet and let the music talk."],
+    "voice_on": ["I'm back on the mic{c}."],
+    "volume": ["Done{c}.", "Sorted{c}."],
+    "vibe": ["{vibe_line}{c}."],
+    "adlib": ["Say less{c}. Dropping a vocal ad-lib from the track.", "Yebo{c}, listen to this ad-lib.",
+              "On it{c}. Live vocal chop coming in."],
+    "play_track": ["Good ear{c}. {title} coming in.", "{title}? Lekker choice{c}. Mixing it in.", "You got it{c}: {title}."],
+    "not_found": ["Eish{c}, I can't find {query} in the crate. Add it and ask me again.",
+                  "Nothing like {query} in the crate yet{c}."],
+    "now_playing": ["That's {title}{by}{c}.", "You're hearing {title}{by}{c}."],
+    "nothing_playing": ["Nothing on the decks yet{c}. Say the word and I'll start."],
+    "set_name": ["Lekker to meet you, {name}. I've got you from here.", "Sharp, {name}. That's what I'll call you."],
+    "smart_order": ["Smart order locked on {shape}{c}. Every track falls in line.",
+                    "Set arranged on {shape}{c}. We're flowing cleanly from here."],
+    "smart_order_off": ["Smart order's off{c}. Picking one transition at a time.",
+                        "Ordered crate paused{c}. Going back to live picks."],
+    "auto_sampler": ["Smart sampler locked on {mode} mode{c}. Every hook hits on beat.",
+                     "Auto sampler active on {mode}{c}. Catching phrases right in the pocket."],
+    "auto_sampler_off": ["Auto sampler's off{c}. Keeping the decks raw.",
+                         "Smart sampler paused{c}. Letting the tracks breathe."],
+    "sample_now": ["Grabbing a live sample right off the deck{c}.",
+                   "Caught that hook live{c}. Dropping it in."],
+    "train_sampler": ["Training the smart sampler on your crate hooks{c}.",
+                      "Locking in sampler weights from your best tracks{c}."],
+    "mix_style": ["Smart song sample mix is on{c}. Jumping hook-to-hook across your crate.",
+                  "On it{c}. Switching mix mode to {mix_style}."],
+    "who": ["I'm NQ DJ{c}: your DJ, your station, mixing live.", "NQ DJ{c}. I pick the tracks and I ride the faders."],
+    "unknown": ["I didn't catch that{c}. Try: switch it up, mix now, or play a track by name.",
+                "Say again{c}? You can ask me to switch it up, mix now, or play something."],
+}
+VIBE_LINES = {"warm-up": "Easing it right down to a warm-up", "build": "Building it up from here",
+              "peak": "Taking it to the peak", "cool-down": "Bringing it down smooth", "auto": "I'll read the room myself"}
+
+
+# Words speech-to-text often gets wrong for this music, mapped back to what was meant.
+_HEARD = [
+    (r"\b(g[ -]?com|g[ -]?qom|gqum|gqam|gkom|goom|qom)\b", "gqom"),
+    (r"\b(ama[ -]?piano|i'm a piano|a ma piano|yanos?)\b", "amapiano"),
+    (r"\bafro ?beats?\b", "afrobeats"),
+    (r"\bafro ?house\b", "afro house"),
+    (r"\bhip ?hop\b", "hip hop"),
+    (r"\b(three|3) ?step\b", "3-step"),
+    (r"\b(r ?and ?b|rnb)\b", "r&b"),
+]
+
+
+def _norm(text: str) -> str:
+    text = re.sub(r"[^\w\s'&-]", " ", (text or "").lower())
+    text = re.sub(r"\s+", " ", text).strip()
+    for pattern, word in _HEARD:
+        text = re.sub(pattern, word, text)
+    return text
+
+
+def _has(text: str, *phrases: str) -> bool:
+    return any(re.search(rf"(?<!\w){re.escape(p)}(?!\w)", text) for p in phrases)
+
+
+def _tokens(text: str) -> list[str]:
+    return [t for t in re.split(r"[^\w&]+", _norm(text)) if t and t not in STOP_WORDS]
+
+
+def find_track(query: str, tracks: list[Track], current_id: int | None = None) -> Track | None:
+    """Best library match for a spoken request: title / artist words first, then genre."""
+    want = _tokens(query)
+    if not want:
+        return None
+    current = next((t for t in tracks if t.get("id") == current_id), None)
+    best, best_score, best_fit = None, 0.0, float("-inf")
+    for t in tracks:
+        if t.get("id") == current_id or t.get("error"):
+            continue
+        title, artist, genre = (_tokens(t.get(k) or "") for k in ("title", "artist", "genre"))
+        blob = " ".join(_norm(t.get(k) or "") for k in ("title", "artist", "genre"))
+        hits = sum(1 for w in want if w in title or w in artist)
+        ghits = sum(1 for w in want if w in genre)
+        partial = sum(1 for w in want if len(w) >= 4 and w in blob)
+        score = (2.0 * hits + 1.0 * ghits + 0.5 * max(partial - hits - ghits, 0)) / len(want)
+        if _norm(query).endswith(_norm(t.get("title") or "\0")):
+            score += 2.0  # the whole title was said
+        if score < best_score - 1e-9:
+            continue
+        # Equal matches (e.g. "play some amapiano" with 100 of them): take the one that mixes
+        # best out of the current track - key, tempo and energy - instead of the first in the list.
+        fit = 0.0
+        if current and current.get("bpm") and t.get("bpm"):
+            try:
+                fit = rules.rule_score(current, t, "build")
+            except Exception:
+                fit = 0.0
+        if score > best_score + 1e-9 or fit > best_fit:
+            best, best_score, best_fit = t, score, fit
+    return best if best_score >= 0.5 else None
+
+
+def _sampler_mode(text: str) -> str:
+    for mode, words in (("stutter", ("stutter",)), ("chop", ("chop",)), ("loop", ("loop",)), ("shot", ("shot", "one shot"))):
+        if _has(text, *words):
+            return mode
+    return "auto"
+
+
+def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[str, Any]:
+    """-> {action, ...args}. Actions: mix_now, smart_fade, fade_out, smart_transition, auto_pitch, pick_another,
+    switch, pause, play, auto_on, auto_off, fm_on, fm_off, voice_on, voice_off, volume{delta|level},
+    vibe{vibe}, play_track{track_id,title}, not_found{query}, now_playing, nothing_playing, set_name{name},
+    who, unknown."""
+    t = _norm(text)
+    if not t:
+        return {"action": "unknown"}
+
+    m = re.search(r"(?:my name is|my name's|call me|i am called|this is|i'm|i am)\s+([\w' -]{2,40})$", t)
+    if m and not _has(t, "play", "mix", "skip"):
+        name = clean_name(" ".join(w.capitalize() for w in m.group(1).split()[:3]))
+        if name:
+            return {"action": "set_name", "name": name}
+
+    if _has(t, "who are you", "what are you", "what's your name", "what is your name", "your name"):
+        return {"action": "who"}
+    if _has(t, "what's playing", "what is playing", "what song", "which song", "what track", "who is this", "who's this",
+            "what is this", "what's this", "name of this"):
+        if current:
+            return {"action": "now_playing", "title": current.get("title") or "this one", "artist": current.get("artist") or ""}
+        return {"action": "nothing_playing"}
+
+    if _has(t, "radio mode", "fm mode", "radio station", "station mode", "nq fm", "go on air"):
+        return {"action": "fm_off" if _has(t, "off", "stop", "no more", "disable", "exit") else "fm_on"}
+    if _has(t, "stop talking", "be quiet", "shut up", "no talking", "voice off", "mute yourself", "less talking"):
+        return {"action": "voice_off"}
+    if _has(t, "voice on", "talk to me", "start talking", "you can talk"):
+        return {"action": "voice_on"}
+    if _has(t, "train sampler", "train the sampler", "train auto sampler", "train smart sampler",
+            "teach sampler", "learn samples"):
+        return {"action": "train_sampler"}
+    if _has(t, "auto sampler off", "sampler off", "disable auto sampler", "stop auto sampler",
+            "turn off auto sampler", "disable sampler"):
+        return {"action": "auto_sampler_off"}
+    if _has(t, "song sample mix", "sample mix", "sample mode mix", "play song samples"):
+        return {"action": "mix_style", "mix_style": "sample"}
+    if _has(t, "smart song sample", "song sample", "sample of song", "auto song sample"):
+        if _has(t, "auto", "on"):
+            return {"action": "auto_sampler", "mode": _sampler_mode(t)}
+        return {"action": "sample_now"}
+    if _has(t, "auto sampler", "smart sampler", "smart auto sampler", "enable auto sampler",
+            "turn on auto sampler", "sampler mode", "stutter mode", "chop mode", "loop sampler", "one shot mode"):
+        return {"action": "auto_sampler", "mode": _sampler_mode(t)}
+    if _has(t, "sample this", "capture sample", "grab a sample", "drop a sample",
+            "trigger sample", "play a sample", "live sample", "chop this"):
+        return {"action": "sample_now"}
+    if _has(t, "auto off", "stop auto", "manual mode", "i'll mix", "let me mix", "take over"):
+        return {"action": "auto_off"}
+    if _has(t, "auto on", "start auto", "auto mode", "take the decks", "you mix", "start the set", "start the mix",
+            "start mixing", "start the party", "let's go", "lets go"):
+        return {"action": "auto_on"}
+    if _has(t, "ad lib", "ad-lib", "adlib", "drop an ad lib", "drop an ad-lib", "drop adlib", "drop ad-lib",
+            "hype it", "hype me up", "vocal chop", "vocal ad lib", "vocal ad-lib"):
+        return {"action": "adlib"}
+
+    if _has(t, "louder", "volume up", "turn the volume up", "pump the volume"):
+        return {"action": "volume", "delta": 0.15}
+    if _has(t, "quieter", "softer", "volume down", "turn the volume down", "turn it down", "lower the volume", "too loud"):
+        return {"action": "volume", "delta": -0.15}
+    m = re.search(r"volume (?:to |at )?(\d{1,3})", t)
+    if m:
+        return {"action": "volume", "level": min(100, int(m.group(1))) / 100}
+
+    if _has(t, "switch it up", "switch up", "switch it", "something different", "something new", "something else",
+            "change it up", "change the vibe", "change direction", "surprise me", "different genre"):
+        return {"action": "switch"}
+    if _has(t, "smart fade out", "fade out", "fade it out", "fade out now", "slowly stop", "outro fade"):
+        return {"action": "fade_out"}
+    if _has(t, "smart fade", "fade in", "fade into the next", "fade next", "smooth fade"):
+        return {"action": "smart_fade"}
+    if _has(t, "smart transition", "smart mix", "intelligent mix", "best transition"):
+        return {"action": "smart_transition"}
+    if _has(t, "auto pitch", "smart pitch", "smart auto pitch", "lock pitch", "match pitch"):
+        return {"action": "auto_pitch"}
+    if _has(t, "smart order off", "order off", "disable smart order", "turn off smart order", "stop smart order"):
+        return {"action": "smart_order_off"}
+    if _has(t, "smart order", "auto order", "order the set", "arrange the set", "plan the set",
+            "journey order", "build order", "peak order", "peak time order", "wave order",
+            "chill order", "afterhours order"):
+        shape = "auto"
+        if _has(t, "wave"):
+            shape = "wave"
+        elif _has(t, "chill", "afterhours"):
+            shape = "chill"
+        elif _has(t, "peak"):
+            shape = "peak"
+        elif _has(t, "build"):
+            shape = "build"
+        elif _has(t, "journey"):
+            shape = "journey"
+        return {"action": "smart_order", "shape": shape}
+    if _has(t, "mix now", "mix it now", "mix it in", "skip", "next song", "next track", "next one", "next", "drop it",
+            "bring it in", "go to the next"):
+        return {"action": "mix_now"}
+    if _has(t, "pick another", "another one", "not this one", "not that one", "don't play that", "veto", "choose another",
+            "different song", "different track"):
+        return {"action": "pick_another"}
+    if _has(t, "pause", "stop the music", "stop playing", "hold on", "stop"):
+        return {"action": "pause"}
+    if _has(t, "resume", "continue", "carry on", "unpause", "play again") or t in ("play", "play music", "play the music"):
+        return {"action": "play"}
+
+    for vibe, words in VIBE_WORDS.items():
+        if _has(t, *words) and not (t.startswith("play ") and find_track(text, tracks, current.get("id") if current else None)):
+            return {"action": "vibe", "vibe": vibe}
+
+    if _has(t, "play", "put on", "drop", "queue", "i want to hear", "let me hear", "give me", "mix in"):
+        hit = find_track(text, tracks, current.get("id") if current else None)
+        if hit:
+            return {"action": "play_track", "track_id": hit["id"], "title": hit.get("title") or "that one",
+                    "artist": hit.get("artist") or ""}
+        return {"action": "not_found", "query": " ".join(_tokens(text)) or "that"}
+    return {"action": "unknown"}
+
+
+def reply(cmd: dict[str, Any], listener: str = "", rng: random.Random | None = None) -> str:
+    """NQ DJ's spoken answer to a command."""
+    pick = (rng or random).choice(REPLIES.get(cmd["action"], REPLIES["unknown"]))
+    artist = spoken_artist(cmd.get("artist"))
+    return pick.format(
+        c=f", {listener}" if listener else "",
+        title=spoken_title(cmd.get("title")) or "that one", by=f" by {artist}" if artist else "", name=cmd.get("name", listener),
+        query=cmd.get("query", "that"), vibe_line=VIBE_LINES.get(cmd.get("vibe", ""), "On it"),
+        shape=cmd.get("shape", "auto"), mode=cmd.get("mode", "auto"), mix_style=cmd.get("mix_style", "sample"),
+    )

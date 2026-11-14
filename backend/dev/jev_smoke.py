@@ -12,7 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 os.environ.setdefault("MUSIC_DIR", str(HERE / "demo_music"))
-os.environ.setdefault("JEVDJ_DATA_DIR", str(HERE.parent / "data" / "dev"))
+os.environ.setdefault("NQDJ_DATA_DIR", str(HERE.parent / "data" / "dev"))
 
 
 async def run() -> None:

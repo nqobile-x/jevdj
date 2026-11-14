@@ -54,7 +54,7 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
       className={`deck deck-${deck.id} ${live ? "is-live" : ""} ${over ? "drop-over" : ""}`}
       style={{ ["--deck" as string]: color }}
       onDragOver={(e) => {
-        if (e.dataTransfer.types.includes("text/jevdj-track")) {
+        if (e.dataTransfer.types.includes("text/nqdj-track")) {
           e.preventDefault();
           setOver(true);
         }
@@ -62,7 +62,7 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
       onDragLeave={() => setOver(false)}
       onDrop={(e) => {
         setOver(false);
-        const id = Number(e.dataTransfer.getData("text/jevdj-track"));
+        const id = Number(e.dataTransfer.getData("text/nqdj-track"));
         if (id) onDropTrack(deck, id);
       }}
     >
@@ -87,7 +87,17 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
           {[0, 1, 2, 3].map((i) => <i key={i} className={st.playing && i === beatInBar ? "on" : ""} />)}
         </span>
         <span className="dim">-{fmtTime(Math.max(0, remaining))}</span>
-        <span className={Math.abs(pitch) > 0.05 ? "pitch hot" : "pitch"}>{pitch >= 0 ? "+" : ""}{pitch.toFixed(2)}%</span>
+        <span className={Math.abs(pitch) > 0.05 ? "pitch hot" : "pitch"}>
+          {pitch >= 0 ? "+" : ""}{pitch.toFixed(2)}%
+          {(st.autoPitch ?? true) && (
+            <span
+              className="pitch-badge"
+              title={st.pitchModeLabel ? `Smart Auto Pitch (${st.pitchModeLabel})` : "Smart Auto Pitch enabled"}
+            >
+              {st.pitchModeLabel && st.pitchModeLabel !== "LOCKED" ? `AUTO·${st.pitchModeLabel}` : "AUTO"}
+            </span>
+          )}
+        </span>
         <span className="dim">E {t ? t.energy.toFixed(2) : "--"}</span>
       </div>
 
@@ -98,11 +108,35 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
         </button>
         <button className="btn sync" onClick={() => deck.sync(other)} disabled={!t || !other.track}
           title="Match tempo, and beat phase if both decks are playing">SYNC</button>
+        <button
+          className={`btn fade ${st.fading ? "on" : ""}`}
+          onClick={() => (st.playing ? deck.smartFadeOut() : deck.smartFadeIn(other))}
+          disabled={!t}
+          title={
+            st.fading === "out"
+              ? "Smart studio fade-out in progress (4 bars)"
+              : st.fading === "in"
+              ? "Smart beat-synced fade-in in progress (4 bars)"
+              : st.playing
+              ? "Beat-quantized 4-bar studio fade-out with echo and reverb tail"
+              : "Beat-synced 4-bar studio fade-in (tucks bass then blooms)"
+          }
+        >
+          {st.fading === "out" ? "FADING OUT" : st.fading === "in" ? "FADING IN" : st.playing ? "FADE OUT" : "FADE IN"}
+        </button>
         <div className="pitch-fader">
           <span className="lbl">PITCH</span>
+          <button
+            type="button"
+            className={`btn tiny pitch-auto ${(st.autoPitch ?? true) ? "on" : ""}`}
+            onClick={() => deck.setAutoPitch(!(st.autoPitch ?? true), other)}
+            title="SMART AUTO PITCH: automatically match and glide tempo with the other deck"
+          >
+            AUTO
+          </button>
           <input
-            type="range" min={0.92} max={1.08} step={0.0005} value={st.rate}
-            onChange={(e) => deck.setRate(Number(e.target.value))}
+            type="range" min={0.84} max={1.16} step={0.0005} value={st.rate}
+            onChange={(e) => { deck.setAutoPitch(false); deck.setRate(Number(e.target.value)); }}
             onDoubleClick={() => deck.setRate(1)}
           />
         </div>
@@ -115,6 +149,36 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
             disabled={!t} onClick={() => deck.loopBars(n)} title={`Loop ${n} bar${n > 1 ? "s" : ""} (press again to exit)`}>{n}</button>
         ))}
         <span className="sep" />
+        <div className="loop-group">
+          <span className="lbl">JUMP</span>
+          <button className="btn tiny" disabled={!t} onClick={() => deck.jumpBars(-4)} title="Jump back 4 bars on the beat">-4B</button>
+          <button className="btn tiny" disabled={!t} onClick={() => deck.jumpBars(4)} title="Jump forward 4 bars on the beat">+4B</button>
+        </div>
+        <span className="sep" />
+        <div className="loop-group hotcue-group">
+          <span className="lbl">CUES</span>
+          {(["IN", "DROP", "PEAK", "OUT"] as const).map((label, idx) => {
+            const val = st.hotCues?.[idx] ?? null;
+            return (
+              <button
+                key={label}
+                type="button"
+                className={`btn btn-hotcue${val != null ? " active" : ""}`}
+                data-cue={idx}
+                disabled={!t}
+                onClick={(e) => deck.triggerHotCue(idx, e.shiftKey)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  deck.clearHotCue(idx);
+                }}
+                title={val != null ? `Jump to ${label} (${fmtTime(val)}) - Shift+click to set, right-click to clear` : `Set ${label} hot cue at current beat`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <span className="sep" />
         <span className="lbl">GRID</span>
         <button className="btn tiny" disabled={!t} onClick={() => void deck.shiftGrid(-nudgeMs / 1000)} title="Move beat grid 10 ms earlier">◀</button>
         <button className="btn tiny" disabled={!t} onClick={() => void deck.shiftGrid(nudgeMs / 1000)} title="Move beat grid 10 ms later">▶</button>
@@ -122,23 +186,39 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
           title="Grid is on the offbeat: shift half a beat">½</button>
         <span className="sep" />
         <span className="lbl">STEM</span>
-        {(["full", "vocal", "inst"] as const).map((m) => (
-          <button
-            key={m}
-            className={`btn tiny ${(st.stem ?? "full") === m && m !== "full" ? "on" : ""}`}
-            disabled={!t}
-            onClick={() => deck.setStemMode((st.stem ?? "full") === m ? "full" : m)}
-            title={
-              m === "vocal"
-                ? "VOCAL / ACAPELLA STEM: isolate the vocal hook (-40 dB sub-bass, 320 Hz HPF) to ride over the other deck's instrumental"
-                : m === "inst"
-                ? "INSTRUMENTAL / DUB STEM: carve out the vocal pocket (-11 dB @ 1 kHz, +2 dB sub) so another song's vocal sits on top"
-                : "Restore full normal spectrum"
-            }
-          >
-            {m === "full" ? "FULL" : m === "vocal" ? "VOX" : "INST"}
-          </button>
-        ))}
+        {(["auto", "full", "vocal", "inst"] as const).map((m) => {
+          const cur = st.stem ?? "auto";
+          const isOn = cur === m;
+          const label =
+            m === "auto"
+              ? cur === "auto" && st.stemEffective && st.stemEffective !== "full"
+                ? `AUTO·${st.stemEffective === "vocal" ? "VOX" : "INST"}`
+                : "AUTO"
+              : m === "full"
+              ? "FULL"
+              : m === "vocal"
+              ? "VOX"
+              : "INST";
+          return (
+            <button
+              key={m}
+              className={`btn tiny ${isOn ? "on" : ""}`}
+              disabled={!t}
+              onClick={() => deck.setStemMode(cur === m && m !== "auto" ? "auto" : m)}
+              title={
+                m === "auto"
+                  ? "AUTO STEM: automatically isolates vocals or carves an instrumental pocket when both decks play together"
+                  : m === "vocal"
+                  ? "VOCAL / ACAPELLA STEM: isolate the vocal hook (-40 dB sub-bass, 320 Hz HPF) to ride over the other deck's instrumental"
+                  : m === "inst"
+                  ? "INSTRUMENTAL / DUB STEM: carve out the vocal pocket (-11 dB @ 1 kHz, +2 dB sub) so another song's vocal sits on top"
+                  : "FULL: restore and lock full normal spectrum"
+              }
+            >
+              {label}
+            </button>
+          );
+        })}
         {st.loop && <span className="loop-tag mono">LOOP</span>}
       </div>
     </section>

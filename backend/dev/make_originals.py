@@ -1,4 +1,4 @@
-"""JevDJ Originals: 8 royalty-free amapiano / afro house tracks, synthesised from scratch.
+"""NQ DJ Originals: 8 royalty-free amapiano / afro house tracks, synthesised from scratch.
 
 A demo library that sounds like music (unlike make_demo_tracks.py, which is a test fixture) and is
 safe to use in videos and social posts. The tracks span keys, tempos and energy on purpose, so
@@ -256,10 +256,10 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     for i, (title, bpm, tonic, mode, energy, genre) in enumerate(TRACKS, 1):
         audio = Track(bpm, tonic, mode, energy, seed=100 + i).render()
-        path = out_dir / f"JevDJ Originals - {title}.flac"
+        path = out_dir / f"NQ DJ Originals - {title}.flac"
         sf.write(path, audio.astype(np.float32), SR, subtype="PCM_16")
         tags = FLAC(path)
-        tags.update({"title": title, "artist": "JevDJ Originals", "genre": genre})
+        tags.update({"title": title, "artist": "NQ DJ Originals", "genre": genre})
         tags.save()
         print(f"{path.name}: {bpm} BPM {tonic}{'m' if mode == 'minor' else ''}, energy {energy}, {len(audio) / SR:.0f}s")
 

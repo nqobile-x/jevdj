@@ -13,7 +13,7 @@ from pathlib import Path
 
 from app.analysis.scanner import find_audio
 
-log = logging.getLogger("jevdj.watcher")
+log = logging.getLogger("nqdj.watcher")
 
 Snapshot = dict[str, tuple[int, float]]
 

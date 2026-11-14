@@ -69,7 +69,7 @@ def test_feedback_endpoint_and_bounds(tmp_path):
         assert 0 < r["learned"]["chop"]["bonus"] <= 0.5
         assert c.post("/feedback", json={"kind": "transition", "style": "rm -rf", "value": 1}).status_code == 400
         assert c.post("/feedback", json={"kind": "transition", "style": "chop", "value": 5}).status_code == 422
-        assert c.post("/learning/reset").json() == {"styles": {}}
+        assert c.post("/learning/reset").json() == {"styles": {}, "sampler": {}}
         assert c.post("/set/flair", json={"flair": "turnt"}).json() == {"flair": "turnt"}
 
 
@@ -82,3 +82,35 @@ def test_alternatives_and_prelisten_log(tmp_path):
                                              "issues": [], "beat_error_ms": 2}).json()
         d = c.get("/decisions?limit=1").json()[0]
         assert d["id"] == r["decision_id"] and d["kind"] == "prelisten" and "beats lined up" in d["reason"]
+
+
+def test_auto_flair_resolves_and_endpoints(tmp_path):
+    low_a = track(1, 113, "8A", energy=0.45)
+    low_b = track(2, 113, "8A", energy=0.50)
+    assert rules.resolve_flair(low_a, low_b, "warm-up", "auto") == "smooth"
+    assert rules.resolve_flair(low_a, low_b, "cool-down", "auto") == "smooth"
+    assert not {"chop", "tease", "rewind"} & set(rules.style_options(low_a, low_b, "warm-up", "auto", "auto"))
+
+    assert rules.resolve_flair(low_a, track(3, 113, "8A", energy=0.65), "build", "auto") == "creative"
+
+    peak_a = energetic(4, 113)
+    peak_b = energetic(5, 113)
+    peak_a["energy"] = 0.78
+    assert rules.resolve_flair(peak_a, peak_b, "peak", "auto") == "turnt"
+    assert "rewind" in rules.style_options(peak_a, peak_b, "peak", "auto", "auto")
+    peak_plan = rules.plan_transition(peak_a, peak_b, "quick_cut", shift_vocals=False, mix_style="auto",
+                                      flair="auto", start_s=0, rng=random.Random(1), phase="peak")
+    assert peak_plan.pre and peak_plan.pre["type"] == "run_it_back"
+
+    c, fake = make_client(tmp_path, FakeJev(confidence=0.9))
+    with c:
+        health = c.get("/health").json()
+        assert health["mix_style"] == "auto" and health["flair"] == "auto"
+        assert c.post("/set/mix-style", json={"mix_style": "quick"}).json() == {"mix_style": "quick"}
+        assert c.post("/set/mix-style", json={"mix_style": "auto"}).json() == {"mix_style": "auto"}
+        assert c.post("/set/flair", json={"flair": "smooth"}).json() == {"flair": "smooth"}
+        assert c.post("/set/flair", json={"flair": "auto"}).json() == {"flair": "auto"}
+        c.post("/brain/transition", json={"from_id": 1, "to_id": 2})
+        state_sent, _ = fake.calls[-1]
+        assert state_sent["flair"] == "auto (creative)"
+        assert "Mix style: auto (radio)." in state_sent["creative_brief"]

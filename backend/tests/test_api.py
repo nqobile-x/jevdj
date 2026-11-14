@@ -46,8 +46,8 @@ class FakeJev:
 def make_client(tmp_path, fake):
     import os
 
-    os.environ["JEVDJ_DATA_DIR"] = str(tmp_path)
-    os.environ["JEVDJ_DB"] = str(tmp_path / "t.db")
+    os.environ["NQDJ_DATA_DIR"] = str(tmp_path)
+    os.environ["NQDJ_DB"] = str(tmp_path / "t.db")
     s = load_settings()
     s = s.__class__(**{**s.__dict__, "music_dir": tmp_path / "music", "groq_api_key": "", "watch_interval": 0})
     app = create_app(s, jev_client=fake)
@@ -167,3 +167,174 @@ def test_brain_train_and_crate_profile(tmp_path):
         lrn = c.get("/learning").json()
         assert "profile" in lrn and lrn["profile"]["total_tracks"] == 5
         assert any(d["kind"] == "training" for d in c.get("/decisions").json())
+
+
+def test_delete_library_track(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        c.post("/set/start", json={"vibe": "auto"})
+        st = c.post("/set/order", json={"active": True, "shape": "journey"}).json()
+        assert len(st["items"]) == 5
+
+        r = c.delete("/library/2")
+        assert r.status_code == 200
+        assert r.json() == {"ok": True, "deleted_id": 2, "count": 4}
+
+        lib = c.get("/library").json()
+        assert len(lib) == 4
+        assert all(t["id"] != 2 for t in lib)
+        assert c.get("/library/2").status_code == 404
+
+        order_after = c.get("/set/order").json()
+        assert len(order_after["items"]) == 4
+        assert all(i["id"] != 2 for i in order_after["items"])
+
+        assert c.delete("/library/2").status_code == 404
+        assert c.delete("/library/999").status_code == 404
+
+
+def test_startup_genre_backfill_single_batch(tmp_path):
+    import os
+    from app.db import Database
+
+    os.environ["NQDJ_DATA_DIR"] = str(tmp_path)
+    os.environ["NQDJ_DB"] = str(tmp_path / "t.db")
+    s = load_settings()
+    s = s.__class__(**{**s.__dict__, "music_dir": tmp_path / "music", "groq_api_key": "", "watch_interval": 0})
+    app = create_app(s, jev_client=FakeJev())
+    db = app.state.db
+
+    ids = []
+    for i, genre in enumerate(["", "youtube", "unknown", "deep house"], 1):
+        t = track(i, 113, "8A", energy=0.6, genre=genre)
+        t.pop("id")
+        t.update(path=str(tmp_path / f"{i}.wav"), key_name="Am", key_confidence=1.0, first_beat=0.0)
+        ids.append(db.upsert_track(t, mtime=1.0))
+
+    exec_genre_sql = []
+    orig_exec = db._exec
+
+    def spy_exec(sql, params=()):
+        if "UPDATE tracks SET genre" in sql:
+            exec_genre_sql.append((sql, params))
+        return orig_exec(sql, params)
+
+    db._exec = spy_exec
+
+    batch_calls = []
+    orig_update_genres = getattr(Database, "update_genres", None)
+    if orig_update_genres is not None:
+        def spy_update(self, updates):
+            batch_calls.append(list(updates))
+            return orig_update_genres(self, updates)
+        db.update_genres = spy_update.__get__(db, Database)
+
+    with TestClient(app) as c:
+        lib = {t["id"]: t for t in c.get("/library").json()}
+        assert lib[ids[0]]["genre"] not in ("", "youtube", "unknown")
+        assert lib[ids[1]]["genre"] not in ("", "youtube", "unknown")
+        assert lib[ids[2]]["genre"] not in ("", "youtube", "unknown")
+        assert lib[ids[3]]["genre"] == "deep house"
+        assert len(exec_genre_sql) == 0
+        assert len(batch_calls) == 1 and len(batch_calls[0]) == 3
+
+
+def test_delete_local_track_survives_rescan_and_export(tmp_path):
+    """A removed local file must not come back on the next scan, and the set export must still work."""
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/set/start", json={"vibe": "auto"})
+        c.post("/history/played", json={"track_id": 2, "transition": None, "source": "rules"})
+        c.post("/history/played", json={"track_id": 3, "transition": "long_blend", "source": "rules"})
+        assert c.delete("/library/2").status_code == 200
+        # The row is hidden, not gone: the folder scan still knows the file and leaves it alone.
+        assert str(tmp_path / "2.wav") in db.cached_mtimes()
+        assert all(t["id"] != 2 for t in db.get_tracks_full())
+        assert c.get("/audio/2").status_code == 404
+        txt = c.get("/history/export?format=txt")
+        assert txt.status_code == 200 and "NQ DJ set" in txt.text
+        assert c.get("/history/export?format=json").status_code == 200
+        # A fresh analysis of the file (forced scan / changed file) brings it back.
+        t = track(2, 114, "9A", energy=0.6)
+        t.pop("id")
+        t.update(path=str(tmp_path / "2.wav"), key_name="x", key_confidence=1.0, first_beat=0.0)
+        assert db.upsert_track(t, mtime=2.0) == 2
+        assert c.get("/library/2").status_code == 200
+
+
+def test_export_survives_deleted_online_track(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        t = track(9, 113, "8A", energy=0.5)
+        t.pop("id")
+        t.update(path="audius:abc", key_name="x", key_confidence=1.0, first_beat=0.0, source="audius", source_id="abc")
+        tid = db.upsert_track(t, mtime=0.0)
+        c.post("/set/start", json={"vibe": "auto"})
+        c.post("/history/played", json={"track_id": tid, "transition": None, "source": "rules"})
+        assert c.delete(f"/library/{tid}").status_code == 200
+        assert tid not in db.source_ids("audius").values()
+        r = c.get("/history/export?format=txt")
+        assert r.status_code == 200 and "removed track" in r.text
+
+
+def test_api_prefix_and_ui_are_served(tmp_path):
+    """Desktop app mode: one port serves the built UI at / and the API under /api."""
+    import os
+
+    ui = tmp_path / "ui"
+    ui.mkdir()
+    (ui / "index.html").write_text("<html><title>NQ DJ</title></html>", encoding="utf-8")
+    os.environ["NQDJ_DATA_DIR"] = str(tmp_path)
+    os.environ["NQDJ_DB"] = str(tmp_path / "t.db")
+    s = load_settings()
+    s = s.__class__(**{**s.__dict__, "music_dir": tmp_path / "music", "groq_api_key": "", "watch_interval": 0,
+                       "frontend_dir": ui})
+    with TestClient(create_app(s, jev_client=FakeJev())) as c:
+        assert c.get("/api/health").json()["app"] == "NQ DJ"
+        assert c.get("/health").json()["ok"] is True
+        assert "NQ DJ" in c.get("/").text
+        assert c.get("/api/library").json() == []
+        with c.websocket_connect("/api/events") as ws:
+            assert ws.receive_json()["type"] == "hello"
+
+
+def test_database_close_waits_for_running_queries(tmp_path):
+    """Closing while a worker thread is querying used to crash the interpreter (access violation)."""
+    import sqlite3
+    import threading
+
+    from app.db import Database
+
+    db = Database(tmp_path / "race.db")
+    errors: list[BaseException] = []
+
+    def hammer():
+        try:
+            for _ in range(20000):
+                db.cached_mtimes()
+        except sqlite3.ProgrammingError:
+            pass  # closed underneath us: the clean, expected way to stop
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    workers = [threading.Thread(target=hammer) for _ in range(4)]
+    for w in workers:
+        w.start()
+    db.close()
+    for w in workers:
+        w.join(10)
+    assert not errors and db.closed
+    db.close()  # idempotent
+
+
+def test_same_artist_is_only_a_tie_breaker():
+    from app.brain import rules
+
+    cur = {**track(1, 113, "8A", energy=0.5), "artist": "Kabza"}
+    same = {**track(2, 113, "8A", energy=0.55), "artist": "kabza "}
+    other = {**track(3, 113, "8A", energy=0.55), "artist": "Kelvin Momo"}
+    clash = {**track(4, 113, "2B", energy=0.55), "artist": "Kelvin Momo"}
+    assert rules.pick_next(cur, [same, other], "build")["id"] == 3
+    assert rules.pick_next(cur, [same, clash], "build")["id"] == 2  # a key clash is still worse

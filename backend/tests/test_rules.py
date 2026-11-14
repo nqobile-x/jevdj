@@ -176,3 +176,177 @@ def test_long_dj_mixes_are_never_picked():
     mix = track(2, 113, "8A")
     mix["duration"] = 3200
     assert rules.candidates(cur, [cur, mix, track(3, 113, "9A")], []) == [rules.candidates(cur, [cur, track(3, 113, "9A")], [])[0]]
+
+
+def test_auto_mix_style_resolves_and_plans():
+    calm = track(1, 113, "8A", energy=0.45, genre="deep house", bars=96)
+    nxt = track(2, 113, "8A", energy=0.5, genre="deep house", bars=96)
+    assert rules.resolve_mix_style(calm, nxt, "warm-up", "auto") == "radio"
+    assert rules.resolve_mix_style(calm, nxt, "cool-down", "auto") == "radio"
+    long_calm = {**calm, "duration": 310.0}
+    assert rules.resolve_mix_style(long_calm, nxt, "warm-up", "auto") == "club"
+
+    build_a = _energetic(3, 120)
+    build_a["energy"] = 0.65
+    build_b = track(4, 120, "8A", energy=0.68)
+    assert rules.resolve_mix_style(build_a, build_b, "build", "auto") == "club"
+
+    short_a = track(5, 120, "8A", energy=0.6, bars=48)  # ~101s <= 135s
+    assert rules.resolve_mix_style(short_a, build_b, "build", "auto") == "quick"
+    assert rules.resolve_mix_style(build_a, track(6, 120, "3B"), "build", "auto") == "quick"
+    assert rules.resolve_mix_style(build_a, track(7, 155, "8A"), "build", "auto") == "quick"
+    peak_hip = track(8, 95, "8A", energy=0.82, genre="hip hop", bars=96)
+    assert rules.resolve_mix_style(peak_hip, track(9, 95, "8A", energy=0.8), "peak", "auto") == "quick"
+
+    radio_plan = rules.plan_transition(calm, nxt, "long_blend", shift_vocals=False, start_s=0, mix_style="auto", phase="warm-up")
+    assert radio_plan.out_bar == 64
+    assert any("auto (radio) mix:" in n for n in radio_plan.notes)
+
+    club_plan = rules.plan_transition(build_a, build_b, "long_blend", shift_vocals=False, start_s=0, mix_style="auto", phase="build")
+    assert club_plan.out_bar == 56
+    assert any("auto (club) mix:" in n for n in club_plan.notes)
+
+    quick_a = _energetic(10, 120, peak=(16, 32))
+    quick_a["energy"] = 0.82
+    quick_a["genre"] = "gqom"
+    quick_plan = rules.plan_transition(quick_a, track(11, 120, "8A"), "quick_cut", shift_vocals=False, start_s=0, mix_style="auto", phase="peak")
+    assert 25 <= quick_plan.out_bar <= 50
+    assert any("auto (quick) mix:" in n for n in quick_plan.notes)
+
+
+def test_smart_fade_options_and_planning():
+    from app.brain.jev import STYLE_CRITERIA
+
+    assert rules.TRANSITION_BARS["smart_fade"] == 16
+    assert "smart_fade" in rules.LOOPABLE
+    assert "smart_fade" in rules.SYNCED
+    assert "smart_fade" in rules.TRANSITION_STYLES
+    assert "smart_fade" in STYLE_CRITERIA
+
+    a = track(1, 113, "8A", energy=0.65, genre="amapiano")
+    b = track(2, 113, "8A", energy=0.45, genre="amapiano")
+    assert rules.style_options(a, b, "build", "club", "smooth")[0] == "smart_fade"
+
+    big_drop = track(3, 113, "8A", energy=0.30, genre="amapiano")
+    assert "smart_fade" in rules.style_options(a, big_drop, "build", "club", "smooth")[:2]
+
+    genre_b = track(4, 113, "8A", energy=0.65, genre="deep house")
+    genre_opts = rules.style_options(a, genre_b, "build", "club", "smooth")
+    assert genre_opts[0] == "filter_fade" and "smart_fade" in genre_opts
+
+    warm_a = track(5, 113, "8A", energy=0.45, genre="amapiano")
+    warm_b = track(6, 113, "8A", energy=0.48, genre="amapiano")
+    assert rules.style_options(warm_a, warm_b, "warm-up", "radio", "smooth")[0] == "smart_fade"
+    assert rules.style_options(warm_a, warm_b, "cool-down", "radio", "creative")[0] == "smart_fade"
+
+    build_opts = rules.style_options(a, track(7, 113, "8A", energy=0.67, genre="amapiano"), "build", "club", "smooth")
+    assert "smart_fade" in build_opts
+    assert "smart_fade" not in rules.style_options(a, track(8, 113, "3B"), "build", "club", "smooth")
+
+    plan = rules.plan_transition(a, b, "smart_fade", shift_vocals=False, start_s=0, mix_style="club")
+    assert plan.style == "smart_fade" and plan.bars == 16
+    assert plan.mix_out_s in a["downbeats"] and plan.mix_in_s in b["downbeats"]
+
+    short_a = track(9, 113, "8A", bars=64)
+    short_a["outro_start"] = short_a["downbeats"][52]
+    loop_plan = rules.plan_transition(short_a, b, "smart_fade", shift_vocals=False, mix_style="radio")
+    assert loop_plan.style == "smart_fade" and loop_plan.loop and loop_plan.loop["bars"] == 8
+
+    clash_plan = rules.plan_transition(a, track(10, 113, "3B", energy=0.45), "smart_fade", shift_vocals=False)
+    assert clash_plan.style == "quick_cut"
+    gap_plan = rules.plan_transition(track(11, 90, "8A"), b, "smart_fade", shift_vocals=False)
+    assert gap_plan.style == "quick_cut"
+
+
+def test_smart_transition_and_auto_pitch_bridge():
+    from app.brain.jev import STYLE_CRITERIA
+
+    assert rules.BRIDGE_LIMIT == 0.20
+    assert rules.TRANSITION_BARS["smart_transition"] == 16
+    assert "smart_transition" in rules.LOOPABLE
+    assert "smart_transition" in rules.SYNCED
+    assert "smart_transition" in rules.TRANSITION_STYLES
+    assert "smart_transition" in STYLE_CRITERIA
+
+    # Noticeable tempo gap (>3%) -> smart_transition leads
+    a = track(1, 110, "8A", energy=0.6, genre="amapiano")
+    b = track(2, 118, "8A", energy=0.62, genre="amapiano")
+    assert rules.style_options(a, b, "build", "club", "smooth")[0] == "smart_transition"
+    assert rules.style_options(a, b, "build", "club", "creative")[0] == "smart_transition"
+
+    # Cross-genre mix -> smart_transition featured top-tier
+    cross_b = track(3, 110, "8A", energy=0.62, genre="deep house")
+    assert "smart_transition" in rules.style_options(a, cross_b, "build", "club", "smooth")[:2]
+    assert rules.style_options(a, cross_b, "build", "club", "creative")[0] == "smart_transition"
+
+    # Vocal-to-vocal overlap -> smart_transition leads
+    vox_a = track(4, 113, "8A", energy=0.6, vocal=[0.7] * 96)
+    vox_b = track(5, 113, "8A", energy=0.62, vocal=[0.65] * 96)
+    assert rules.style_options(vox_a, vox_b, "build", "club", "smooth")[0] == "smart_transition"
+    assert rules.style_options(vox_a, vox_b, "build", "club", "creative")[0] == "smart_transition"
+
+    # Auto mode -> smart_transition featured
+    assert rules.style_options(a, track(6, 110, "8A", energy=0.62), "build", "auto", "auto")[0] == "smart_transition"
+
+    # Wide bridge up to 20% (100 -> 119 = 16% gap, 100 -> 123 = 18.7% gap)
+    wide_a, wide_b = track(7, 100, "8A", energy=0.6), track(8, 123, "8A", energy=0.62)
+    wide_plan = rules.plan_transition(wide_a, wide_b, "smart_transition", shift_vocals=False)
+    assert wide_plan.style == "smart_transition"
+    assert wide_plan.tempo_ramp is not None
+    assert wide_plan.tempo_ramp["bars"] == 16
+    assert abs(100 * wide_plan.tempo_ramp["out_rate"] - 123 * wide_plan.rate) < 0.01
+    assert any("smart auto pitch: bridging 100->123 BPM smoothly" in n for n in wide_plan.notes)
+
+    # Smart transition with >2% gap (110 -> 115 = 4.3% gap) also bridges with tempo_ramp
+    mild_plan = rules.plan_transition(a, track(9, 115, "8A"), "smart_transition", shift_vocals=False)
+    assert mild_plan.tempo_ramp is not None
+    assert mild_plan.tempo_ramp["bars"] == 16
+    assert any("smart auto pitch: bridging 110->115 BPM smoothly" in n for n in mild_plan.notes)
+
+
+def test_same_song_and_dedupe_blocks_youtube_reuploads():
+    def named(i, title, artist, bpm=123.0, cam="11A"):
+        t = track(i, bpm, cam, energy=0.65, genre="afro house")
+        t.update(title=title, artist=artist)
+        return t
+
+    trap_1 = named(1, "Trap En Los", "Black Motion, Nokwazi, Celimpilo, Taylor Kae")
+    trap_2 = named(2, "Black Motion   Trap en los Official Audio ft  Nokwazi", "DV8 The Original Martin Vogelman")
+    journey_1 = named(3, "Black Motion", "The Journey (ft. Toshi) [Official Video]", cam="11B")
+    journey_2 = named(4, "The Journey ft. Toshi", "Black Motion", cam="11B")
+    its_you_1 = named(5, "Black Motion", "It's You (ft. Miss P) [Official Video]")
+    its_you_2 = named(6, "Black Motion featuring Miss P 'It's You'", "Defected Records")
+    joy_1 = named(7, "Joy Joy ft. Brenden Praise", "Black Motion", cam="9A")
+    joy_2 = named(8, "y2mate com   Black Motion   Joy Joy ft  Brenden Praise Official Audio GGAeYTQRWNc 1080p", "Boubacar Bako", cam="12B")
+    joy_3 = named(9, "Black Motion", "Joy Joy (ft. Brenden Praise) [Official Video]", cam="9A")
+    heart_1 = named(10, "Heartless Intentions ft. Dr Moruti", "Black Motion", cam="12A")
+    heart_2 = named(11, "Black Motion", "Heartless Intentions (ft. Dr Moruti) [Official Video]", cam="12A")
+    rejoice_1 = named(12, "Rejoice", "Bucie", cam="9B")
+    rejoice_2 = named(13, "Rejoice ( Official Music Video )", "Bucie ft Black Motion", cam="11A")
+    dist_1 = named(14, "Distance ft Feza", "Lwah Ndlunkulu & Mawhoo", bpm=146.0, cam="3A")
+    dist_2 = named(15, "Distance", "Zulu Queens (Ft. Feza)", bpm=146.0, cam="3A")
+
+    imali = named(20, "Imali ft. Nokwazi", "Black Motion")
+    marry_me = named(21, "Marry Me", "Black Motion, Msaki", bpm=153.0, cam="3A")
+    everything = named(22, "Black Motion x Afrotraction", "Everything (ft. Mo T) [Official Video]", bpm=94.0, cam="7A")
+
+    assert rules.same_song(trap_1, trap_2)
+    assert rules.same_song(journey_1, journey_2)
+    assert rules.same_song(its_you_1, its_you_2)
+    assert rules.same_song(joy_1, joy_2) and rules.same_song(joy_1, joy_3) and rules.same_song(joy_2, joy_3)
+    assert rules.same_song(heart_1, heart_2)
+    assert rules.same_song(rejoice_1, rejoice_2)
+    assert rules.same_song(dist_1, dist_2)
+
+    assert not rules.same_song(trap_1, imali)
+    assert not rules.same_song(trap_1, marry_me)
+    assert not rules.same_song(journey_1, everything)
+    assert not rules.same_song(joy_1, heart_1)
+
+    lib = [trap_1, trap_2, journey_1, journey_2, joy_1, joy_2, joy_3, imali]
+    cands = rules.candidates(trap_1, lib, recent_ids=[])
+    cand_ids = {t["id"] for t in cands}
+    assert trap_2["id"] not in cand_ids
+    assert len(cand_ids & {journey_1["id"], journey_2["id"]}) <= 1
+    assert len(cand_ids & {joy_1["id"], joy_2["id"], joy_3["id"]}) <= 1
+    assert imali["id"] in cand_ids

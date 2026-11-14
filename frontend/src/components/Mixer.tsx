@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { LockState } from "../audio/beatlock";
 import { KILL_DB, type Deck } from "../audio/deck";
-import { SOUND_PADS, type Soundboard } from "../audio/soundboard";
+import { SAMPLER_MODES, SOUND_PADS, type Soundboard } from "../audio/soundboard";
 import { useStore, type Store } from "../store";
 import type { TransitionStyle } from "../types";
 import { Knob } from "./Knob";
@@ -114,8 +114,11 @@ function Meter({ level }: { level: () => number }) {
   return <div className="meter" ref={ref}><div className="meter-fill" /></div>;
 }
 
-const MANUAL_STYLES: [TransitionStyle | "auto", string][] = [
-  ["auto", "AUTO"], ["long_blend", "BLEND"], ["filter_fade", "FILTER"], ["quick_cut", "CUT"], ["echo_out", "ECHO"],
+export type ManualMixStyle = TransitionStyle | "auto" | "fade_out";
+
+const MANUAL_STYLES: [ManualMixStyle, string][] = [
+  ["auto", "AUTO"], ["smart_transition", "SMART TRANS"], ["smart_fade", "SMART FADE"], ["fade_out", "FADE OUT"],
+  ["long_blend", "BLEND"], ["filter_fade", "FILTER"], ["quick_cut", "CUT"], ["echo_out", "ECHO"],
   ["wash_out", "WASH"], ["loop_roll", "ROLL"], ["brake", "BRAKE"],
   ["chop", "CHOP"], ["tease", "TEASE"], ["rewind", "REWIND"],
   ["log_drum_swap", "LOG SWAP"], ["word_play", "WORDPLAY"], ["double_drop", "DBL DROP"], ["siren_spin", "SIREN"],
@@ -131,20 +134,22 @@ interface Props {
   mixProgress: number | null;
   lock: Store<LockState>;
   canManualMix: boolean;
-  onManualMix: (style: TransitionStyle | "auto") => void;
+  canFadeOut: boolean;
+  onManualMix: (style: ManualMixStyle) => void;
   soundboard: Soundboard;
 }
 
-export function Mixer({ a, b, crossfader, onCrossfader, level, mixProgress, lock, canManualMix, onManualMix, soundboard }: Props) {
+export function Mixer({ a, b, crossfader, onCrossfader, level, mixProgress, lock, canManualMix, canFadeOut, onManualMix, soundboard }: Props) {
   const autoA = useAutoView(a);
   const autoB = useAutoView(b);
   const lk = useStore(lock);
   const sb = useStore(soundboard.store);
-  const [style, setStyle] = useState<TransitionStyle | "auto">("auto");
+  const [style, setStyle] = useState<ManualMixStyle>("auto");
   // While automating, the ghost crossfader shows where a DJ's hand would be.
   const automating = mixProgress != null;
   const ghost = automating ? autoB.level / Math.max(0.001, autoA.level + autoB.level) : null;
   const lockCls = lk.errorMs == null ? "" : Math.abs(lk.errorMs) <= 5 ? "ok" : Math.abs(lk.errorMs) <= 15 ? "warn" : "bad";
+  const canTriggerMix = style === "fade_out" ? canFadeOut : style === "smart_fade" ? ((canManualMix || canFadeOut) && !automating) : canManualMix;
 
   return (
     <div className="mixer">
@@ -177,37 +182,125 @@ export function Mixer({ a, b, crossfader, onCrossfader, level, mixProgress, lock
           </span>
         </div>
         <div className="manual-mix">
-          <select value={style} onChange={(e) => setStyle(e.target.value as TransitionStyle | "auto")}
-            title="Transition style - AUTO lets Jev pick the move for these two tracks">
+          <select value={style} onChange={(e) => setStyle(e.target.value as ManualMixStyle)}
+            title="Transition style - AUTO lets NQ DJ pick the move for these two tracks">
             {MANUAL_STYLES.map(([s, l]) => <option key={s} value={s}>{l}</option>)}
           </select>
-          <button className="btn small go" disabled={!canManualMix} onClick={() => onManualMix(style)}
-            title="Mix from the playing deck into the other deck now (AUTO off)">MIX ▶</button>
+          <button className="btn small go" disabled={!canTriggerMix} onClick={() => onManualMix(style)}
+            title="Mix from the playing deck into the other deck now (or Smart Fade / Fade Out)">MIX ▶</button>
         </div>
-        <div className="soundboard-rack">
-          <div className="sb-head">
-            <span className="lbl">SOUNDBOARD & CHUNKS</span>
-            <button
-              className={`btn tiny sb-auto ${sb.autoEnabled ? "on" : ""}`}
-              onClick={() => soundboard.setAuto(!sb.autoEnabled)}
-              title="AUTO FX & SMART CHUNKS: Jev fires trending club FX & slices live vocal/beat chunks from the incoming track"
-            >
-              AUTO FX: {sb.autoEnabled ? "ON" : "OFF"}
-            </button>
+      </div>
+      <div className="soundboard-rack">
+        <div className="sb-head">
+          <div className="sb-title-wrap">
+            <span className="lbl">SMART SONG SAMPLER</span>
+            {sb.bankCount > 0 && (
+              <span className="sb-hooks-tag mono" title="Hooks mined across your DJ crate">
+                {sb.bankCount} HOOKS
+              </span>
+            )}
           </div>
-          <div className="sb-grid">
-            {SOUND_PADS.map((p) => (
+          <div className="sb-modes" role="group" aria-label="Sampler Mode">
+            {SAMPLER_MODES.map((m) => (
               <button
-                key={p.id}
-                className={`sb-pad sb-${p.color} ${p.kind === "chunk" ? "sb-chunk" : ""} ${sb.activePad === p.id ? "active" : ""}`}
-                onClick={() => soundboard.trigger(p.id, "user")}
-                title={p.tip}
+                key={m.id}
+                className={`sb-mode-btn ${sb.samplerMode === m.id ? "on" : ""}`}
+                onClick={() => soundboard.setSamplerMode(m.id)}
+                title={m.tip}
               >
-                <span className="sb-key">{p.key}</span>
-                <span className="sb-lbl">{p.short}</span>
+                {m.label}
               </button>
             ))}
           </div>
+          <div className="sb-actions">
+            <button
+              className="btn tiny sb-sample"
+              onClick={() => void soundboard.sampleSong(undefined, "user")}
+              title="Pick a compatible crate song, load its audio, and fire a Smart Song Sample of its best hook"
+            >
+              SONG SAMPLE
+            </button>
+            <button
+              className={`btn tiny sb-auto ${sb.autoEnabled ? "on" : ""}`}
+              onClick={() => soundboard.setAuto(!sb.autoEnabled)}
+              title="AUTO SAMPLE & FX: NQ DJ automatically blends smart song samples, hooks, and club FX at phrase boundaries"
+            >
+              AUTO SAMPLE: {sb.autoEnabled ? "ON" : "OFF"}
+            </button>
+          </div>
+        </div>
+        {(sb.lastAdlib || sb.lastTriggered) && (
+          <div className="sb-status-bar">
+            {sb.lastTriggered &&
+            sb.lastAdlib &&
+            (sb.lastTriggered.id === "vocal_chunk" ||
+              sb.lastTriggered.id === "beat_chunk" ||
+              sb.lastTriggered.id === "live_mashup" ||
+              sb.lastTriggered.id === "song_adlib") ? (
+              <span
+                className="adlib-pill ellipsis"
+                title={`Last smart slice at ${sb.lastAdlib.sliceSec.toFixed(1)}s (${sb.lastAdlib.trackTitle})`}
+              >
+                {sb.lastAdlib.padLabel} [{sb.lastAdlib.mode.toUpperCase()}] - {sb.lastAdlib.trackTitle} @{sb.lastAdlib.sliceSec.toFixed(1)}s
+              </span>
+            ) : sb.lastTriggered ? (
+              <span className="adlib-pill ellipsis" title={sb.lastTriggered.reason}>
+                {sb.lastTriggered.label} [{sb.lastTriggered.mode.toUpperCase()}] - {sb.lastTriggered.source === "jev" ? "NQ DJ" : "YOU"}
+              </span>
+            ) : sb.lastAdlib ? (
+              <span
+                className="adlib-pill ellipsis"
+                title={`Last smart slice at ${sb.lastAdlib.sliceSec.toFixed(1)}s (${sb.lastAdlib.trackTitle})`}
+              >
+                {sb.lastAdlib.padLabel} [{sb.lastAdlib.mode.toUpperCase()}] - {sb.lastAdlib.trackTitle} @{sb.lastAdlib.sliceSec.toFixed(1)}s
+              </span>
+            ) : null}
+            {sb.lastTriggered && (
+              <div className="sb-rate-btns">
+                <button
+                  className={`btn tiny sb-rate-btn ${sb.lastTriggered.rated === 1 ? "on-fire" : ""}`}
+                  onClick={() => void soundboard.rateLast(1)}
+                  title="Train NQ DJ: do more samples & FX like this"
+                >
+                  🔥
+                </button>
+                <button
+                  className={`btn tiny sb-rate-btn ${sb.lastTriggered.rated === -1 ? "on-nah" : ""}`}
+                  onClick={() => void soundboard.rateLast(-1)}
+                  title="Train NQ DJ: do fewer samples & FX like this"
+                >
+                  👎
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+        {sb.bank.length > 0 && (
+          <div className="sb-bank-row">
+            {sb.bank.slice(0, 3).map((b) => (
+              <button
+                key={`${b.track_id}-${b.slice_s}`}
+                className="btn tiny sb-bank-pill ellipsis"
+                onClick={() => void soundboard.sampleSong(b.track_id, "user")}
+                title={`Play Smart Song Sample of ${b.title} (${b.best_mode.toUpperCase()} @${Math.round(b.slice_s)}s)`}
+              >
+                🎵 {b.title} @{Math.round(b.slice_s)}s
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="sb-grid">
+          {SOUND_PADS.map((p) => (
+            <button
+              key={p.id}
+              className={`sb-pad sb-${p.color} ${p.kind === "chunk" ? "sb-chunk" : ""} ${sb.activePad === p.id ? "active" : ""}`}
+              onClick={() => soundboard.trigger(p.id, "user")}
+              title={p.tip}
+            >
+              <span className="sb-key">{p.key}</span>
+              <span className="sb-lbl">{p.short}</span>
+            </button>
+          ))}
         </div>
       </div>
       <Channel deck={b} color="var(--cyan)" auto={autoB} automating={automating} />

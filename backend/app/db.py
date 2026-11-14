@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     source TEXT,
     source_id TEXT,
     permalink TEXT,
-    artwork TEXT
+    artwork TEXT,
+    hidden INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,6 +67,10 @@ CREATE TABLE IF NOT EXISTS feedback (
     value REAL NOT NULL,
     note TEXT
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 CREATE TABLE IF NOT EXISTS overrides (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -82,7 +87,15 @@ TRACK_SUMMARY_COLS = (
 )
 
 # Columns added after the first release: added to existing databases on open.
-_MIGRATIONS = {"source": "TEXT", "source_id": "TEXT", "permalink": "TEXT", "artwork": "TEXT"}
+_MIGRATIONS = {"source": "TEXT", "source_id": "TEXT", "permalink": "TEXT", "artwork": "TEXT",
+               "hidden": "INTEGER NOT NULL DEFAULT 0"}
+
+
+SAMPLER_PADS = (
+    "air_horn", "dub_siren", "log_drum", "whistle", "laser",
+    "sub_drop", "vocal_chunk", "beat_chunk", "live_mashup", "song_adlib",
+)
+SAMPLER_MODES = ("auto", "shot", "loop", "stutter", "chop")
 
 
 class Database:
@@ -91,6 +104,7 @@ class Database:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._closed = False
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -107,16 +121,31 @@ class Database:
         self._conn.commit()
 
     def close(self) -> None:
-        self._conn.close()
+        # Under the lock: a worker thread (scan, station fill) may be mid-query. Closing the
+        # connection underneath it crashes the interpreter on Windows (access violation).
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError("database is closed")
 
     def _exec(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:
         with self._lock:
+            self._check_open()
             cur = self._conn.execute(sql, params)
             self._conn.commit()
             return cur
 
     def _query(self, sql: str, params: tuple | dict = ()) -> list[sqlite3.Row]:
         with self._lock:
+            self._check_open()
             return self._conn.execute(sql, params).fetchall()
 
     # ------------------------------------------------------------ tracks
@@ -138,7 +167,7 @@ class Database:
 
     def upsert_track(self, analysis: dict[str, Any], mtime: float) -> int:
         row = {k: (json.dumps(v) if k in _JSON_COLS else v) for k, v in analysis.items()}
-        row.update(mtime=mtime, analysed_at=time.time(), error=None)
+        row.update(mtime=mtime, analysed_at=time.time(), error=None, hidden=0)  # a fresh analysis un-hides
         cols = list(row.keys())
         sql = (
             f"INSERT INTO tracks ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)}) "
@@ -160,13 +189,40 @@ class Database:
             self._exec("DELETE FROM tracks WHERE path = ?", (p,))
         return len(gone)
 
+    def delete_track(self, track_id: int) -> bool:
+        """Remove a track from the crate. Returns True if something was removed.
+
+        Online tracks (Audius, YouTube, TikTok) are deleted. Local files stay on disk, so their
+        row is only hidden: a deleted row would make the next folder scan add the track straight
+        back. Re-analysing the file (changed file or a forced scan) brings it back.
+        """
+        with self._lock:
+            rows = self._query("SELECT source, hidden FROM tracks WHERE id = ?", (track_id,))
+            if not rows or rows[0]["hidden"]:
+                return False
+            if rows[0]["source"]:
+                self._exec("DELETE FROM tracks WHERE id = ?", (track_id,))
+            else:
+                self._exec("UPDATE tracks SET hidden = 1 WHERE id = ?", (track_id,))
+            return True
+
+    def update_genres(self, updates: list[tuple[int, str]]) -> int:
+        """Batch-update track genres in a single transaction."""
+        if not updates:
+            return 0
+        with self._lock:
+            self._check_open()
+            with self._conn:
+                self._conn.executemany("UPDATE tracks SET genre = ? WHERE id = ?", [(g, tid) for tid, g in updates])
+        return len(updates)
+
     def list_tracks(self, include_errors: bool = False) -> list[dict[str, Any]]:
-        where = "" if include_errors else "WHERE error IS NULL"
+        where = "WHERE hidden = 0" if include_errors else "WHERE error IS NULL AND hidden = 0"
         return [dict(r) for r in self._query(f"SELECT {TRACK_SUMMARY_COLS} FROM tracks {where} ORDER BY artist, title")]
 
     def get_track(self, track_id: int, full: bool = True) -> dict[str, Any] | None:
         cols = "*" if full else TRACK_SUMMARY_COLS
-        rows = self._query(f"SELECT {cols} FROM tracks WHERE id = ?", (track_id,))
+        rows = self._query(f"SELECT {cols} FROM tracks WHERE id = ? AND hidden = 0", (track_id,))
         return self._track_row(rows[0]) if rows else None
 
     def shift_grid(self, track_id: int, shift_s: float) -> dict[str, Any] | None:
@@ -188,7 +244,17 @@ class Database:
         return self.get_track(track_id)
 
     def get_tracks_full(self) -> list[dict[str, Any]]:
-        return [self._track_row(r) for r in self._query("SELECT * FROM tracks WHERE error IS NULL")]
+        return [self._track_row(r) for r in self._query("SELECT * FROM tracks WHERE error IS NULL AND hidden = 0")]
+
+    # ------------------------------------------------------------ settings (listener profile)
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        rows = self._query("SELECT value FROM settings WHERE key = ?", (key,))
+        return rows[0]["value"] if rows else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self._exec("INSERT INTO settings (key, value) VALUES (?, ?) "
+                   "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
     # ------------------------------------------------------------ decisions
 
@@ -296,12 +362,12 @@ class Database:
             (time.time(), set_id, kind, style, track_id, value, note),
         ).lastrowid
 
-    def learned_styles(self) -> dict[str, dict[str, float]]:
-        """Per move: likes, dislikes and a bounded bonus in [-0.5, 0.5] (shrunk toward 0 with few ratings)."""
+    def _learned_by_kind(self, kind: str) -> dict[str, dict[str, float]]:
         rows = self._query(
             "SELECT style, SUM(CASE WHEN value > 0 THEN value ELSE 0 END) AS up, "
             "SUM(CASE WHEN value < 0 THEN -value ELSE 0 END) AS down, COUNT(*) AS n "
-            "FROM feedback WHERE kind = 'transition' AND style IS NOT NULL GROUP BY style"
+            "FROM feedback WHERE kind = ? AND style IS NOT NULL GROUP BY style",
+            (kind,),
         )
         out = {}
         for r in rows:
@@ -309,8 +375,138 @@ class Database:
             out[r["style"]] = {"up": r["up"], "down": r["down"], "n": r["n"], "bonus": max(-0.5, min(0.5, bonus))}
         return out
 
+    def learned_styles(self) -> dict[str, dict[str, float]]:
+        """Per move: likes, dislikes and a bounded bonus in [-0.5, 0.5] (shrunk toward 0 with few ratings)."""
+        return self._learned_by_kind("transition")
+
+    def learned_sampler(self) -> dict[str, dict[str, float]]:
+        """Per sampler pad or mode: likes, dislikes and a bounded bonus in [-0.5, 0.5]."""
+        return self._learned_by_kind("sampler")
+
     def reset_learning(self) -> None:
         self._exec("DELETE FROM feedback")
+
+    def mine_sampler_bank(self, tracks: list[dict[str, Any]] | None = None, limit: int = 8) -> list[dict[str, Any]]:
+        """Scan analysed tracks for their strongest vocal hooks, drum chops, and 4-bar mashup loops."""
+        src = tracks if tracks is not None else self.get_tracks_full()
+        bank: list[dict[str, Any]] = []
+        for t in src:
+            bpm_raw, dur_raw = t.get("bpm"), t.get("duration")
+            if not bpm_raw or not dur_raw:
+                continue
+            bpm, dur = float(bpm_raw), float(dur_raw)
+            bar_s = float(t.get("beat_period") or (60.0 / bpm)) * 4.0
+            vb = [float(x) for x in (t.get("vocal_bars") or [])]
+            eb = [float(x) for x in (t.get("energy_bars") or [])]
+            db_times = [float(x) for x in (t.get("downbeats") or [])]
+            genre = (t.get("genre") or "").lower()
+            avg_v = (sum(vb) / len(vb)) if vb else 0.25
+            groove_bias = any(w in genre for w in ("amapiano", "gqom", "afro")) or (108.0 <= bpm <= 118.0 and avg_v < 0.35)
+            anchor = float(t.get("first_downbeat") if t.get("first_downbeat") is not None else (t.get("intro_end") or 0.0))
+            n_bars = max(len(vb), len(eb))
+            default_e = float(t.get("energy") or 0.55)
+
+            best_cmp = -1.0
+            best_score = 0.0
+            best_pad = "beat_chunk"
+            best_mode = "chop"
+            best_t = max(0.0, min(anchor, max(0.0, dur - 1.0)))
+
+            if n_bars == 0:
+                best_score = default_e * (1.2 - avg_v * 0.6)
+                if groove_bias:
+                    best_pad = "log_drum" if ("amapiano" in genre or "afro" in genre or 108.0 <= bpm <= 118.0) else "beat_chunk"
+                    best_mode = "chop" if default_e >= 0.70 or "gqom" in genre else "loop"
+                elif avg_v >= 0.5:
+                    best_score = avg_v * 1.35 + default_e * 0.4
+                    best_pad, best_mode = "vocal_chunk", "stutter"
+            else:
+                lo, hi = (2, n_bars - 2) if n_bars > 5 else (0, n_bars)
+                for i in range(lo, hi):
+                    v = vb[i] if i < len(vb) else avg_v
+                    e = eb[i] if i < len(eb) else default_e
+                    t_sec = db_times[i] if i < len(db_times) else (anchor + i * bar_s)
+                    t_sec = max(0.0, min(t_sec, max(0.0, dur - 1.0)))
+
+                    vocal_s = v * 1.35 + e * 0.4
+                    next_v = vb[i + 1] if i + 1 < len(vb) else 0.0
+                    v_pad = "song_adlib" if (v >= 0.72 and e >= 0.60) else "vocal_chunk"
+                    v_mode = "shot" if (v >= 0.85 and next_v < 0.45) else "stutter"
+                    if vocal_s > best_cmp:
+                        best_cmp, best_score, best_pad, best_mode, best_t = vocal_s, vocal_s, v_pad, v_mode, t_sec
+
+                    beat_s = e * (1.2 - v * 0.6)
+                    beat_cmp = beat_s * (1.15 if (groove_bias and v < 0.45) else 1.0)
+                    if groove_bias:
+                        b_pad = "log_drum" if ("amapiano" in genre or "afro" in genre or 108.0 <= bpm <= 118.0) else "beat_chunk"
+                    else:
+                        b_pad = "beat_chunk"
+                    b_mode = "chop" if (e >= 0.70 or "gqom" in genre) else "loop"
+                    if beat_cmp > best_cmp:
+                        best_cmp, best_score, best_pad, best_mode, best_t = beat_cmp, beat_s, b_pad, b_mode, t_sec
+
+                    if i + 4 <= hi:
+                        wv = [vb[k] if k < len(vb) else avg_v for k in range(i, i + 4)]
+                        we = [eb[k] if k < len(eb) else default_e for k in range(i, i + 4)]
+                        mashup_s = sum(x * 1.3 + y * 0.35 for x, y in zip(wv, we)) / 4.0
+                        sustained = min(wv) >= 0.48 and (sum(wv) / 4.0) >= 0.55
+                        mashup_cmp = mashup_s * (1.2 if sustained else 1.0)
+                        if mashup_cmp > best_cmp:
+                            best_cmp, best_score, best_pad, best_mode, best_t = (
+                                mashup_cmp, mashup_s, "live_mashup", "loop", t_sec
+                            )
+
+            bank.append({
+                "track_id": t["id"],
+                "title": t.get("title") or "",
+                "artist": t.get("artist") or "",
+                "genre": t.get("genre") or "",
+                "bpm": round(bpm, 1),
+                "camelot": t.get("camelot") or "",
+                "best_pad": best_pad,
+                "best_mode": best_mode,
+                "slice_s": round(best_t, 1),
+                "score": round(best_score, 3),
+            })
+        bank.sort(key=lambda x: (-x["score"], x["track_id"]))
+        return bank[:max(0, limit)]
+
+    def train_sampler(self) -> dict[str, Any]:
+        """Mine sampler crate hooks and seed gentle sampler feedback priors from crate composition."""
+        tracks = [t for t in self.get_tracks_full() if t.get("bpm")]
+        bank = self.mine_sampler_bank(tracks, limit=8)
+        if tracks:
+            existing = set(self.learned_sampler())
+            set_id = self.latest_set()
+
+            def _seed(key: str) -> None:
+                if key not in existing:
+                    self.add_feedback(set_id, "sampler", 0.5, key, None, "sampler crate training prior")
+                    existing.add(key)
+
+            has_groove = any(
+                any(w in (t.get("genre") or "").lower() for w in ("amapiano", "gqom", "afro"))
+                or (108.0 <= float(t["bpm"]) <= 118.0)
+                for t in tracks
+            )
+            if has_groove:
+                for key in ("log_drum", "beat_chunk", "mode:chop"):
+                    _seed(key)
+
+            vocal_led = sum(
+                1 for t in tracks
+                if (t.get("vocal_bars") or []) and (sum(t["vocal_bars"]) / len(t["vocal_bars"])) > 0.42
+            )
+            vocal_led_pct = round(100 * vocal_led / len(tracks))
+            has_vocal_peak = any(any(float(v) > 0.45 for v in (t.get("vocal_bars") or [])) for t in tracks)
+            if vocal_led_pct >= 30 or has_vocal_peak:
+                for key in ("vocal_chunk", "song_adlib", "live_mashup", "mode:stutter"):
+                    _seed(key)
+
+            for key in ("beat_chunk", "vocal_chunk", "song_adlib", "mode:auto", "mode:loop"):
+                _seed(key)
+
+        return {"learned_sampler": self.learned_sampler(), "sampler_bank": bank}
 
     # ------------------------------------------------------------ DJ crate training (local + YouTube/Audius)
 
@@ -325,7 +521,8 @@ class Database:
             return {
                 "total_tracks": 0, "local_tracks": 0, "youtube_tracks": 0, "audius_tracks": 0,
                 "bpm_clusters": [], "top_keys": [], "genres": [], "vocal_led_pct": 0,
-                "smooth_pair_pct": 0, "top_pairs": [], "trained_styles": {}, "summary": "no analysed tracks yet",
+                "smooth_pair_pct": 0, "top_pairs": [], "trained_styles": {},
+                "sampler_bank": [], "trained_sampler": {}, "summary": "no analysed tracks yet",
             }
 
         local_n = sum(1 for t in tracks if not t.get("source"))
@@ -402,6 +599,8 @@ class Database:
             if st not in existing_learned and count >= 2:
                 self.add_feedback(set_id, "transition", 0.5, st, None, "crate training prior")
 
+        sampler_res = self.train_sampler()
+
         summary = (
             f"Trained on {len(tracks)} tracks ({local_n} local, {yt_n} YouTube/TikTok, {audius_n} Audius): "
             f"BPM clusters {', '.join(f'{k} ({v})' for k, v in top_bpms[:3])}; "
@@ -422,6 +621,8 @@ class Database:
             "smooth_pair_pct": smooth_pct,
             "top_pairs": [p for _s, p in best_pairs[:6]],
             "trained_styles": self.learned_styles(),
+            "sampler_bank": sampler_res["sampler_bank"],
+            "trained_sampler": sampler_res["learned_sampler"],
             "summary": summary,
         }
 

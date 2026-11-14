@@ -29,13 +29,30 @@ class Settings:
     jev_threshold: float
     recent_block: int
     watch_interval: float  # seconds between folder checks; 0 disables auto-detect
+    listener_name: str = ""  # optional default for who the DJ greets (normally the DJ asks)
+    frontend_dir: Path | None = None  # built UI (frontend/dist), served at / for the desktop app
+
+
+def _env(name: str, default: str | None = None) -> str | None:
+    """NQDJ_<name>, falling back to the pre-rename JEVDJ_<name> so old .env files keep working."""
+    for key in (f"NQDJ_{name}", f"JEVDJ_{name}"):
+        value = os.getenv(key)
+        if value:
+            return value
+    return default
+
+
+def _default_db(data_dir: Path) -> Path:
+    """nqdj.db, or the database from before the rename if that is the one on disk."""
+    new, legacy = data_dir / "nqdj.db", data_dir / "jevdj.db"
+    return legacy if legacy.exists() and not new.exists() else new
 
 
 def load_settings() -> Settings:
-    data_dir = Path(os.getenv("JEVDJ_DATA_DIR", BACKEND_DIR / "data"))
+    data_dir = Path(_env("DATA_DIR") or BACKEND_DIR / "data")
     return Settings(
         music_dir=Path(os.getenv("MUSIC_DIR", str(Path.home() / "Music"))),
-        db_path=Path(os.getenv("JEVDJ_DB", str(data_dir / "jevdj.db"))),
+        db_path=Path(_env("DB") or _default_db(data_dir)),
         voice_dir=data_dir / "voice",
         typesafe_api_key=(os.getenv("TYPESAFE_API_KEY") or os.getenv("JEV_API_KEY") or "").strip(),
         typesafe_model=os.getenv("TYPESAFE_DEFAULT_MODEL", "jev-latest").strip() or "jev-latest",
@@ -43,9 +60,11 @@ def load_settings() -> Settings:
         groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip(),
         groq_tts_model=os.getenv("GROQ_TTS_MODEL", "canopylabs/orpheus-v1-english").strip(),
         groq_tts_voice=os.getenv("GROQ_TTS_VOICE", "troy").strip(),
-        jev_threshold=float(os.getenv("JEV_CONFIDENCE_THRESHOLD", "0.40")),
-        recent_block=int(os.getenv("JEVDJ_RECENT_BLOCK", "30")),
-        watch_interval=float(os.getenv("JEVDJ_WATCH_INTERVAL", "5")),
+        jev_threshold=float(_env("CONFIDENCE_THRESHOLD") or os.getenv("JEV_CONFIDENCE_THRESHOLD") or "0.40"),
+        recent_block=int(_env("RECENT_BLOCK") or "30"),
+        watch_interval=float(_env("WATCH_INTERVAL") or "5"),
+        listener_name=(os.getenv("LISTENER_NAME") or "").strip(),
+        frontend_dir=Path(_env("FRONTEND_DIR") or PROJECT_DIR / "frontend" / "dist"),
     )
 
 

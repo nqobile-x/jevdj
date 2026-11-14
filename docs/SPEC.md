@@ -1,4 +1,4 @@
-# JevDJ - Build Spec
+# NQ DJ - Build Spec
 
 ## 1. Goal
 Press play once and get a smooth, club-style continuous mix from your own music, where an AI
@@ -14,7 +14,7 @@ on a Virtual-DJ style deck interface.
  [Analyser - librosa]  BPM, beat grid, key (Camelot), energy curve, intro/outro, vocal-density
       |  cached in SQLite
       v
- [Brain - FastAPI]  candidate filter (rules) -> Jev questions -> decision + confidence
+ [Brain - FastAPI]  candidate filter (rules) -> NQ DJ questions -> decision + confidence
       |  REST + WebSocket
       v
  [Frontend - React + Web Audio]
@@ -33,8 +33,8 @@ Per track, computed once and cached:
 - genre tag from file metadata if present
 - duration
 
-## 4. How the AI thinks (Jev decision design)
-Jev only sees text, so we describe tracks as compact text cards:
+## 4. How the AI thinks (NQ DJ decision design)
+NQ DJ only sees text, so we describe tracks as compact text cards:
 
 `"Kabza - Track X | 113 BPM | 8A | energy 0.72 | vocal-heavy intro | amapiano"`
 
@@ -42,21 +42,21 @@ Pipeline for choosing the next track:
 1. Rules pre-filter the library to <= 20 candidates:
    BPM within +-8% (or half/double time), Camelot compatible (same, +-1, or relative major/minor),
    not played in last 30 tracks.
-2. Jev **Choice**: "Which track should play next to keep the set flowing?"
+2. NQ DJ **Choice**: "Which track should play next to keep the set flowing?"
    criteria = candidate text cards, plus context: current track card, set phase
    (warm-up / build / peak / cool-down), last 3 tracks, user vibe setting.
-3. Jev **Score** on the top 3 by probability: "How smooth will the transition from A to B be?"
+3. NQ DJ **Score** on the top 3 by probability: "How smooth will the transition from A to B be?"
    criteria levels: "clashing", "noticeable but okay", "smooth", "seamless". Pick highest.
 
 Transition decisions, asked when the next track is locked:
-- Jev **Choice** transition style:
+- NQ DJ **Choice** transition style:
   - "long_blend": 32-bar EQ swap, bass swap at bar 16 (same genre, close BPM)
   - "quick_cut": 4-bar cut on a downbeat (big energy change, or clashing keys)
   - "filter_fade": high-pass sweep out over 16 bars (genre change)
   - "echo_out": echo/delay tail on outgoing track then drop the new one (end of a peak)
-- Jev **Noul**: "Is the outgoing track in a vocal section at the planned mix point?"
+- NQ DJ **Noul**: "Is the outgoing track in a vocal section at the planned mix point?"
   If probability > 0.6, shift the mix point to the next instrumental phrase.
-- Jev **Score** set phase every 5 tracks: which phase should the set move to next.
+- NQ DJ **Score** set phase every 5 tracks: which phase should the set move to next.
 
 Every answer returns type, confidence, probabilities. Log them all to the AI panel.
 Fallback: if confidence < 0.55 or API fails, use rules.py (best Camelot + closest BPM + energy step).
@@ -112,7 +112,7 @@ over the intro of the new track with ducking. Toggle on/off in the UI.
 1. Analyser + SQLite + /library, tested on 20 tracks (check BPM vs a known source).
 2. Two-deck player with manual crossfader, EQ, waveforms. No AI yet.
 3. Rules-based auto-mix with beat-aligned long_blend. Must sound clean before adding AI.
-4. Jev brain: next-track Choice, transition Choice/Score, vocal Noul, AI panel + logging.
+4. NQ DJ brain: next-track Choice, transition Choice/Score, vocal Noul, AI panel + logging.
 5. All 4 transition styles + overrides.
 6. Groq + Kokoro DJ voice with ducking.
 7. Polish: set history export, "record mix" to WAV via MediaRecorder.
@@ -120,4 +120,4 @@ over the intro of the new track with ducking. Toggle on/off in the UI.
 ## 10. Done means
 - 1 hour unattended mix with no silent gaps, no obvious beat clashes.
 - Every AI decision visible with confidence and a one-line reason.
-- Works fully offline except Jev/Groq calls; falls back to rules if offline.
+- Works fully offline except NQ DJ/Groq calls; falls back to rules if offline.

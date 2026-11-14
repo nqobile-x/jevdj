@@ -16,12 +16,12 @@ from typing import Any
 
 import httpx
 
-log = logging.getLogger("jevdj.audius")
+log = logging.getLogger("nqdj.audius")
 
 API = "https://api.audius.co/v1"
-APP_NAME = "JevDJ"
+APP_NAME = "NQDJ"
 MIN_SECONDS = 90  # skip snippets and teasers by default
-MAX_SECONDS = 600  # skip full DJ mixes: Jev mixes tracks, not other people's mixes
+MAX_SECONDS = 600  # skip full DJ mixes: NQ DJ mixes tracks, not other people's mixes
 
 _JUNK_RE = re.compile(
     r"\b(?:podcast|interview|episode\s+\d+|full\s+set|1\s*hour|2\s*hours|dj\s+mix|radio\s+show)\b",
@@ -30,7 +30,7 @@ _JUNK_RE = re.compile(
 
 
 def _client() -> httpx.Client:
-    return httpx.Client(timeout=20, follow_redirects=True, headers={"User-Agent": "JevDJ/0.1"})
+    return httpx.Client(timeout=20, follow_redirects=True, headers={"User-Agent": "NQDJ/0.2"})
 
 
 def _summary(t: dict[str, Any]) -> dict[str, Any]:

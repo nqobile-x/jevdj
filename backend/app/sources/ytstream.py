@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-log = logging.getLogger("jevdj.ytstream")
+log = logging.getLogger("nqdj.ytstream")
 
 MIN_SECONDS = 30   # allow shorter TikTok sounds/edits as well as full tracks
-MAX_SECONDS = 720  # skip DJ sets / hour-long mixes; Jev mixes individual tracks
+MAX_SECONDS = 720  # skip DJ sets / hour-long mixes; NQ DJ mixes individual tracks
 
 _JUNK_RE = re.compile(
     r"\b(?:interview|podcast|reaction|reacts\s+to|tutorial|how\s+to|karaoke|behind\s+the\s+scenes|"

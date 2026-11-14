@@ -53,9 +53,13 @@ export function Waveform({ deck, color, zoomed = false, mixOut = null, mixIn = n
 
     const t = st.track;
     if (t && zoomed) {
-      const bar = 4 * (t.beat_period || 60 / t.bpm);
-      for (let i = 0, s = t.first_downbeat; s < st.duration; i++, s += bar) {
-        reg.addRegion({ start: s, color: i % 8 === 0 ? "#ffffff66" : "#ffffff1f", drag: false, resize: false });
+      const bar = 4 * (t.beat_period || 60 / (t.bpm || 120));
+      if (bar > 0) {
+        const totalBars = Math.ceil(Math.max(0, st.duration - t.first_downbeat) / bar);
+        const step = totalBars > 640 ? 8 : totalBars > 320 ? 4 : totalBars > 160 ? 2 : 1;
+        for (let i = 0, s = t.first_downbeat; s < st.duration; i += step, s += bar * step) {
+          reg.addRegion({ start: s, color: i % 8 === 0 ? "#ffffff66" : "#ffffff1f", drag: false, resize: false });
+        }
       }
     }
     if (t) {
@@ -69,6 +73,27 @@ export function Waveform({ deck, color, zoomed = false, mixOut = null, mixIn = n
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [st.loadedAt, st.peaks, zoomed, color]);
+
+  // Active loop highlight on both zoomed and overview waveforms.
+  useEffect(() => {
+    const reg = regions.current;
+    if (!reg) return;
+    for (const existing of reg.getRegions()) {
+      if (existing.id === "active-loop") existing.remove();
+    }
+    if (!st.loop) return;
+    const region = reg.addRegion({
+      id: "active-loop",
+      start: st.loop.start,
+      end: st.loop.end,
+      color: zoomed ? "rgba(34, 197, 94, 0.24)" : "rgba(34, 197, 94, 0.30)",
+      drag: false,
+      resize: false,
+    });
+    return () => {
+      if (!region.isRemoved) region.remove();
+    };
+  }, [st.loop, zoomed, st.loadedAt, st.peaks]);
 
   // Planned mix points.
   useEffect(() => {

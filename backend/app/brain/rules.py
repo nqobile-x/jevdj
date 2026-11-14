@@ -1,11 +1,12 @@
 """Rule-based DJ logic: candidate filter, fallback next-track pick, transition planning.
 
-Jev decides on top of this. When Jev is unsure (confidence < threshold) or offline,
+NQ DJ decides on top of this. When NQ DJ is unsure (confidence < threshold) or offline,
 these rules make the call on their own.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,18 +20,18 @@ TRANSITION_BARS = {
     "wash_out": 8, "brake": 2, "loop_roll": 4,
     "chop": 8, "tease": 8, "rewind": 2,
     "log_drum_swap": 16, "word_play": 8, "double_drop": 16, "siren_spin": 2,
-    "stem_mashup": 16,
+    "stem_mashup": 16, "smart_fade": 16, "smart_transition": 16,
 }
 # Styles that drop the new track in on its drop (the energy lands on the one).
 DROP_STYLES = ("quick_cut", "loop_roll", "brake", "echo_out", "tease", "rewind", "siren_spin", "word_play")
-FLAIRS = ("smooth", "creative", "turnt")
-# How long each track plays before Jev moves on (seconds). None = play to the outro.
-MIX_STYLES: dict[str, tuple[int, int] | None] = {"radio": None, "club": (110, 200), "quick": (50, 100)}
+FLAIRS = ("auto", "smooth", "creative", "turnt")
+# How long each track plays before NQ DJ moves on (seconds). None = play to the outro.
+MIX_STYLES: dict[str, tuple[int, int] | None] = {"auto": (110, 200), "radio": None, "club": (110, 200), "quick": (50, 100), "sample": (24, 48)}
 TRANSITION_STYLES = list(TRANSITION_BARS)
 
 SYNC_LIMIT = 0.08    # pitch range for a straight tempo sync
-BRIDGE_LIMIT = 0.16  # gaps up to this are bridged: outgoing ramps up/down, incoming starts halfway
-LOOPABLE = ("long_blend", "filter_fade", "log_drum_swap", "double_drop", "stem_mashup")
+BRIDGE_LIMIT = 0.20  # gaps up to this are bridged: outgoing ramps up/down, incoming starts halfway
+LOOPABLE = ("long_blend", "filter_fade", "log_drum_swap", "double_drop", "stem_mashup", "smart_fade", "smart_transition")
 SYNCED = LOOPABLE + ("chop", "tease", "word_play")  # both tracks sound together (or trade bars): tempos must match
 RAMP_BARS = 16
 
@@ -40,6 +41,175 @@ VOCAL_CLASH = 0.55
 Track = dict[str, Any]
 
 MAX_TRACK_SECONDS = 900  # longer files are DJ mixes or albums: never auto-picked
+
+_YT_ID_TAIL_RE = re.compile(r"\s+([A-Za-z0-9_-]{11})(?=\s+(?:1080p|720p|480p|4k|hd|hq)\b|\s*$)")
+_DL_PREFIX_RE = re.compile(r"^\s*(?:y2mate(?:\s*\.\s*com|\s+com)?|ytmp3|snaptik)\s*[-|:_\s]+", re.I)
+_NOISE_BRACKET_RE = re.compile(
+    r"[\(\[]\s*[^)\]]*\b(?:official|music\s+video|video|audio|lyric(?:s)?|visualizer|"
+    r"radio\s+edit|main\s+mix|original\s+clean|original\s+mix|clean|hd|hq|1080p|720p|480p|4k|"
+    r"ft\.?|feat\.?|featuring)\b[^)\]]*[\)\]]",
+    re.I,
+)
+_NOISE_PHRASE_RE = re.compile(
+    r"\b(?:official\s+music\s+video|official\s+video|official\s+audio|music\s+video|"
+    r"lyric\s+video|lyrics|visualizer|radio\s+edit|main\s+mix|original\s+clean|"
+    r"1080p|720p|480p|4k|hd|hq|audio|video)\b",
+    re.I,
+)
+_FEAT_TAIL_RE = re.compile(r"\b(?:featuring|feat|ft)\.?\b.*$", re.I)
+_FEAT_CAPTURE_RE = re.compile(r"\b(?:featuring|feat|ft)\.?\s+([^\(\)\[\]|'\"]+)", re.I)
+_SWAP_HINT_RE = re.compile(
+    r"(?:\b(?:official\s+(?:music\s+)?(?:video|audio)|music\s+video|lyric\s+video|visualizer)\b|"
+    r"\[(?:[^\]]*(?:official|video|audio|mix))|\((?:[^)]*(?:official|video|audio)))",
+    re.I,
+)
+_QUOTED_RE = re.compile(r"['\"]([^'\"]{2,})['\"]")
+_SPLIT_DELIM_RE = re.compile(r"\s+(?:-|\u2013|\u2014|\|)\s+|\s{2,}")
+_GENERIC_TITLES = {"", "track", "unknown", "untitled", "download", "song", "audio", "mix", "test", "sample", "demo"}
+
+
+def _strip_yt_noise(raw: str) -> str:
+    s = _DL_PREFIX_RE.sub("", (raw or "").strip())
+    m = _YT_ID_TAIL_RE.search(s)
+    if m:
+        tok = m.group(1)
+        if any(c.isdigit() for c in tok) or (any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok)):
+            s = s[:m.start()] + s[m.end():]
+    s = re.sub(r"#\S+", " ", s)
+    return s.strip()
+
+
+def _norm_words(raw: str) -> str:
+    s = raw.replace("'", "").replace("\u2019", "")
+    s = re.sub(r"[^a-z0-9]+", " ", s.lower())
+    return " ".join(s.split())
+
+
+def _clean_song_part(raw: str, strip_feat: bool = True) -> str:
+    s = _strip_yt_noise(raw)
+    s = _NOISE_BRACKET_RE.sub(" ", s)
+    s = _NOISE_PHRASE_RE.sub(" ", s)
+    if strip_feat:
+        s = _FEAT_TAIL_RE.sub("", s)
+    return _norm_words(s)
+
+
+def _primary_artist(cleaned_artist: str) -> str:
+    parts = re.split(r"\s*(?:,|&|\bx\b|\bvs\.?\b)\s*", cleaned_artist, maxsplit=1)
+    return parts[0].strip() if parts else cleaned_artist.strip()
+
+
+def song_keys(t: Track | None) -> set[str]:
+    """Canonical normalized keys for duplicate-upload song detection across YouTube/local metadata."""
+    if not t:
+        return set()
+    raw_title = (t.get("title") or "").strip()
+    raw_artist = (t.get("artist") or "").strip()
+    stripped_title = re.sub(r"(?<=\w)['\u2019](?=\w)", "", _strip_yt_noise(raw_title))
+    stripped_artist = re.sub(r"(?<=\w)['\u2019](?=\w)", "", _strip_yt_noise(raw_artist))
+
+    ct = _clean_song_part(raw_title, strip_feat=True)
+    ca_raw = _clean_song_part(raw_artist, strip_feat=True)
+    ca = _primary_artist(ca_raw) if ca_raw else ""
+
+    keys: set[str] = set()
+
+    def _add_pair(a: str, b: str) -> None:
+        a, b = _norm_words(a), _norm_words(b)
+        if a and b and a != b and a not in _GENERIC_TITLES and b not in _GENERIC_TITLES:
+            lo, hi = sorted((a, b))
+            keys.add(f"pair:{lo}|{hi}")
+
+    def _add_title(title_part: str) -> None:
+        tp = _norm_words(title_part)
+        if not tp or tp in _GENERIC_TITLES:
+            return
+        words = tp.split()
+        if len(words) >= 2 and len(tp) >= 7:
+            keys.add(f"title:{tp}")
+
+    # Capture featured artists across both fields (e.g. "Distance ft Feza" vs "Zulu Queens (Ft. Feza)")
+    feats: list[str] = []
+    for src in (stripped_title, stripped_artist):
+        for m in _FEAT_CAPTURE_RE.finditer(src):
+            f_clean = _primary_artist(_clean_song_part(m.group(1), strip_feat=True))
+            if f_clean and f_clean not in _GENERIC_TITLES:
+                feats.append(f_clean)
+
+    swapped = bool(stripped_artist and _SWAP_HINT_RE.search(stripped_artist) and not _SWAP_HINT_RE.search(stripped_title))
+    if ct and ca:
+        _add_pair(ct, ca)
+    elif ct and ca_raw:
+        _add_pair(ct, ca_raw)
+
+    # Check quoted substring inside title ("Black Motion featuring Miss P 'It's You'")
+    quoted_match = _QUOTED_RE.search(stripped_title)
+    if quoted_match:
+        q_title = _clean_song_part(quoted_match.group(1), strip_feat=True)
+        before_feat = _clean_song_part(_FEAT_TAIL_RE.sub("", stripped_title[:quoted_match.start()]), strip_feat=True)
+        before_artist = _primary_artist(before_feat) if before_feat else ""
+        if q_title:
+            _add_title(q_title)
+            if before_artist:
+                _add_pair(q_title, before_artist)
+
+    # Check delimiter-separated "Artist - Title" or "Artist   Title" embedded in raw_title
+    segments = [seg.strip() for seg in _SPLIT_DELIM_RE.split(stripped_title) if seg.strip()]
+    if len(segments) >= 2:
+        p0 = _primary_artist(_clean_song_part(segments[0], strip_feat=True))
+        p1 = _clean_song_part(segments[1], strip_feat=True)
+        if p0 and p1:
+            _add_pair(p0, p1)
+            _add_title(p1)
+            for f_clean in feats:
+                keys.add(f"tfeat:{p1}|{f_clean}")
+
+    # Pick the clearest song-title field (ca when metadata is swapped, otherwise ct)
+    primary_song = ca_raw if swapped and ca_raw else ct
+    if primary_song and primary_song not in _GENERIC_TITLES:
+        # Strip leading artist prefix if duplicated inside title (e.g. "Black Motion Trap En Los")
+        if ca and primary_song.startswith(ca + " ") and len(primary_song) > len(ca) + 1:
+            trimmed = primary_song[len(ca) + 1:].strip()
+            _add_pair(ca, trimmed)
+            primary_song = trimmed
+        _add_title(primary_song)
+        for f_clean in feats:
+            keys.add(f"tfeat:{primary_song}|{f_clean}")
+
+    return keys
+
+
+def same_song(a: Track | None, b: Track | None) -> bool:
+    """True when two tracks are the same recording or duplicate uploads of the same song."""
+    if not a or not b:
+        return False
+    if a.get("id") is not None and a.get("id") == b.get("id"):
+        return True
+    ka, kb = song_keys(a), song_keys(b)
+    return bool(ka and kb and (ka & kb))
+
+
+def dedupe_tracks(tracks: list[Track], blocked_tracks: list[Track] | None = None) -> list[Track]:
+    """Filter out duplicate track IDs and duplicate-song uploads against blocked_tracks and within tracks."""
+    seen_ids: set[int] = set()
+    seen_keys: set[str] = set()
+    for bt in (blocked_tracks or []):
+        if bt.get("id") is not None:
+            seen_ids.add(bt["id"])
+        seen_keys.update(song_keys(bt))
+    out: list[Track] = []
+    for t in tracks:
+        tid = t.get("id")
+        if tid is not None and tid in seen_ids:
+            continue
+        tkeys = song_keys(t)
+        if tkeys and (tkeys & seen_keys):
+            continue
+        out.append(t)
+        if tid is not None:
+            seen_ids.add(tid)
+        seen_keys.update(tkeys)
+    return out
 
 
 # ---------------------------------------------------------------- helpers
@@ -118,10 +288,12 @@ def candidates(
     if current is not None:
         blocked.add(current["id"])
     library = [t for t in library if (t.get("duration") or 0) <= MAX_TRACK_SECONDS]
-    pool = [t for t in library if t["id"] not in blocked and t.get("bpm")]
+    blocked_tracks = ([current] if current is not None else []) + [t for t in library if t["id"] in blocked]
+    pool = dedupe_tracks([t for t in library if t["id"] not in blocked and t.get("bpm")], blocked_tracks)
     if not pool:  # tiny library: allow repeats, but never the current or excluded track
         hard = set(exclude_ids or []) | ({current["id"]} if current else set())
-        pool = [t for t in library if t["id"] not in hard and t.get("bpm")]
+        hard_tracks = ([current] if current is not None else []) + [t for t in library if t["id"] in hard]
+        pool = dedupe_tracks([t for t in library if t["id"] not in hard and t.get("bpm")], hard_tracks)
     if current is None:
         return sorted(pool, key=lambda t: rule_score(None, t, phase), reverse=True)[:limit]
 
@@ -151,7 +323,16 @@ def rule_score(current: Track | None, t: Track, phase: str) -> float:
     bpm_gap = abs(bpm_ratio(current["bpm"], t["bpm"]) - 1)
     bpm_score = max(0.0, 1 - bpm_gap / BRIDGE_LIMIT) - (0.15 if bpm_gap > SYNC_LIMIT else 0.0)
     genre = 0.1 if same_genre(current, t) else 0.0
-    return 0.4 * key_score + 0.3 * bpm_score + 0.3 * (1 - min(energy_gap / 0.4, 1)) + genre
+    return 0.4 * key_score + 0.3 * bpm_score + 0.3 * (1 - min(energy_gap / 0.4, 1)) + genre - artist_repeat(current, t)
+
+
+def artist_repeat(current: Track | None, t: Track) -> float:
+    """Small penalty for the same artist twice in a row: a good set moves between artists.
+    Only a tie-breaker - it never outweighs a better key or tempo match."""
+    if current is None:
+        return 0.0
+    a, b = (current.get("artist") or "").strip().lower(), (t.get("artist") or "").strip().lower()
+    return 0.06 if a and a == b else 0.0
 
 
 def taste_bonus(t: Track, taste: dict | None) -> float:
@@ -175,8 +356,12 @@ def switch_candidates(current: Track, library: list[Track], recent_ids: list[int
                       limit: int = 20) -> list[Track]:
     """'Switch it up': still mixable (BPM within 15%), but a different genre or a clear energy change."""
     blocked = set(recent_ids) | set(exclude_ids or []) | {current["id"]}
-    pool = [t for t in library if t["id"] not in blocked and t.get("bpm") and bpm_compatible(current["bpm"], t["bpm"], 0.15)
-            and (t.get("duration") or 0) <= MAX_TRACK_SECONDS]
+    blocked_tracks = [current] + [t for t in library if t["id"] in blocked]
+    pool = dedupe_tracks(
+        [t for t in library if t["id"] not in blocked and t.get("bpm") and bpm_compatible(current["bpm"], t["bpm"], 0.15)
+         and (t.get("duration") or 0) <= MAX_TRACK_SECONDS],
+        blocked_tracks,
+    )
     fresh = [t for t in pool if not same_genre(current, t)
              or abs((t.get("energy") or 0.5) - (current.get("energy") or 0.5)) > 0.15]
     chosen = fresh or pool
@@ -185,7 +370,7 @@ def switch_candidates(current: Track, library: list[Track], recent_ids: list[int
 
 
 def transition_smoothness(a: Track, b: Track) -> int:
-    """0 clashing, 1 noticeable but okay, 2 smooth, 3 seamless (same scale as the Jev Score)."""
+    """0 clashing, 1 noticeable but okay, 2 smooth, 3 seamless (same scale as the NQ DJ Score)."""
     kd = key_distance(a, b)
     bpm_gap = abs(bpm_ratio(a["bpm"], b["bpm"]) - 1)
     if kd > 2 or bpm_gap > BRIDGE_LIMIT:
@@ -199,17 +384,71 @@ def transition_smoothness(a: Track, b: Track) -> int:
 
 # ---------------------------------------------------------------- transitions
 
+def resolve_mix_style(a: Track, b: Track | None = None, phase: str = "build", mix_style: str = "club") -> str:
+    """When mix_style is 'auto', pick radio, club, or quick from track duration, energy, genre, and set phase."""
+    if mix_style != "auto":
+        return mix_style if mix_style in ("radio", "club", "quick", "sample") else "club"
+    dur = float(a.get("duration") or 180.0)
+    en = float(a.get("energy") or 0.5)
+    genre = (a.get("genre") or "").lower()
+    if b is not None and (key_distance(a, b) > 2 or abs(bpm_ratio(a["bpm"], b["bpm"]) - 1) > BRIDGE_LIMIT):
+        return "quick"
+    if dur <= 135 or (phase == "peak" and en >= 0.78 and any(g in genre for g in ("hip", "drill", "gqom", "d&b", "trap"))):
+        return "quick"
+    if phase in ("warm-up", "cool-down") and en < 0.56 and dur <= 280:
+        return "radio"
+    return "club"
+
+
+def resolve_flair(a: Track, b: Track | None = None, phase: str = "build", flair: str = "smooth") -> str:
+    """When flair is 'auto', pick smooth, creative, or turnt from set phase, track energy, and transition delta."""
+    if flair != "auto":
+        return flair if flair in ("smooth", "creative", "turnt") else "creative"
+    en_a = float(a.get("energy") or 0.5)
+    en_b = float((b or a).get("energy") or en_a)
+    delta = en_b - en_a
+    if phase == "peak" and (max(en_a, en_b) >= 0.72 or delta >= 0.15):
+        return "turnt"
+    if phase in ("warm-up", "cool-down") and max(en_a, en_b) < 0.56 and abs(delta) < 0.12:
+        return "smooth"
+    return "creative"
+
+
+def _vocal_mean(t: Track) -> float:
+    v = t.get("vocal_bars") or []
+    return sum(v) / len(v) if v else 0.0
+
+
 def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair: str = "smooth") -> list[str]:
     """Transition styles that suit this pair, best first. Flair adds the DJ routines."""
+    is_auto = mix_style == "auto" or flair == "auto"
+    mix_style = resolve_mix_style(a, b, phase, mix_style)
+    flair = resolve_flair(a, b, phase, flair)
     base = _base_options(a, b, phase, mix_style)
-    if flair == "smooth":
-        return base
-    delta = (b.get("energy") or 0.5) - (a.get("energy") or 0.5)
     kd = key_distance(a, b)
-    synced_ok = abs(bpm_ratio(a["bpm"], b["bpm"]) - 1) <= BRIDGE_LIMIT
-    has_vocals = bool(a.get("vocal_bars")) and (sum(a.get("vocal_bars") or []) / max(len(a.get("vocal_bars") or []), 1)) > 0.35
+    bpm_gap = abs(bpm_ratio(a["bpm"], b["bpm"]) - 1)
+    synced_ok = bpm_gap <= BRIDGE_LIMIT
+
+    def _finish(opts: list[str]) -> list[str]:
+        if mix_style == "sample" and synced_ok and kd <= 2:
+            pri = ["smart_transition", "smart_fade", "quick_cut", "loop_roll", "echo_out", "long_blend"]
+            return pri + [s for s in opts if s not in pri]
+        return opts
+
+    if flair == "smooth":
+        if is_auto and synced_ok and kd <= 2:
+            return _finish(["smart_transition"] + [s for s in base if s != "smart_transition"])
+        return _finish(base)
+    delta = (b.get("energy") or 0.5) - (a.get("energy") or 0.5)
+    has_vocals = _vocal_mean(a) > 0.35
+    vocal_overlap = has_vocals and _vocal_mean(b) > 0.35
+    cross_genre = bool(a.get("genre") and b.get("genre") and not same_genre(a, b))
     groove = _is_groove_genre(a) or _is_groove_genre(b)
     routines: list[str] = []
+    if synced_ok and kd <= 2 and (is_auto or bpm_gap > 0.03 or vocal_overlap or cross_genre):
+        routines.append("smart_transition")  # adaptive 16-bar pitch-bridged & EQ-pocketed transition
+    if flair == "creative" and synced_ok and kd <= 2 and (phase in ("warm-up", "cool-down") or delta < -0.1):
+        routines.append("smart_fade")  # smooth 16-bar studio fade for warm-up/cool-down or energy step-downs
     if synced_ok and kd <= 2 and delta > 0.05:
         routines.append("tease")  # tease the new drop over the outgoing hook, then switch
     if synced_ok and (kd > 2 or mix_style == "quick" or "hip" in (b.get("genre") or "")):
@@ -233,12 +472,12 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
             routines.append("word_play")
         routines.append("siren_spin")
         routines.append("rewind")
-        return routines + [s for s in base if s not in routines]
+        return _finish(routines + [s for s in base if s not in routines])
     # creative: routines lead when they clearly suit, otherwise they sit behind the classic moves
     extra = [s for s in ("stem_mashup", "log_drum_swap", "word_play", "double_drop", "tease", "chop")
              if s not in routines and synced_ok and (s not in ("tease", "log_drum_swap", "double_drop", "stem_mashup") or kd <= 2)]
     out_opts = routines + [s for s in base if s not in routines]
-    return out_opts + [s for s in extra if s not in out_opts]
+    return _finish(out_opts + [s for s in extra if s not in out_opts])
 
 
 def _base_options(a: Track, b: Track, phase: str, mix_style: str) -> list[str]:
@@ -250,17 +489,25 @@ def _base_options(a: Track, b: Track, phase: str, mix_style: str) -> list[str]:
         if delta < -0.1:
             return ["quick_cut", "brake", "wash_out", "echo_out"]
         return ["quick_cut", "loop_roll", "brake", "echo_out"]
+    if bpm_gap > 0.03:
+        return ["smart_transition", "filter_fade", "long_blend", "smart_fade"]
+    if _vocal_mean(a) > 0.35 and _vocal_mean(b) > 0.35:
+        return ["smart_transition", "filter_fade", "echo_out", "long_blend"]
     if delta > 0.25:
-        return ["loop_roll", "quick_cut", "long_blend"]
+        return ["loop_roll", "quick_cut", "long_blend", "smart_transition"]
     if delta < -0.25:
-        return ["wash_out", "echo_out", "quick_cut"]
+        return ["smart_fade", "wash_out", "echo_out", "quick_cut"]
     if phase == "peak" and delta < -0.1:
-        return ["echo_out", "wash_out", "long_blend"]
+        return ["echo_out", "wash_out", "smart_fade", "long_blend"]
+    if delta < -0.1:
+        return ["smart_fade", "wash_out", "filter_fade", "long_blend"]
     if a.get("genre") and b.get("genre") and not same_genre(a, b):
-        return ["filter_fade", "echo_out", "long_blend"]
+        return ["filter_fade", "smart_transition", "smart_fade", "echo_out", "long_blend"]
     if mix_style == "quick":
         return ["quick_cut", "loop_roll", "echo_out", "long_blend"]
-    return ["long_blend", "filter_fade", "wash_out"]
+    if phase in ("warm-up", "cool-down"):
+        return ["smart_fade", "smart_transition", "long_blend", "filter_fade", "wash_out"]
+    return ["long_blend", "filter_fade", "wash_out", "smart_fade", "smart_transition"]
 
 
 def pick_style(
@@ -276,7 +523,9 @@ def pick_style(
     """Best-suited style: musical fit first, then what the listener has rated up or down,
     skipping the last two moves so the set doesn't sound samey. Now and then (not in SMOOTH)
     it tries the runner-up so it keeps learning."""
-    options = style_options(a, b, phase, mix_style, flair)
+    eff_mix = resolve_mix_style(a, b, phase, mix_style)
+    eff_flair = resolve_flair(a, b, phase, flair)
+    options = style_options(a, b, phase, eff_mix, eff_flair)
     scored = []
     for i, s in enumerate(options):
         score = 1.0 - 0.15 * i + (learned or {}).get(s, 0.0)
@@ -284,7 +533,7 @@ def pick_style(
             score -= 0.6
         scored.append((score, s))
     scored.sort(reverse=True)
-    if rng is not None and flair != "smooth" and len(scored) > 1 and rng.random() < 0.12:
+    if rng is not None and eff_flair != "smooth" and len(scored) > 1 and rng.random() < 0.12:
         return scored[rng.randrange(1, min(3, len(scored)))][1]
     return scored[0][1]
 
@@ -383,16 +632,76 @@ def first_drop_bar(t: Track) -> int:
     return 0
 
 
-def choose_out_bar(a: Track, start_s: float | None, mix_style: str, need: int) -> tuple[int, str | None]:
+def smart_song_sample_window(t: Track, bars: int = 16) -> dict[str, Any]:
+    """Find the strongest signature hook/chorus bar window in a track for Smart Song Sample (Auto) mode."""
+    dbs = _downbeats(t)
+    energies = t.get("energy_bars") or []
+    vocals = t.get("vocal_bars") or []
+    n = len(dbs)
+    if n <= 4:
+        out_bar = max(0, n - 1)
+        in_s = round(float(dbs[0]), 2) if dbs else 0.0
+        out_s = round(float(dbs[out_bar]), 2) if dbs else 0.0
+        return {
+            "in_bar": 0, "hook_bar": 0, "out_bar": out_bar,
+            "in_s": in_s, "hook_s": in_s, "out_s": out_s,
+            "dur_s": round(max(0.0, out_s - in_s), 1), "bars": max(4, n),
+        }
+    win_bars = min(bars, max(4, n - 4))
+    skip_edges = n >= win_bars + 6
+    start_b = 2 if skip_edges else 0
+    end_b = (n - win_bars - 4) if skip_edges else (n - win_bars)
+    default_e = float(t.get("energy") or 0.5)
+    best_b, best_score = start_b, float("-inf")
+    for b in range(start_b, end_b + 1, 4):
+        avg_e = sum(float(energies[k]) if k < len(energies) else default_e for k in range(b, b + win_bars)) / win_bars
+        avg_v = sum(float(vocals[k]) if k < len(vocals) else 0.0 for k in range(b, b + win_bars)) / win_bars
+        score = 0.62 * avg_e + 0.38 * avg_v
+        if score > best_score:
+            best_b, best_score = b, score
+    hook_bar = best_b
+    raw_in = max(0, hook_bar - 4)
+    in_bar = raw_in - (raw_in % 4)
+    out_bar = min(n - 4, hook_bar + win_bars)
+    if n > in_bar + 4 and out_bar < in_bar + 4:
+        out_bar = in_bar + 4
+    in_s = round(float(dbs[in_bar]), 2)
+    hook_s = round(float(dbs[hook_bar]), 2)
+    out_s = round(float(dbs[out_bar]), 2)
+    return {
+        "in_bar": in_bar, "hook_bar": hook_bar, "out_bar": out_bar,
+        "in_s": in_s, "hook_s": hook_s, "out_s": out_s,
+        "dur_s": round(out_s - in_s, 1), "bars": max(4, out_bar - in_bar),
+    }
+
+
+def choose_out_bar(
+    a: Track,
+    start_s: float | None,
+    mix_style: str,
+    need: int,
+    b: Track | None = None,
+    phase: str = "build",
+) -> tuple[int, str | None]:
     """Where to leave the outgoing track. Club/quick styles leave after its best part instead of
     waiting for the outro: the first phrase after the peak, inside the play-time window, off the vocals."""
     dbs = _downbeats(a)
     n = len(dbs)
     last_ok = max(n - max(need, 4) - 1, 0)
     default = min(_bar_at(dbs, a.get("outro_start") or dbs[last_ok]), last_ok)
-    window = MIX_STYLES.get(mix_style)
+    eff_mix = resolve_mix_style(a, b, phase, mix_style)
+    if eff_mix == "sample" and n >= 16:
+        win = smart_song_sample_window(a)
+        start_bar = _bar_at(dbs, start_s or 0.0)
+        if (start_s or 0.0) > win["in_s"] + 8:
+            raw_out = min(last_ok, start_bar + 12)
+        else:
+            raw_out = min(last_ok, max(start_bar + 8, win["out_bar"]))
+        out_bar = max(0, min(last_ok, raw_out - (raw_out % 4)))
+        return out_bar, f"smart song sample (auto): playing {win['bars']}-bar hook highlight ({win['dur_s']:.0f}s)"
+    window = MIX_STYLES.get(eff_mix)
     if not window or n < 24:
-        return default, None
+        return default, ("auto (radio) mix: playing to outro" if mix_style == "auto" and eff_mix == "radio" else None)
     bar_s = 4 * (a.get("beat_period") or 60.0 / (a.get("bpm") or 120))
     start_bar = _bar_at(dbs, start_s or 0.0)
     lo = start_bar + int(window[0] / bar_s + 0.999)
@@ -409,7 +718,8 @@ def choose_out_bar(a: Track, start_s: float | None, mix_style: str, need: int) -
     if best is None:
         return default, None
     played = (dbs[best] - (start_s or 0.0)) / 60
-    return best, f"{mix_style} mix: leaving after {played:.1f} min at bar {best} (peak ends bar {peak_end})"
+    label = f"auto ({eff_mix})" if mix_style == "auto" else eff_mix
+    return best, f"{label} mix: leaving after {played:.1f} min at bar {best} (peak ends bar {peak_end})"
 
 
 def plan_transition(
@@ -421,14 +731,17 @@ def plan_transition(
     mix_style: str = "radio",
     flair: str = "smooth",
     rng: Any = None,
+    phase: str = "build",
 ) -> TransitionPlan:
     """Choose beat-aligned mix points. shift_vocals=None means decide from vocal density here.
     start_s is where the outgoing track started playing (for the club/quick play-time window)."""
+    eff_mix = resolve_mix_style(a, b, phase, mix_style)
+    eff_flair = resolve_flair(a, b, phase, flair)
     dbs_a = _downbeats(a)
     dbs_b = _downbeats(b)
     notes: list[str] = []
 
-    # Tempo: sync straight within +-8%; bridge gaps up to 16% by meeting in the middle.
+    # Tempo: sync straight within +-8%; bridge gaps up to 20% by meeting in the middle.
     ratio = bpm_ratio(a["bpm"], b["bpm"])
     gap = abs(ratio - 1)
     tempo_ramp = None
@@ -444,23 +757,25 @@ def plan_transition(
         delta = (b.get("energy") or 0.5) - (a.get("energy") or 0.5)
         style = "loop_roll" if delta > 0.05 else "quick_cut"
         notes.append(f"keys {a.get('camelot')} and {b.get('camelot')} clash ({kd} steps): {style} instead of a blend")
-    if gap <= SYNC_LIMIT:
-        rate = ratio
-    elif gap <= BRIDGE_LIMIT and style in SYNCED:
+    bars = TRANSITION_BARS[style]
+    if (gap > SYNC_LIMIT and gap <= BRIDGE_LIMIT) or (style == "smart_transition" and 0.02 < gap <= BRIDGE_LIMIT):
         rate = ratio ** 0.5
-        tempo_ramp = {"out_rate": round(1 / rate, 5), "bars": RAMP_BARS}
+        ramp_bars = min(RAMP_BARS, bars)
+        tempo_ramp = {"out_rate": round(1 / rate, 5), "bars": ramp_bars}
         meet = a["bpm"] / rate
-        notes.append(f"tempo bridge: outgoing ramps {a['bpm']:.0f}->{meet:.1f} BPM over {RAMP_BARS} bars, "
+        notes.append(f"tempo bridge: outgoing ramps {a['bpm']:.0f}->{meet:.1f} BPM over {ramp_bars} bars, "
                      f"incoming starts at {meet:.1f} and eases home")
+        notes.append(f"smart auto pitch: bridging {a['bpm']:.0f}->{b['bpm']:.0f} BPM smoothly")
+    elif gap <= SYNC_LIMIT:
+        rate = ratio
     else:
         rate = 1.0
         if gap > SYNC_LIMIT:
             notes.append("tempo too far apart to sync, incoming plays at native speed")
-    bars = TRANSITION_BARS[style]
 
     # Mix out at the outro phrase. Blends can loop the outro, so they only need 8 real bars left.
     need = 8 if style in LOOPABLE else bars
-    out_bar, why = choose_out_bar(a, start_s, mix_style, need)
+    out_bar, why = choose_out_bar(a, start_s, mix_style, need, b=b, phase=phase)
     if why:
         notes.append(why)
 
@@ -510,12 +825,16 @@ def plan_transition(
             in_bar = intro_bar - min(bars, 16)
             in_bar -= in_bar % 8
             notes.append(f"long intro: incoming starts at bar {in_bar}")
+    if eff_mix == "sample" and len(dbs_b) >= 16:
+        win_b = smart_song_sample_window(b)
+        in_bar = min(win_b["in_bar"], max(len(dbs_b) - 1, 0))
+        notes.append(f"smart song sample: entering incoming at hook bar {in_bar} ({win_b['in_s']:.1f}s)")
     in_bar = min(in_bar, max(len(dbs_b) - 1, 0))
 
-    pre = run_it_back(a, out_bar, style, flair, rng)
+    pre = run_it_back(a, out_bar, style, eff_flair, rng)
     if pre:
         notes.append(f"run it back: rewind to the hook at bar {pre['bar']} for {pre['bars']} bars first")
-    edit = skip_edit(b, in_bar, mix_style, flair)
+    edit = skip_edit(b, in_bar, eff_mix, eff_flair)
     if edit:
         notes.append(f"edit: skip bars {edit['from_bar']}-{edit['to_bar']} of the incoming (the quiet stretch)")
 

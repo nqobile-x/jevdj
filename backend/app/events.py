@@ -39,7 +39,10 @@ class EventBus:
         if running is loop:
             self._deliver(event)
         else:
-            loop.call_soon_threadsafe(self._deliver, event)
+            try:
+                loop.call_soon_threadsafe(self._deliver, event)
+            except RuntimeError:
+                pass  # the server is shutting down: nobody is listening any more
 
 
 bus = EventBus()

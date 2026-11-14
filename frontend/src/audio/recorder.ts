@@ -11,7 +11,7 @@ class TapProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.size = 8192; this.fill = 0; this.bufs = null; this.on = true;
-    this.port.onmessage = (e) => { if (e.data === "stop") { this.flush(); this.on = false; } };
+    this.port.onmessage = (e) => { if (e.data === "stop") { this.flush(); this.port.postMessage("done"); this.on = false; } };
   }
   flush() {
     if (this.bufs && this.fill > 0) {
@@ -32,7 +32,7 @@ class TapProcessor extends AudioWorkletProcessor {
     return true;
   }
 }
-registerProcessor("jevdj-tap", TapProcessor);
+registerProcessor("nqdj-tap", TapProcessor);
 `;
 
 export class MixRecorder {
@@ -40,6 +40,7 @@ export class MixRecorder {
   private chunks: Uint8Array[] = [];
   private frames = 0;
   private loaded = false;
+  private onDone: (() => void) | null = null;
   startedAt = 0;
 
   constructor(private engine: Engine) {}
@@ -67,10 +68,13 @@ export class MixRecorder {
     }
     this.chunks = [];
     this.frames = 0;
-    const node = new AudioWorkletNode(ctx, "jevdj-tap", {
+    const node = new AudioWorkletNode(ctx, "nqdj-tap", {
       numberOfInputs: 1, numberOfOutputs: 0, channelCount: 2, channelCountMode: "explicit",
     });
-    node.port.onmessage = (e: MessageEvent<Float32Array[]>) => this.push(e.data);
+    node.port.onmessage = (e: MessageEvent<Float32Array[] | "done">) => {
+      if (e.data === "done") this.onDone?.(); // the worklet has sent its last chunk
+      else this.push(e.data);
+    };
     this.engine.output.connect(node);
     this.node = node;
     this.startedAt = Date.now();
@@ -97,15 +101,14 @@ export class MixRecorder {
   async stop(): Promise<Blob | null> {
     const node = this.node;
     if (!node) return null;
+    // Wait for the worklet's "done" marker. Resolving on the next message of any kind (as before)
+    // could be an ordinary chunk already in flight, which cut the last ~0.2 s off the recording.
     await new Promise<void>((resolve) => {
-      const prev = node.port.onmessage;
-      node.port.onmessage = (e) => {
-        prev?.call(node.port, e);
-        resolve();
-      };
+      this.onDone = resolve;
       node.port.postMessage("stop");
-      setTimeout(resolve, 300);
+      setTimeout(resolve, 1000);
     });
+    this.onDone = null;
     this.engine.output.disconnect(node);
     this.node = null;
     const blob = new Blob([wavHeader(this.frames, this.engine.ctx.sampleRate), ...this.chunks as BlobPart[]], { type: "audio/wav" });
