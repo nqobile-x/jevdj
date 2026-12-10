@@ -12,14 +12,14 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from app.brain import rules
+from app.brain import genres, rules
 from app.brain.cards import track_card, vocal_profile
 
 log = logging.getLogger("nqdj.jev")
 
 SMOOTHNESS_LEVELS = ["clashing", "noticeable but okay", "smooth", "seamless"]
 STYLE_CRITERIA = {
-    "long_blend": "32-bar EQ swap with the bass swapped at bar 16. Best for same genre and close BPM.",
+    "long_blend": "Long EQ blend (16-64 bars, set by the genre) with the bass swapped halfway. Best for same genre and close BPM: house, techno, amapiano, trance.",
     "quick_cut": "4-bar cut on a downbeat. Best for a big energy change or clashing keys.",
     "filter_fade": "High-pass sweep out over 16 bars. Best for a genre change.",
     "echo_out": "Echo/delay tail on the outgoing track, then drop the new one on its drop. Best at the end of a peak.",
@@ -229,6 +229,7 @@ class JevBrain:
             "set_phase": phase,
             "tempo_change_needed": f"{(default.rate - 1) * 100:+.1f}%",
             "key_compatibility": rules.key_relation(a, b),
+            "genre_playbook": genres.playbook(a, b),
             "planned_mix_point": f"bar {default.out_bar} of the outgoing track",
             "outgoing_vocal_density_at_mix_point (0-1)": vocal_profile(a, default.out_bar, 8),
             "last_transition_styles": recent_styles or [],
@@ -239,6 +240,8 @@ class JevBrain:
                 f"the last 2 styles), use stem_mashup when the outgoing track has a strong vocal hook and the incoming "
                 f"track has a clean instrumental/groove intro in a compatible key, use log_drum_swap for amapiano/3-step/afro-house "
                 f"bassline handoffs, word_play when leaving a hip-hop/r&b/vocal hook, double_drop at peak energy when keys match, "
+                f"follow the genre_playbook (long blends for club music, cuts and echo outs for song-based records, "
+                f"hide a genre switch instead of blending two grooves), "
                 f"and keep the energy locked for the {phase} phase. Mix style: {mix_label}."
             ),
         }

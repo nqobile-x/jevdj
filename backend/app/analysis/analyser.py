@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from app.analysis.camelot import PITCH_CLASSES, key_to_camelot
+from app.brain.genres import fold_bpm
 
 SR = 22050
 HOP = 512
@@ -172,13 +173,10 @@ def refine_grid(y: np.ndarray, sr: int, period: float, first_beat: float, durati
     return p, fb % p
 
 
-def fold_period(period: float) -> float:
-    bpm = 60.0 / period
-    while bpm < 85:
-        bpm *= 2
-    while bpm > 175:
-        bpm /= 2
-    return 60.0 / bpm
+def fold_period(period: float, genre: str | None = None) -> float:
+    """Fold the beat period into the right tempo octave. With a genre tag the genre's native range
+    wins (drum & bass stays at 174, trap-style hip hop folds to 70-ish); otherwise 85-175 BPM."""
+    return 60.0 / fold_bpm(60.0 / period, genre)
 
 
 def pick_downbeat_phase(grid: np.ndarray, low_onset: np.ndarray, chroma_nov: np.ndarray, sr: int) -> int:
@@ -292,6 +290,8 @@ def infer_genre(
         return "tech house"
     if 86.0 <= bpm < 109.0:
         return "afrobeats" if (98.0 <= bpm <= 108.5 and perc_ratio >= 0.3) else "hip hop" if vocal_mean >= 0.42 else "r&b"
+    if bpm >= 160.0 and perc_ratio >= 0.3 and vocal_mean < 0.42:
+        return "drum & bass"
     if bpm > 138.0:
         return "hip hop" if vocal_mean >= 0.4 else "electronic"
     return "dance"
@@ -347,7 +347,8 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=HOP, start_bpm=118, units="time")
     tempo = float(np.atleast_1d(tempo)[0]) if np.size(tempo) else 120.0
     period, first_beat = fit_grid(np.asarray(beats, dtype=float), tempo)
-    period = fold_period(period)
+    tags = read_tags(path)
+    period = fold_period(period, tags["genre"])
     first_beat = first_beat % period
 
     # Beat trackers often lock to offbeat hats/bass. Kicks carry the most sub energy on the beat.
@@ -381,7 +382,8 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     perc_ratio = float(np.sum(mag_p) / (np.sum(mag_p) + np.sum(mag_h) + 1e-9))
     perc_score = float(np.clip((perc_ratio - 0.2) / 0.4, 0, 1))
     bpm = 60.0 / period
-    tempo_score = float(np.clip((bpm - 90) / 50, 0, 1))
+    # Energy scores the felt tempo (85-175), so folding trap to 73 BPM doesn't make it sound calm.
+    tempo_score = float(np.clip((fold_bpm(bpm) - 90) / 50, 0, 1))
     energy = float(np.clip(0.55 * loud + 0.3 * perc_score + 0.15 * tempo_score, 0, 1))
 
     # Vocal density proxy: harmonic spectral flux in 300Hz-3kHz, relative to the track.
@@ -393,7 +395,6 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     vocal_bars = np.clip(bar_flux / max(ref, 1e-9), 0, 1)
 
     intro_end, outro_start = mix_windows(vocal_bars, downbeats, duration)
-    tags = read_tags(path)
 
     return TrackAnalysis(
         path=path,

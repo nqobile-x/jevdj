@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.analysis.camelot import camelot_distance
+from app.brain import genres
 
 PHASES = ["warm-up", "build", "peak", "cool-down"]
 VIBES = PHASES + ["auto"]
@@ -240,12 +241,23 @@ def same_genre(a: Track, b: Track) -> bool:
     return bool(ga) and ga == gb
 
 
+_GROOVE_FAMILIES = ("amapiano", "3-step", "afro house", "deep house", "house", "tech house", "gqom", "kwaito")
+_GROOVE_TITLE_RE = re.compile(r"\b(?:amapiano|log drum|3[- ]step|gqom|afro house|afro tech)\b", re.I)
+
+
 def _is_groove_genre(t: Track) -> bool:
-    g = (t.get("genre") or "").lower()
-    title = (t.get("title") or "").lower()
-    artist = (t.get("artist") or "").lower()
-    blob = f"{g} {title} {artist}"
-    return any(w in blob for w in ("amapiano", "piano", "afro", "house", "3-step", "3 step", "gqom", "deep", "tech", "dance", "club"))
+    """Log-drum / house groove music, where a bass(line) swap is the signature move. Uses the genre
+    tag; the title only counts when there is no tag and it names the style outright."""
+    fam = genres.family(t)
+    if fam:
+        return fam in _GROOVE_FAMILIES
+    if (t.get("genre") or "").strip():
+        return False
+    return bool(_GROOVE_TITLE_RE.search(f"{t.get('title') or ''} {t.get('artist') or ''}"))
+
+
+def _fam_in(t: Track, *families: str) -> bool:
+    return genres.family(t) in families
 
 
 def target_energy(current: Track | None, phase: str) -> float:
@@ -323,7 +335,20 @@ def rule_score(current: Track | None, t: Track, phase: str) -> float:
     bpm_gap = abs(bpm_ratio(current["bpm"], t["bpm"]) - 1)
     bpm_score = max(0.0, 1 - bpm_gap / BRIDGE_LIMIT) - (0.15 if bpm_gap > SYNC_LIMIT else 0.0)
     genre = 0.1 if same_genre(current, t) else 0.0
-    return 0.4 * key_score + 0.3 * bpm_score + 0.3 * (1 - min(energy_gap / 0.4, 1)) + genre - artist_repeat(current, t)
+    # Key matters more in melodic styles (trance, deep house) than in percussive ones (gqom, hip hop).
+    key_w = 0.25 + 0.25 * genres.pair_harmonic(current, t)
+    return (key_w * key_score + 0.3 * bpm_score + 0.3 * (1 - min(energy_gap / 0.4, 1)) + genre
+            + tempo_ride(current, t, phase) - artist_repeat(current, t))
+
+
+def tempo_ride(current: Track, t: Track, phase: str) -> float:
+    """Riding the pitch: a set lifts about 1 BPM a track while it builds and eases down in the
+    cool-down. Small tie-breaker for a step in the right direction (0-4%)."""
+    step = 1 / bpm_ratio(current["bpm"], t["bpm"]) - 1  # + means the incoming is faster
+    want = {"build": 1, "peak": 1, "cool-down": -1}.get(phase, 0)
+    if not want or abs(step) < 0.004 or abs(step) > 0.04:
+        return 0.0
+    return 0.04 if (step > 0) == (want > 0) else -0.02
 
 
 def artist_repeat(current: Track | None, t: Track) -> float:
@@ -393,7 +418,10 @@ def resolve_mix_style(a: Track, b: Track | None = None, phase: str = "build", mi
     genre = (a.get("genre") or "").lower()
     if b is not None and (key_distance(a, b) > 2 or abs(bpm_ratio(a["bpm"], b["bpm"]) - 1) > BRIDGE_LIMIT):
         return "quick"
-    if dur <= 135 or (phase == "peak" and en >= 0.78 and any(g in genre for g in ("hip", "drill", "gqom", "d&b", "trap"))):
+    prof = genres.profile(a)
+    quick_genre = bool(prof and (prof.kind in ("song", "bass") or prof.family == "gqom")) or any(
+        g in genre for g in ("hip", "drill", "gqom", "d&b", "trap"))
+    if dur <= 135 or (phase == "peak" and en >= 0.78 and quick_genre):
         return "quick"
     if phase in ("warm-up", "cool-down") and en < 0.56 and dur <= 280:
         return "radio"
@@ -428,6 +456,7 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
     kd = key_distance(a, b)
     bpm_gap = abs(bpm_ratio(a["bpm"], b["bpm"]) - 1)
     synced_ok = bpm_gap <= BRIDGE_LIMIT
+    base = genre_shape(base, a, b, kd, bpm_gap, routines_ok=flair != "smooth")
 
     def _finish(opts: list[str]) -> list[str]:
         if mix_style == "sample" and synced_ok and kd <= 2:
@@ -451,7 +480,7 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
         routines.append("smart_fade")  # smooth 16-bar studio fade for warm-up/cool-down or energy step-downs
     if synced_ok and kd <= 2 and delta > 0.05:
         routines.append("tease")  # tease the new drop over the outgoing hook, then switch
-    if synced_ok and (kd > 2 or mix_style == "quick" or "hip" in (b.get("genre") or "")):
+    if synced_ok and (kd > 2 or mix_style == "quick" or _hip(b)):
         routines.append("chop")  # trading bars never overlaps, so clashing keys are fine
     if synced_ok and kd <= 1 and (phase == "peak" or (b.get("energy") or 0.5) >= 0.72):
         routines.append("double_drop")  # layer both drops with swapped lows for massive peak energy
@@ -459,7 +488,7 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
         routines.append("log_drum_swap")  # signature SA amapiano / afro house sub-bass & log-drum swap
     if synced_ok and kd <= 2 and has_vocals:
         routines.append("stem_mashup")  # live vocal acapella over incoming instrumental groove
-    if synced_ok and (has_vocals or "hip" in (a.get("genre") or "") or "r&b" in (a.get("genre") or "")):
+    if synced_ok and (has_vocals or _hip(a) or _fam_in(a, "r&b") or "r&b" in (a.get("genre") or "")):
         routines.append("word_play")  # isolate vocal hook, echo-loop the phrase, slam incoming drop
     if flair == "turnt":
         if synced_ok and "chop" not in routines:
@@ -478,6 +507,56 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
              if s not in routines and synced_ok and (s not in ("tease", "log_drum_swap", "double_drop", "stem_mashup") or kd <= 2)]
     out_opts = routines + [s for s in base if s not in routines]
     return _finish(out_opts + [s for s in extra if s not in out_opts])
+
+
+def _hip(t: Track) -> bool:
+    return _fam_in(t, "hip hop") or "hip" in (t.get("genre") or "").lower()
+
+
+ROUTINES = ("chop", "tease", "rewind", "siren_spin", "word_play", "stem_mashup", "double_drop", "loop_roll", "brake",
+            "log_drum_swap")
+HIDE_MOVES = (("echo_out", 1.6), ("wash_out", 1.2), ("quick_cut", 0.9), ("filter_fade", 0.4))
+_LONG_STYLES = ("long_blend", "smart_fade", "filter_fade", "log_drum_swap", "stem_mashup")
+
+
+def _style_allowed(s: str, kd: int, gap: float) -> bool:
+    """The same guards plan_transition enforces, so genre habits never add a move that can't work."""
+    if s in SYNCED and gap > BRIDGE_LIMIT:
+        return False
+    if s in ("tease",) + LOOPABLE and kd > 2:
+        return False
+    if s == "double_drop" and kd > 1:
+        return False
+    return True
+
+
+def genre_shape(base: list[str], a: Track, b: Track, kd: int, gap: float, routines_ok: bool = True) -> list[str]:
+    """Reorder the classic moves the way a specialist DJ of this genre would.
+
+    Same family: its signature moves come forward (hip hop leads with cuts and echo outs, amapiano
+    with the log drum swap, drum & bass with the double drop) and song-based records lose the long
+    blends. A real genre switch (house into hip hop, amapiano into afrobeats with a tempo gap):
+    hide the change with an echo out, a reverb wash or a cut instead of a long side-by-side blend.
+    Unknown genres keep the order as it is."""
+    pa, pb = genres.profile(a), genres.profile(b)
+    if not pa and not pb:
+        return base
+    if pa and pb and pa.family == pb.family:
+        allowed = [s for s in pa.signature if s in base or routines_ok or s not in ROUTINES]
+        if pa.kind not in ("song", "bass"):
+            # club and melodic music already favour long blends: keep the order, offer the signature too
+            return base + [s for s in allowed if s not in base and _style_allowed(s, kd, gap)]
+        lead = allowed
+    elif genres.is_switch(a, b) or (pa and pb and pa.family != pb.family and gap > 0.10):
+        lead = [s for s, _ in HIDE_MOVES]
+    else:
+        return base
+    lead = [s for s in lead if s in base or _style_allowed(s, kd, gap)]
+    rest = [s for s in base if s not in lead]
+    if pa and pb and pa.family == pb.family and pa.kind == "song":
+        # song-based records: no long side-by-side blends unless nothing else fits
+        rest = [s for s in rest if s not in _LONG_STYLES] + [s for s in rest if s in _LONG_STYLES]
+    return lead + rest
 
 
 def _base_options(a: Track, b: Track, phase: str, mix_style: str) -> list[str]:
@@ -597,14 +676,16 @@ def vocal_heavy_at(t: Track, start_bar: int, bars: int) -> bool:
     return bool(w) and sum(w) / len(w) > VOCAL_CLASH
 
 
-def shift_for_vocals(t: Track, out_bar: int, bars: int) -> int:
-    """Move the mix-out point to the next 8-bar instrumental phrase, or the nearest earlier one."""
+def shift_for_vocals(t: Track, out_bar: int, bars: int, phrase: int = 8) -> int:
+    """Move the mix-out point to the next instrumental phrase, or the nearest earlier one."""
     dbs = _downbeats(t)
     last_ok = len(dbs) - bars
-    for b in range(out_bar + 8 - out_bar % 8, last_ok + 1, 8):
+    for b in range(out_bar + phrase - out_bar % phrase, last_ok + 1, phrase):
         if not vocal_heavy_at(t, b, bars):
             return b
-    for b in range(out_bar - out_bar % 8 - 8, 0, -8):
+    # Nearest earlier phrase start first: from bar 20 that is bar 16, not bar 8.
+    back = out_bar - out_bar % phrase if out_bar % phrase else out_bar - phrase
+    for b in range(back, 0, -phrase):
         if not vocal_heavy_at(t, b, bars) and b >= len(dbs) // 3:
             return b
     return out_bar
@@ -710,7 +791,8 @@ def choose_out_bar(
         return default, None
     _ps, peak_end = peak_section(a)
     best, best_score = None, float("-inf")
-    for bar in range(lo - lo % 8 + (8 if lo % 8 else 0), hi + 1, 8):
+    ph = genres.pair_phrase(a, b)  # 16-bar phrases in drum & bass, techno, trance
+    for bar in range(lo - lo % ph + (ph if lo % ph else 0), hi + 1, ph):
         score = (2.0 if bar >= peak_end else 0.0) + (1.0 if not vocal_heavy_at(a, bar, 8) else 0.0)
         score -= abs(bar - max(peak_end, lo)) / 32
         if score > best_score:
@@ -752,12 +834,19 @@ def plan_transition(
     if kd > 2 and style == "tease":
         notes.append(f"keys {a.get('camelot')} and {b.get('camelot')} clash: chop instead of a tease")
         style = "chop"
-    if kd > 2 and style in LOOPABLE:
+    # Percussive styles (gqom, hip hop, stripped techno) hide a 3-step key gap; melodic ones never do.
+    clash_kd = 3 if genres.pair_harmonic(a, b) <= 0.35 else 2
+    if kd > clash_kd and style in LOOPABLE:
         # Long overlaps between clashing keys sound out of tune: switch to a short, energetic change.
         delta = (b.get("energy") or 0.5) - (a.get("energy") or 0.5)
         style = "loop_roll" if delta > 0.05 else "quick_cut"
         notes.append(f"keys {a.get('camelot')} and {b.get('camelot')} clash ({kd} steps): {style} instead of a blend")
     bars = TRANSITION_BARS[style]
+    if style == "long_blend":
+        g_bars = genres.blend_bars(a, b, bars)
+        if g_bars != bars:
+            notes.append(f"{genres.family(a) or 'track'} -> {genres.family(b) or 'track'}: {g_bars}-bar blend")
+            bars = g_bars
     if (gap > SYNC_LIMIT and gap <= BRIDGE_LIMIT) or (style == "smart_transition" and 0.02 < gap <= BRIDGE_LIMIT):
         rate = ratio ** 0.5
         ramp_bars = min(RAMP_BARS, bars)
@@ -782,13 +871,17 @@ def plan_transition(
     shifted = False
     should_shift = vocal_heavy_at(a, out_bar, need) if shift_vocals is None else shift_vocals
     if should_shift and style not in ("word_play", "stem_mashup"):
-        new_bar = shift_for_vocals(a, out_bar, need)
+        new_bar = shift_for_vocals(a, out_bar, need, genres.pair_phrase(a, b))
         if new_bar != out_bar:
             notes.append(f"mix point moved from bar {out_bar} to {new_bar} to avoid vocals")
             out_bar, shifted = new_bar, True
 
     loop = None
     room = len(dbs_a) - 1 - out_bar
+    if style == "long_blend" and bars > TRANSITION_BARS["long_blend"] and room < bars:
+        # A 64-bar deep house blend needs a 64-bar outro; don't loop 8 bars for a minute.
+        bars = max(TRANSITION_BARS["long_blend"], room - room % 8)
+        notes.append(f"outro has {room} bars: blend trimmed to {bars}")
     if room < bars and style in LOOPABLE:
         loop_bars = 8 if room >= 8 else 4
         if room >= loop_bars:
