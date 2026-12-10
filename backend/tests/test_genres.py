@@ -33,6 +33,8 @@ def test_fold_bpm_uses_the_genre_octave():
     assert genres.fold_bpm(146, "trap") == 73
     assert genres.fold_bpm(56, "amapiano") == 112
     assert genres.fold_bpm(150, "dubstep") == 150
+    assert genres.fold_bpm(120, "hip hop") == 120  # uptempo hip hop is not halved to 60
+    assert genres.fold_bpm(122, "r&b") == 122
     assert abs(60 / fold_period(60 / 87.0, "Drum & Bass") - 174) < 1e-6
     assert abs(60 / fold_period(60 / 180.0) - 90) < 1e-6
 
@@ -84,6 +86,8 @@ def test_deep_house_gets_a_longer_blend_when_the_outro_allows():
     a["outro_start"] = a["downbeats"][160]  # 39 bars left: trimmed, not an 8-bar loop for a minute
     plan = rules.plan_transition(a, b, "long_blend", shift_vocals=False, mix_style="radio")
     assert plan.bars == 32
+    a["outro_start"] = a["downbeats"][120]
+    assert rules.plan_transition(a, b, "long_blend", shift_vocals=False, mix_style="club").bars == 32
     rap = track(3, 120, "8A", genre="hip hop")
     assert rules.plan_transition(a, rap, "long_blend", shift_vocals=False, mix_style="radio").bars <= 16
 
@@ -121,3 +125,9 @@ def test_playbook_gives_the_brain_genre_craft():
     switch = genres.playbook(track(1, 124, "8A", genre="house"), track(2, 96, "8A", genre="hip hop"))
     assert "genre switch" in switch
     assert genres.playbook(track(1, 120, "8A", genre=""), track(2, 120, "8A", genre="")).startswith("genres unknown")
+
+
+def test_tempo_prior_follows_the_genre_tag():
+    assert genres.tempo_prior("Drum & Bass") > 165
+    assert 75 < genres.tempo_prior("hip hop") < 90
+    assert genres.tempo_prior("") == 118.0

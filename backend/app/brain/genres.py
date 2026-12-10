@@ -126,6 +126,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = sorted(
 )
 
 DEFAULT_TEMPO = (85.0, 175.0)
+FOLD_SLACK = 0.10  # a tagged track up to 10% outside its genre range keeps its detected tempo
 
 
 def profile_for_genre(genre: str | None) -> GenreProfile | None:
@@ -158,6 +159,9 @@ def fold_bpm(bpm: float, genre: str | None = None) -> float:
         return bpm
     p = profile_for_genre(genre)
     lo, hi = p.tempo if p else DEFAULT_TEMPO
+    if p and lo * (1 - FOLD_SLACK) <= bpm <= hi * (1 + FOLD_SLACK):
+        # Close to the genre's range already: an uptempo 120 BPM hip hop cut is not a 60 BPM one.
+        return bpm
     best, best_d = bpm, float("inf")
     for mult in (0.25, 0.5, 1.0, 2.0, 4.0):
         x = bpm * mult
@@ -165,6 +169,15 @@ def fold_bpm(bpm: float, genre: str | None = None) -> float:
         if d < best_d - 1e-9:
             best, best_d = x, d
     return best
+
+
+def tempo_prior(genre: str | None) -> float:
+    """Where a beat tracker should start looking: the middle of the genre's range, else 118 BPM."""
+    p = profile_for_genre(genre)
+    if not p:
+        return 118.0
+    lo, hi = p.tempo
+    return round((lo * hi) ** 0.5, 1)
 
 
 def pair_harmonic(a: Track | None, b: Track | None) -> float:

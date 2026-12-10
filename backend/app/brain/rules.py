@@ -844,6 +844,8 @@ def plan_transition(
     bars = TRANSITION_BARS[style]
     if style == "long_blend":
         g_bars = genres.blend_bars(a, b, bars)
+        if g_bars > bars and eff_mix != "radio":
+            g_bars = bars  # club, quick and sample sets cap each track's play time: no 2-minute overlaps
         if g_bars != bars:
             notes.append(f"{genres.family(a) or 'track'} -> {genres.family(b) or 'track'}: {g_bars}-bar blend")
             bars = g_bars

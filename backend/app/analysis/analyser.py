@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from app.analysis.camelot import PITCH_CLASSES, key_to_camelot
-from app.brain.genres import fold_bpm
+from app.brain.genres import fold_bpm, tempo_prior
 
 SR = 22050
 HOP = 512
@@ -344,10 +344,12 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
 
     # Tempo and beat grid from mel onsets of the full mix.
     onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP)
-    tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=HOP, start_bpm=118, units="time")
+    tags = read_tags(path)
+    # The genre tag sets the tracker's tempo prior: drum & bass starts its search near 172, not 118.
+    tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=HOP,
+                                           start_bpm=tempo_prior(tags["genre"]), units="time")
     tempo = float(np.atleast_1d(tempo)[0]) if np.size(tempo) else 120.0
     period, first_beat = fit_grid(np.asarray(beats, dtype=float), tempo)
-    tags = read_tags(path)
     period = fold_period(period, tags["genre"])
     first_beat = first_beat % period
 
