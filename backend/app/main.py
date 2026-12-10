@@ -829,10 +829,72 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     # ------------------------------------------------------------ Online station (auto mix from Audius or YouTube/TikTok)
 
-    radio: dict[str, Any] = {"active": False, "source": "audius", "query": None, "genre": None, "ids": [], "failed": set()}
+    radio: dict[str, Any] = {"active": False, "source": "audius", "query": None, "genre": None, "ids": [], "failed": set(),
+                             "seeds": set(), "extends": 0}
     radio_lock = threading.Lock()
     RADIO_AHEAD = 5  # keep this many analysed, unplayed station tracks ready so NQ DJ has harmonic choices
     RADIO_AHEAD_ORDERED = 8  # SMART ORDER gets more tracks to arrange
+    RADIO_MAX_EXTENDS = 80  # follow-up searches per station: plenty for a 24-hour set
+    RADIO_MAX_IDS = 4000
+
+    def _extend_queries() -> list[str]:
+        """Where a DJ would dig next once the station's first search is used up: the genre the
+        listener asked for, the artists that have been playing, then the station's own theme."""
+        base = (radio.get("query") or radio.get("genre") or "").strip()
+        out: list[str] = []
+        if state.steer.focus:
+            out.append(state.steer.focus)
+        pool = radio_pool()
+        for tid in db.recent_track_ids(state.set_id, 20):
+            if tid in pool:
+                artist = ((db.get_track(tid, full=False) or {}).get("artist") or "").split(",")[0].strip()
+                if artist and artist.lower() not in ("unknown", "various artists"):
+                    out.append(artist)
+        if base:
+            out += [f"{base} new", f"best {base}", f"{base} remix", f"{base} deep", f"{base} vocal"]
+        if radio.get("source") != "stream" and not radio.get("query"):
+            out += ["__trending__:month", "__trending__:allTime"]
+        if not base:
+            out += ["amapiano", "afro house", "deep house"]
+        return list(dict.fromkeys(q for q in out if q))
+
+    def radio_extend() -> bool:
+        """The station's tracks are all used: run one more search around it and append what is new.
+        Uses the same search functions as the search box, unchanged."""
+        if radio["extends"] >= RADIO_MAX_EXTENDS or len(radio["ids"]) >= RADIO_MAX_IDS:
+            return False
+        is_stream = radio.get("source") == "stream"
+        known = set(radio["ids"]) | set(_radio_have())
+        for q in _extend_queries():
+            if q.lower() in radio["seeds"] or not radio["active"]:
+                continue
+            radio["seeds"].add(q.lower())
+            radio["extends"] += 1
+            try:
+                if is_stream:
+                    results = ytstream.search(q, 25)
+                elif q.startswith("__trending__:"):
+                    results = audius.trending(radio.get("genre"), q.split(":", 1)[1], 40)
+                else:
+                    results = audius.search(q, 40)
+            except Exception as exc:  # one failed search never ends the set
+                log.warning("station follow-up search %r failed: %s", q, exc)
+                continue
+            new = [t for t in results if t.get("id") and t["id"] not in known]
+            if is_stream:
+                for t in new:
+                    if t.get("permalink"):
+                        stream_urls[t["id"]] = t["permalink"]
+                    stream_meta[t["id"]] = t
+            if new:
+                radio["ids"] = radio["ids"] + [t["id"] for t in new]
+                log_decision({"set_id": state.set_id, "kind": "source", "source": "rules",
+                              "question": "station running low", "answer": q.replace("__trending__:", "trending "),
+                              "reason": f"{len(new)} new tracks added to keep the set going"})
+                return True
+            if radio["extends"] >= RADIO_MAX_EXTENDS:
+                break
+        return False
 
     def _radio_have() -> dict[str, int]:
         if radio.get("source") == "stream":
@@ -869,6 +931,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 busy = stream_busy if is_stream else audius_busy
                 todo = [s for s in radio["ids"] if s not in have and s not in radio["failed"] and s not in busy]
                 if not todo:
+                    if not busy and radio_extend():
+                        continue
                     break
                 ids_before = list(radio["ids"])
                 need_now = max(1, min(3, target - status["ready"], len(todo)))
@@ -924,7 +988,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         have_now = ({**db.source_ids("youtube"), **db.source_ids("tiktok")} if src == "stream" else db.source_ids("audius"))
         raw_ids = [t["id"] for t in results]
         ordered_ids = [i for i in raw_ids if i in have_now] + [i for i in raw_ids if i not in have_now]
-        radio.update(active=True, source=src, query=body.query, genre=body.genre, ids=ordered_ids, failed=set())
+        radio.update(active=True, source=src, query=body.query, genre=body.genre, ids=ordered_ids, failed=set(),
+                     seeds={(body.query or body.genre or "").strip().lower()}, extends=0)
         label = "YouTube/TikTok" if src == "stream" else "Audius"
         log_decision({"set_id": state.set_id, "kind": "source", "source": "user", "question": "auto-mix source",
                       "answer": f"{label}: {body.query or 'trending ' + (body.genre or '')}".strip(),
