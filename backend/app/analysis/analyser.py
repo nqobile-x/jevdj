@@ -357,8 +357,13 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     low_band = freqs < 150
     # Percussive part only: kicks are transients, log-drum and sub-bass notes are tonal (harmonic).
     low_onset = np.maximum(0, np.diff(np.log1p(mag_p[low_band]).sum(axis=0), prepend=0))
-    on_beat = grid_strength(low_onset, np.arange(first_beat, duration, period), sr)
-    off_beat = grid_strength(low_onset, np.arange(first_beat + period / 2, duration, period), sr)
+    # Snares and claps sit on the beat too (the backbeat), while hats and offbeat bass sit between beats.
+    # Their body (150-1500 Hz) breaks the tie when the kick pattern is syncopated (afrobeats, drum & bass).
+    mid_band = (freqs >= 150) & (freqs < 1500)
+    mid_onset = np.maximum(0, np.diff(np.log1p(mag_p[mid_band]).sum(axis=0), prepend=0))
+    beat_onset = low_onset / (low_onset.max() + 1e-9) + 0.6 * mid_onset / (mid_onset.max() + 1e-9)
+    on_beat = grid_strength(beat_onset, np.arange(first_beat, duration, period), sr)
+    off_beat = grid_strength(beat_onset, np.arange(first_beat + period / 2, duration, period), sr)
     if off_beat > on_beat * 1.1:
         first_beat = (first_beat + period / 2) % period
     period, first_beat = refine_grid(y, sr, period, first_beat, duration)
