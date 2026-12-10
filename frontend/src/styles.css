@@ -1022,3 +1022,36 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
   .soundboard-rack .sb-grid { grid-template-columns: repeat(10, minmax(0, 1fr)); }
   .soundboard-rack .sb-pad { padding: 5px 3px; font-size: 9px; }
 }
+
+/* ------------------------------------------------------------ Nqobo, the cheetah DJ (mascot v3) */
+.mascot-v3 .halo { transform-box: fill-box; }
+.mascot-v3 .plate-eq, .mascot-v3 .plate-code { transition: opacity 0.25s ease; }
+.mascot-v3 .plate-code { font: 700 8px var(--mono); fill: #39ff88; letter-spacing: 0.04em; }
+.mascot-v3 .tail { transform-box: view-box; transform-origin: 84px 116px; animation: sway calc(var(--beat) * 2) ease-in-out infinite; }
+.mood-mixing .mascot-v3 .tail { animation: flick var(--beat) cubic-bezier(0.3, 0, 0.2, 1) infinite; }
+.mood-sleep .mascot-v3 .tail { animation: none; transform: rotate(14deg); }
+.mascot-v3 .eyeball { transform-box: fill-box; transform-origin: center; animation: blink 4.6s ease-in-out infinite; }
+.mascot-v3 .eyeball + .eyeball { animation-delay: 0.04s; }
+.mood-sleep .mascot-v3 .eyeball { animation: none; transform: scaleY(0.12); }
+.mood-thinking .mascot-v3 .pupil { animation: look 1.6s ease-in-out infinite; }
+.mascot-v3 .ears { transform-box: view-box; transform-origin: 60px 44px; transition: transform 0.2s ease; }
+.mood-listening .mascot-v3 .ears { transform: translateY(-2px) scale(1.06); }
+.mascot-v3 .ring { transform-box: fill-box; transform-origin: center; animation: ring 1s ease-out infinite; }
+.mascot-v3 .cup-led { animation: pulse var(--beat) ease-in-out infinite; }
+.mood-sleep .mascot-v3 .cup-led { animation: none; fill: #3a424d; }
+.mood-sleep .mascot-v3 .halo { opacity: 0; }
+.mascot-v3 .note { transform-box: fill-box; animation: rise calc(var(--beat) * 4) linear infinite; }
+.mascot-v3 .note.n2 { animation-delay: calc(var(--beat) * -1.3); }
+.mascot-v3 .note.n3 { animation-delay: calc(var(--beat) * -2.6); }
+.mascot-v3 .zzz text { font: 700 8px var(--label); fill: #7f8c9b; animation: doze 3s ease-in-out infinite; }
+.mascot-v3 .zzz .z2 { font-size: 10px; animation-delay: -1s; }
+.mascot-v3 .zzz .z3 { font-size: 12px; animation-delay: -2s; }
+.mood-sleep .mascot-v3 + .hands { opacity: 0.4; }
+@keyframes sway { 0%, 100% { transform: rotate(-5deg); } 50% { transform: rotate(5deg); } }
+@keyframes flick { 0% { transform: rotate(-10deg); } 35% { transform: rotate(16deg); } 100% { transform: rotate(-10deg); } }
+@keyframes blink { 0%, 93%, 100% { transform: scaleY(1); } 96% { transform: scaleY(0.1); } }
+@keyframes rise { 0% { transform: translateY(6px); opacity: 0; } 20% { opacity: 1; } 100% { transform: translateY(-14px); opacity: 0; } }
+@keyframes doze { 0%, 100% { opacity: 0.2; transform: translateY(2px); } 50% { opacity: 1; transform: translateY(-2px); } }
+@media (prefers-reduced-motion: reduce) {
+  .mascot-v3 .tail, .mascot-v3 .eyeball, .mascot-v3 .note, .mascot-v3 .zzz text, .mascot-v3 .cup-led, .mascot-v3 .ring { animation: none; }
+}
