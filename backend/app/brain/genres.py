@@ -140,6 +140,15 @@ def profile_for_genre(genre: str | None) -> GenreProfile | None:
     return None
 
 
+def genre_in_text(text: str) -> str | None:
+    """First genre family named anywhere in free text ("give me more amapiano" -> amapiano)."""
+    g = (text or "").lower()
+    for pat, fam in _PATTERNS:
+        if pat.search(g):
+            return fam
+    return None
+
+
 def profile(t: Track | None) -> GenreProfile | None:
     """Profile from the track's genre tag. Titles are not used: 'Deep Purple' is not deep house."""
     if not t:

@@ -264,6 +264,13 @@ export class AutoDJ {
     await this.prepareNext();
   }
 
+  /** The listener steered the set ("more amapiano", "darker"): re-pick the lined-up track under the new request.
+   * A track the listener chose themselves stays put. */
+  async steer(): Promise<void> {
+    if (!this.s.enabled || !this.s.next || this.s.nextManual || this.s.status === "mixing") return;
+    await this.prepareNext();
+  }
+
   /** The source changed (library <-> Audius / YouTube station): re-pick the next track from the new pool. */
   async replan(): Promise<void> {
     if (!this.s.enabled || this.s.status === "mixing" || !this.liveDeck()?.track) return;

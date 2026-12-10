@@ -19,6 +19,17 @@ export interface CommandResult {
   active?: boolean;
   mode?: SamplerMode;
   mix_style?: MixStyle;
+  genre?: string;
+  steer?: SteerState;
+}
+
+export interface SteerState {
+  focus: string | null;
+  avoid: string[];
+  mood: "dark" | "bright" | null;
+  tempo: "up" | "down" | null;
+  summary: string;
+  active: boolean;
 }
 
 export interface AudiusTrack {
@@ -102,8 +113,8 @@ export const api = {
   profile: () => req<{ name: string; needs_name: boolean }>("/profile"),
   setProfile: (name: string) => post<{ name: string; needs_name: boolean; reply: VoiceLine }>("/profile", { name }),
   /** speak=false: the answer text comes back at once; fetch its audio with say() while the action runs. */
-  command: (text: string, current_id: number | null, speak = false) =>
-    post<CommandResult>("/voice/command", { text, current_id, speak }),
+  command: (text: string, current_id: number | null, speak = false, next_id: number | null = null) =>
+    post<CommandResult>("/voice/command", { text, current_id, speak, next_id }),
   say: (text: string) => post<VoiceLine>("/voice/say", { text }),
   transcribe: (audio: Blob) => {
     const form = new FormData();

@@ -33,6 +33,7 @@ from app.brain import order as smart
 from app.brain import rules
 from app.brain.cards import track_card
 from app.brain.jev import JevBrain
+from app.brain.steer import Steer
 from app.config import AUDIO_EXTENSIONS, Settings, settings as default_settings
 from app.db import Database
 from app.events import bus
@@ -55,6 +56,8 @@ class SetState:
         self.phase_checked_at = 0
         self.mix_style = "auto"
         self.flair = "auto"
+        self.started_at = time.time()
+        self.steer = Steer()  # listener requests: "more amapiano", "darker", "faster"
 
 
 # ---------------------------------------------------------------- request bodies
@@ -158,6 +161,7 @@ class ProfileBody(BaseModel):
 class CommandBody(BaseModel):
     text: str = Field(min_length=1, max_length=300)
     current_id: int | None = None
+    next_id: int | None = None  # the track already lined up, so "what's next?" can be answered
     speak: bool = True
 
 
@@ -1030,6 +1034,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         state.phase = "warm-up" if state.vibe == "auto" else state.vibe
         state.played = 0
         state.phase_checked_at = 0
+        state.started_at = time.time()
+        state.steer.clear()
         state.set_id = db.new_set(state.vibe)
         bus.publish({"type": "set_started", "set_id": state.set_id, "vibe": state.vibe, "phase": state.phase})
         return {"set_id": state.set_id, "vibe": state.vibe, "phase": state.phase}
@@ -1129,6 +1135,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                     raise HTTPException(409, f"{label} station warming up - preparing the next track")
         else:
             library = _library_pool(library, current)
+        # Listener requests narrow the crate first; never down to nothing.
+        steering = state.steer.active and not body.switch
+        if steering:
+            library = state.steer.apply(library, current)
 
         # Every 5 tracks in auto vibe, NQ DJ scores where the set should go next.
         if state.vibe == "auto" and state.played >= 5 and state.played - state.phase_checked_at >= 5:
@@ -1140,7 +1150,9 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
         if order["active"] and not body.switch:
             picked = order_pick(current, body.exclude, recent)
-            if picked:
+            if picked and not (steering and not state.steer.accepts(picked["track"], current)):
+                if steering:
+                    state.steer.picked()
                 return picked
 
         if body.switch and current:
@@ -1170,6 +1182,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             set_id,
         )
         t = result["track"]
+        if steering:
+            state.steer.picked()
         return {
             "track": {k: v for k, v in t.items() if k not in ("energy_bars", "vocal_bars", "downbeats")},
             "source": result["source"],
@@ -1497,11 +1511,30 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
             if order["active"] and order["shape"] == "auto":
                 order_rebuild(None)
+        elif cmd["action"] == "steer":
+            state.steer.update(cmd.get("genre"), cmd.get("mode"), cmd.get("mood"), cmd.get("tempo"))
+            db.add_override(state.set_id, "steer", body.current_id, state.steer.describe())
+            bus.publish({"type": "steer", **state.steer.to_dict()})
+        elif cmd["action"] == "steer_clear":
+            state.steer.clear()
+            bus.publish({"type": "steer", **state.steer.to_dict()})
+        elif cmd["action"] == "whats_next":
+            nxt = db.get_track(body.next_id, full=False) if body.next_id else None
+            if nxt:
+                cmd.update(title=nxt.get("title"), artist=nxt.get("artist"), track_id=nxt["id"])
+        elif cmd["action"] == "why_this":
+            why = next((d for d in db.list_decisions(20, state.set_id) if d["kind"] == "next_track" and d.get("reason")), None)
+            if why:
+                cmd["reason"] = str(why["reason"]).strip().rstrip(".")[:240]
+        elif cmd["action"] == "set_time":
+            cmd.update(minutes=int((time.time() - state.started_at) // 60), played=state.played)
+        elif cmd["action"] == "love" and cmd.get("track_id"):
+            db.add_feedback(state.set_id, "track", 1.0, None, cmd["track_id"], "listener loved it")
         text = voice_commands.reply(cmd, voice.listener, rng)
         res = await voice.say(text) if body.speak else {"text": text, "source": "template", "audio_url": None}
         log_decision({"set_id": state.set_id, "kind": "voice_cmd", "source": "user", "question": body.text[:200],
                       "answer": cmd["action"], "reason": text})
-        return {**cmd, "heard": body.text, "reply": res}
+        return {**cmd, "heard": body.text, "reply": res, "steer": state.steer.to_dict()}
 
     @app.post("/voice/say")
     async def voice_say(body: SayBody) -> dict[str, Any]:

@@ -367,7 +367,7 @@ export default function App() {
     await engine.resume();
     const st = auto.store.get();
     const deck = st.live ? decks[st.live] : decks.A.playing ? decks.A : decks.B.playing ? decks.B : null;
-    const r = await api.command(text, deck?.track?.id ?? null);
+    const r = await api.command(text, deck?.track?.id ?? null, false, st.next?.track.id ?? null);
     // Act first, talk second: the request takes effect now, the spoken answer follows when its
     // audio is ready (or straight away through the browser's own voice if the voice API is down).
     void api.say(r.reply.text).then((line) => auto.say(line)).catch(() => auto.say(r.reply));
@@ -432,6 +432,11 @@ export default function App() {
       case "smart_order_off": void setSmartOrder(false); break;
       case "play_track": if (r.track_id) mixIn(r.track_id); break;
       case "set_name": if (r.name) setListener(r.name); break;
+      case "steer":
+      case "steer_clear":
+        if (r.steer) notify(r.steer.active ? `REQUEST: ${r.steer.summary.toUpperCase()}` : "OPEN LANE: NQ DJ PICKS");
+        void auto.steer();
+        break;
     }
     return r;
   };
