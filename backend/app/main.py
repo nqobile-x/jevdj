@@ -33,6 +33,7 @@ from app.brain import order as smart
 from app.brain import rules
 from app.brain.cards import track_card
 from app.brain.jev import JevBrain
+from app.brain import genres, recap
 from app.brain.steer import Steer
 from app.config import AUDIO_EXTENSIONS, Settings, settings as default_settings
 from app.db import Database
@@ -1443,7 +1444,43 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             "set_id": set_id, "kind": "override", "source": "user", "question": body.action,
             "answer": f"{t['artist']} - {t['title']}" if t else None, "reason": body.note,
         })
-        return {"id": oid, "decision_id": saved["id"]}
+        out: dict[str, Any] = {"id": oid, "decision_id": saved["id"]}
+        read = crowd_read(set_id, body.action, t)
+        if read:
+            out.update(read)
+        return out
+
+    def set_recap() -> dict[str, Any]:
+        hist = db.history(state.set_id) if state.set_id else []
+        start = hist[0]["started_at"] if hist else state.started_at
+        loved = [str((db.get_track(i, full=False) or {}).get("title") or "") for i in db.loved_track_ids(state.set_id)]
+        return recap.recap(hist, int((time.time() - start) // 60), [x for x in loved if x])
+
+    @app.get("/set/recap")
+    def set_recap_get() -> dict[str, Any]:
+        return set_recap()
+
+    SKIP_ACTIONS = ("veto", "pick_another", "mix_now")
+
+    def crowd_read(set_id: int, action: str, t: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Reading the room: two skips of the same genre in a row and the DJ moves on from it by itself,
+        and says so. A genre the listener asked for is never dropped this way."""
+        if action not in SKIP_ACTIONS or not t:
+            return None
+        fam = genres.family(t)
+        if not fam or fam in state.steer.avoid or fam == state.steer.focus:
+            return None
+        skipped = [o for o in db.recent_overrides(set_id, 6) if o["action"] in SKIP_ACTIONS and o.get("track_id")]
+        fams = [genres.family(db.get_track(o["track_id"], full=False)) for o in skipped[:3]]
+        if fams.count(fam) < 2:
+            return None
+        state.steer.update(fam, "less")
+        db.add_override(set_id, "crowd_read", t["id"], f"two {fam} skips: moving off {fam}")
+        bus.publish({"type": "steer", **state.steer.to_dict()})
+        say = voice_commands.crowd_read_line(fam, voice.listener, rng)
+        log_decision({"set_id": set_id, "kind": "crowd_read", "source": "rules", "question": "listener skips",
+                      "answer": f"less {fam}", "reason": say})
+        return {"steer": state.steer.to_dict(), "say": say}
 
     @app.get("/taste")
     def taste() -> dict[str, Any]:
@@ -1593,6 +1630,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 cmd["reason"] = str(why["reason"]).strip().rstrip(".")[:240]
         elif cmd["action"] == "set_time":
             cmd.update(minutes=int((time.time() - state.started_at) // 60), played=state.played)
+        elif cmd["action"] == "recap":
+            cmd.update(set_recap())
         elif cmd["action"] == "love" and cmd.get("track_id"):
             db.add_feedback(state.set_id, "track", 1.0, None, cmd["track_id"], "listener loved it")
         text = voice_commands.reply(cmd, voice.listener, rng)

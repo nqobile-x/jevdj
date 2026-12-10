@@ -23,6 +23,21 @@ export interface CommandResult {
   steer?: SteerState;
 }
 
+/** The DJ may answer a skip on its own: two skips of one genre and it moves on, and says so. */
+export interface OverrideResult {
+  id: number;
+  decision_id: number;
+  steer?: SteerState;
+  say?: string;
+}
+
+export interface SetRecap {
+  tracks: number;
+  minutes: number;
+  genres: string[];
+  text: string;
+}
+
 export interface SteerState {
   focus: string | null;
   avoid: string[];
@@ -103,7 +118,8 @@ export const api = {
       xhr.send(form);
     }),
   override: (action: string, track_id: number | null, note?: string) =>
-    post("/brain/override", { action, track_id, note }),
+    post<OverrideResult>("/brain/override", { action, track_id, note }),
+  recap: () => req<SetRecap>("/set/recap"),
   played: (track_id: number, transition: string | null, source: string | null) =>
     post("/history/played", { track_id, transition, source }),
   decisions: (limit = 80) => req<Decision[]>(`/decisions?limit=${limit}`),

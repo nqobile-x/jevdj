@@ -75,6 +75,7 @@ REPLIES: dict[str, list[str]] = {
     "steer_clear": ["Back to my own read of the room{c}.", "Open lane again{c}. I'll pick what fits."],
     "whats_next": ["Next up: {title}{by}{c}.", "Coming up next{c}: {title}{by}."],
     "nothing_next": ["I'm still picking the next one{c}. Give me a second.", "Next track's loading{c}."],
+    "recap": ["{recap}", "Here's the story so far{c}. {recap}"],
     "why_this": ["{reason}", "Here's my thinking{c}: {reason}"],
     "set_time": ["We've been going {minutes} minutes{c}, {played} tracks deep.",
                  "{minutes} minutes in{c}, {played} tracks played. Still going."],
@@ -327,6 +328,9 @@ def _conversation(t: str, current: Track | None) -> dict[str, Any] | None:
     if _has(t, "why this", "why did you play", "why did you pick", "why that", "why this song", "why this track",
             "why did you choose"):
         return {"action": "why_this"}
+    if _has(t, "recap", "set summary", "sum up the set", "how's the set", "hows the set", "how has the set been",
+            "what have we played", "what did we play", "set so far"):
+        return {"action": "recap"}
     if _has(t, "how long", "how many tracks", "how many songs"):
         return {"action": "set_time"}
     if _has(t, "i love this", "love this", "this is fire", "this slaps", "banger", "what a tune", "great song",
@@ -335,6 +339,17 @@ def _conversation(t: str, current: Track | None) -> dict[str, Any] | None:
             return {"action": "love", "track_id": current.get("id"), "title": current.get("title") or "this one",
                     "artist": current.get("artist") or ""}
     return None
+
+
+CROWD_READ = [
+    "Two {genre} skips{c}. Heard you, moving on from {genre}.",
+    "Okay{c}, {genre} isn't landing right now. Switching lanes.",
+    "Reading the room{c}: less {genre}, more of what you're feeling.",
+]
+
+
+def crowd_read_line(genre: str, listener: str = "", rng: random.Random | None = None) -> str:
+    return (rng or random).choice(CROWD_READ).format(genre=genre, c=f", {listener}" if listener else "")
 
 
 def reply(cmd: dict[str, Any], listener: str = "", rng: random.Random | None = None) -> str:
@@ -353,5 +368,5 @@ def reply(cmd: dict[str, Any], listener: str = "", rng: random.Random | None = N
         query=cmd.get("query", "that"), vibe_line=VIBE_LINES.get(cmd.get("vibe", ""), "On it"),
         shape=cmd.get("shape", "auto"), mode=cmd.get("mode", "auto"), mix_style=cmd.get("mix_style", "sample"),
         genre=cmd.get("genre", "that"), reason=cmd.get("reason") or "it fit the key, the tempo and the energy",
-        minutes=cmd.get("minutes", 0), played=cmd.get("played", 0),
+        minutes=cmd.get("minutes", 0), played=cmd.get("played", 0), recap=cmd.get("text") or "Nothing to recap yet, we are just getting started.",
     )

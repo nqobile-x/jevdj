@@ -355,6 +355,14 @@ class Database:
 
     # ------------------------------------------------------------ learning from feedback
 
+    def loved_track_ids(self, set_id: int | None) -> list[int]:
+        """Tracks the listener liked in this set, in the order they were liked."""
+        if set_id is None:
+            return []
+        rows = self._query("SELECT track_id, MIN(id) AS first FROM feedback WHERE set_id = ? AND kind = 'track' "
+                           "AND value > 0 AND track_id IS NOT NULL GROUP BY track_id ORDER BY first", (set_id,))
+        return [r["track_id"] for r in rows]
+
     def add_feedback(self, set_id: int | None, kind: str, value: float, style: str | None = None,
                      track_id: int | None = None, note: str | None = None) -> int:
         return self._exec(

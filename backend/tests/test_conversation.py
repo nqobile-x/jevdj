@@ -120,3 +120,34 @@ def test_voice_command_answers_questions(tmp_path):
         assert r["action"] == "why_this" and r["reply"]["text"]
         r = c.post("/voice/command", json={"text": "i love this", "current_id": ids[0], "speak": False}).json()
         assert r["action"] == "love" and r["track_id"] == ids[0]
+
+
+def test_recap_tells_the_set_story():
+    from app.brain.recap import recap
+
+    assert recap([], 0)["tracks"] == 0
+    hist = [{"title": "A", "genre": "amapiano", "bpm": 112, "transition": None},
+            {"title": "B", "genre": "amapiano", "bpm": 113, "transition": "long_blend"},
+            {"title": "C", "genre": "deep house", "bpm": 118, "transition": "smart_transition"}]
+    r = recap(hist, 14, ["B"])
+    assert r["genres"][0] == "amapiano" and r["tracks"] == 3
+    assert r["text"].startswith("3 tracks in 14 minutes, mostly amapiano and deep house.")
+    assert "112 to 118 BPM" in r["text"] and "2 long blends" in r["text"] and "B" in r["text"]
+    assert act("give me a recap")["action"] == "recap"
+
+
+def test_two_skips_of_one_genre_move_the_set_on(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev(confidence=0.9))
+    with c:
+        ids = [t["id"] for t in c.get("/library").json()]  # every test track is amapiano
+        c.post("/set/start", json={"vibe": "auto"})
+        first = c.post("/brain/override", json={"action": "pick_another", "track_id": ids[0]}).json()
+        assert "say" not in first
+        second = c.post("/brain/override", json={"action": "mix_now", "track_id": ids[1]}).json()
+        assert second["steer"]["avoid"] == ["amapiano"] and "amapiano" in second["say"]
+        # A manual load is not a skip, and a genre the listener asked for is never dropped.
+        c.post("/voice/command", json={"text": "more amapiano", "speak": False})
+        third = c.post("/brain/override", json={"action": "veto", "track_id": ids[2]}).json()
+        assert "say" not in third
+        recap = c.post("/voice/command", json={"text": "recap the set", "speak": False}).json()
+        assert recap["action"] == "recap" and recap["reply"]["text"]

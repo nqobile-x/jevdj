@@ -253,14 +253,21 @@ export class AutoDJ {
     this.store.set({ lastVoice: { ...line } });
   }
 
+  /** Something the DJ decided by itself (reading the room): said on the mic when the voice is on. */
+  private announce(text: string): void {
+    if (!this.s.voiceOn) return;
+    void api.say(text).then((line) => this.say(line)).catch(() => undefined);
+  }
+
   /** Reject the planned next track and ask again. */
   async veto(action: "veto" | "pick_another" = "veto"): Promise<void> {
     const next = this.s.next;
     if (!next || this.s.status === "mixing") return;
     this.excluded.push(next.track.id);
     // Logging the override must never block the re-pick.
-    await api.override(action, next.track.id, action === "veto" ? "user vetoed this pick" : "user asked for another option")
+    const res = await api.override(action, next.track.id, action === "veto" ? "user vetoed this pick" : "user asked for another option")
       .catch(() => undefined);
+    if (res?.say) this.announce(res.say);
     await this.prepareNext();
   }
 
@@ -292,7 +299,9 @@ export class AutoDJ {
     const pos = live.position(this.engine.now + 1.2);
     const mixOut = live.nextDownbeat(pos);
     this.store.set({ plan: { ...plan, mix_out_s: mixOut } });
-    void api.override("mix_now", live.track?.id ?? null, `mixed early at ${mixOut.toFixed(1)}s`).catch(() => undefined);
+    void api.override("mix_now", live.track?.id ?? null, `mixed early at ${mixOut.toFixed(1)}s`)
+      .then((res) => { if (res.say) this.announce(res.say); })
+      .catch(() => undefined);
     this.startTransition(true);
   }
 
