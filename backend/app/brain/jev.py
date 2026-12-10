@@ -112,8 +112,9 @@ class JevBrain:
             "last_tracks": context.get("last_cards", []),
             "recent_user_overrides": context.get("overrides", []),
             "dj_taste": (
-                "World-class universal resident DJ (amapiano, private school piano, sgija, 3-step, afro house, gqom, "
-                "afrobeats, deep house, tech house, hip hop, drill, r&b, pop, electronic). Adapt seamlessly to ANY "
+                "World-class open-format DJ with no home genre: hip hop, r&b, afrobeats, amapiano, house, techno, "
+                "drum & bass, dancehall, latin, pop, rock, soul, jazz, gospel, country and everything between. "
+                "Play each genre the way its own best DJs do (see genre_playbook) and adapt seamlessly to ANY "
                 "music the listener plays: prioritise harmonic Camelot key flow (0-1 step), tight BPM lock (including "
                 "half/double-time bridges for hip-hop/d&b), vocal-vs-instrumental complementarity (pair vocal-led tracks "
                 "with groove/instrumental tracks for clean stem mashups), and smooth energy progression."

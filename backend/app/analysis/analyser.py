@@ -246,6 +246,10 @@ def infer_genre(
 ) -> str:
     """Infer SA & international club genre when file/stream tags are missing or generic ('youtube', 'tiktok')."""
     blob = f"{title} {artist}".lower()
+    from app.brain.genres import genre_in_text  # local import: brain modules import analysis helpers
+    named = genre_in_text(blob, title=True)
+    if named:
+        return named  # any genre spelled out in the title or artist, not only South African ones
     for kw, g in (
         ("amapiano", "amapiano"),
         ("sgija", "amapiano"),
@@ -279,8 +283,8 @@ def infer_genre(
 
     # Acoustic fingerprint classification by tempo, sub-bass ratio, percussive drive, and vocal density
     if 109.0 <= bpm <= 116.5:
-        if low_ratio >= 0.34 or perc_ratio >= 0.28:
-            return "amapiano"
+        if low_ratio >= 0.34 and perc_ratio >= 0.28:
+            return "amapiano"  # the log drum: heavy sub AND percussive, not just one of them
         return "deep house" if vocal_mean < 0.45 else "afrobeats"
     if 116.5 < bpm <= 122.5:
         return "3-step" if perc_ratio >= 0.38 else "afro house" if low_ratio >= 0.32 else "deep house"

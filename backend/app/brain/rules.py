@@ -34,6 +34,9 @@ SYNC_LIMIT = 0.08    # pitch range for a straight tempo sync
 BRIDGE_LIMIT = 0.20  # gaps up to this are bridged: outgoing ramps up/down, incoming starts halfway
 LOOPABLE = ("long_blend", "filter_fade", "log_drum_swap", "double_drop", "stem_mashup", "smart_fade", "smart_transition")
 SYNCED = LOOPABLE + ("chop", "tease", "word_play")  # both tracks sound together (or trade bars): tempos must match
+# The outgoing stops dead (or echoes away) instead of overlapping: its vocals after the cut never clash.
+CUT_OUT = ("quick_cut", "echo_out", "brake", "rewind", "siren_spin", "loop_roll")
+VOCAL_ENTRY_MAX_BAR = 32  # a first vocal later than this is a long intro: use the usual entry
 RAMP_BARS = 16
 
 PHASE_ENERGY = {"warm-up": 0.4, "build": 0.6, "peak": 0.82, "cool-down": 0.45}
@@ -345,6 +348,10 @@ def tempo_ride(current: Track, t: Track, phase: str) -> float:
     """Riding the pitch: a set lifts about 1 BPM a track while it builds and eases down in the
     cool-down. Small tie-breaker for a step in the right direction (0-4%)."""
     step = 1 / bpm_ratio(current["bpm"], t["bpm"]) - 1  # + means the incoming is faster
+    prof = genres.profile(t)
+    if 0.004 < step <= 0.04 and prof and t["bpm"] > prof.tempo[1]:
+        # Never ride a genre past its native tempo (amapiano: "the aim is not to sweat").
+        return -0.02
     want = {"build": 1, "peak": 1, "cool-down": -1}.get(phase, 0)
     if not want or abs(step) < 0.004 or abs(step) > 0.04:
         return 0.0
@@ -691,6 +698,17 @@ def shift_for_vocals(t: Track, out_bar: int, bars: int, phrase: int = 8) -> int:
     return out_bar
 
 
+def vocal_entry_bar(t: Track) -> int | None:
+    """Start of the phrase where the first vocal lands (snapped to 4 bars), or None. Hip hop and
+    R&B DJs cue the first word or the hook and drop it on the one, not the beat intro."""
+    v = t.get("vocal_bars") or []
+    for i in range(0, min(len(v) - 4, VOCAL_ENTRY_MAX_BAR + 4)):
+        if sum(v[i:i + 4]) / 4 > VOCAL_CLASH:
+            bar = i - i % 4
+            return bar if bar <= VOCAL_ENTRY_MAX_BAR else None
+    return None
+
+
 def peak_section(t: Track, width: int = 16) -> tuple[int, int]:
     """Bars [start, end) of the highest-energy stretch: usually the drop or the big chorus."""
     e = t.get("energy_bars") or []
@@ -872,6 +890,11 @@ def plan_transition(
 
     shifted = False
     should_shift = vocal_heavy_at(a, out_bar, need) if shift_vocals is None else shift_vocals
+    prof_a = genres.profile(a)
+    if should_shift and shift_vocals is None and style in CUT_OUT and prof_a and prof_a.kind == "song":
+        # A cut never overlaps two vocals: cut on the one where the phrase ends, like a hip hop DJ.
+        should_shift = False
+        notes.append(f"{prof_a.family}: cutting on the one at the end of the phrase (bar {out_bar})")
     if should_shift and style not in ("word_play", "stem_mashup"):
         new_bar = shift_for_vocals(a, out_bar, need, genres.pair_phrase(a, b))
         if new_bar != out_bar:
@@ -908,11 +931,18 @@ def plan_transition(
         in_bar -= in_bar % 4
         notes.append(f"double drop: locking both drops at incoming bar {in_bar + 4}")
     elif style in DROP_STYLES:
-        # Drop the new track straight in on its drop, so the energy lands on the one.
-        in_bar = first_drop_bar(b) or max(_bar_at(dbs_b, b.get("intro_end") or 0) - 4, 0)
-        in_bar -= in_bar % 4
-        if in_bar:
-            notes.append(f"incoming drops in at its bar {in_bar}")
+        prof_b = genres.profile(b)
+        entry = vocal_entry_bar(b) if prof_b and prof_b.kind == "song" else None
+        if entry is not None:
+            # Song records: the first word (or the hook) lands on the one, not 16 bars of beat.
+            in_bar = entry
+            notes.append(f"{prof_b.family}: incoming drops on its first vocal at bar {in_bar}")
+        else:
+            # Drop the new track straight in on its drop, so the energy lands on the one.
+            in_bar = first_drop_bar(b) or max(_bar_at(dbs_b, b.get("intro_end") or 0) - 4, 0)
+            in_bar -= in_bar % 4
+            if in_bar:
+                notes.append(f"incoming drops in at its bar {in_bar}")
     else:
         # Blends ride the intro, but skip very long intros.
         intro_bar = _bar_at(dbs_b, b.get("intro_end") or 0)

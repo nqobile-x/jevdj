@@ -40,7 +40,8 @@ class GenreProfile:
 PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
     GenreProfile("amapiano", "club", (104, 118), 8, 32, 0.7,
                  ("log_drum_swap", "long_blend", "smart_transition", "smart_fade"), "log drum",
-                 "swap the log drums like basslines, one at a time, over 16-32 bars; never stack two vocal leads"),
+                 "swap the log drums like basslines, one at a time, over 16-32 bars; never stack two vocal leads; "
+                 "keep it 110-116 BPM and don't pitch it up - the aim is not to sweat"),
     GenreProfile("3-step", "club", (114, 126), 8, 16, 0.5,
                  ("log_drum_swap", "long_blend", "chop", "loop_roll"), "log drum",
                  "percussion-led: shorter 16-bar blends, swap the bass on the phrase, chops land well"),
@@ -55,7 +56,8 @@ PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
                  "16-32 bar blends, bass swap on the phrase, keep one bassline at a time"),
     GenreProfile("tech house", "club", (122, 130), 8, 16, 0.45,
                  ("long_blend", "loop_roll", "quick_cut", "filter_fade"), "bassline",
-                 "the groove is sacred: tight 16-bar blends, quick cuts on the phrase, short vocal loops"),
+                 "the groove is sacred: only mix once the drop has landed, tight 16-bar blends, quick cuts on the phrase, "
+                 "short vocal loops and echo outs on the vocals"),
     GenreProfile("techno", "club", (125, 150), 16, 64, 0.35,
                  ("long_blend", "filter_fade", "wash_out", "loop_roll"), "kick",
                  "long hypnotic layered blends on 16-bar phrases, filters and FX for flair; texture over key"),
@@ -79,19 +81,48 @@ PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
                  "drop to drop: time the incoming drop to the outgoing build, FX risers, double drops"),
     GenreProfile("hip hop", "song", (60, 115), 8, 8, 0.25,
                  ("quick_cut", "echo_out", "chop", "word_play", "brake"), "808",
-                 "song-based: short mixes, cut or echo out on the phrase, play the recognisable part, key barely matters on a cut"),
+                 "song-based: play a verse, let the hook land, then cut on the one into the next record's first vocal or hook; "
+                 "echo out for tempo jumps, loop a bar to set up a drop, key barely matters on a cut"),
     GenreProfile("r&b", "song", (58, 112), 8, 8, 0.6,
                  ("echo_out", "smart_fade", "word_play", "filter_fade"), "808",
-                 "smooth vocal records: echo out the last line, short blends over the instrumental bits"),
+                 "smooth vocal records: echo out the last line, bring the next one in on its first vocal or hook, "
+                 "short blends only over the instrumental bits"),
     GenreProfile("afrobeats", "song", (90, 118), 8, 16, 0.5,
                  ("smart_transition", "echo_out", "chop", "quick_cut"), "bassline",
-                 "vocal-led party records: 8-16 bar blends over the drum intro, echo out the hook, don't layer two singers"),
+                 "vocal-led party records: 8-16 bar blends over the drum intro, echo out the hook, don't layer two singers, "
+                 "cuts land on the next record's first vocal"),
     GenreProfile("dancehall", "song", (85, 115), 8, 8, 0.4,
                  ("quick_cut", "rewind", "echo_out", "chop"), "bassline",
                  "sound-system culture: quick cuts, reloads and rewinds on the hook"),
+    GenreProfile("uk garage", "club", (128, 140), 8, 16, 0.6,
+                 ("quick_cut", "chop", "long_blend", "echo_out"), "sub",
+                 "shuffled 2-step swing: 16-bar blends on the phrase, cut on the vocal hooks, keep the skippy hats locked"),
+    GenreProfile("baile funk", "song", (125, 150), 8, 8, 0.25,
+                 ("quick_cut", "chop", "echo_out", "rewind"), "808",
+                 "tamborzao rhythm and MC chants: fast cuts and chops on the hook, key barely matters"),
+    GenreProfile("latin", "song", (85, 130), 8, 8, 0.55,
+                 ("quick_cut", "echo_out", "smart_fade", "filter_fade"), "bassline",
+                 "salsa, bachata, cumbia and latin pop: let the coro land, cut or echo out at the end of it, "
+                 "keep the clave feel - never blend two different clave patterns for long"),
+    GenreProfile("soul & funk", "song", (85, 125), 8, 8, 0.65,
+                 ("smart_fade", "echo_out", "quick_cut", "filter_fade"), "bassline",
+                 "live drummers drift: short overlaps, cut on the one at the end of the chorus, ride the groove not the grid"),
+    GenreProfile("rock", "song", (80, 180), 8, 4, 0.7,
+                 ("quick_cut", "echo_out", "smart_fade", "brake"), "bassline",
+                 "live-band records with no DJ intro: cut on the one after the chorus or echo out the last chord, "
+                 "no long beat blends"),
+    GenreProfile("jazz", "song", (60, 200), 8, 4, 0.85,
+                 ("smart_fade", "echo_out", "wash_out", "filter_fade"), "bassline",
+                 "swing and live tempo: fade between tunes at the end of a chorus or solo, never force a beat blend"),
+    GenreProfile("gospel", "song", (60, 140), 8, 8, 0.75,
+                 ("smart_fade", "echo_out", "quick_cut", "filter_fade"), "bassline",
+                 "choir and keys carry it: let the last chorus ring out with an echo, bring the next in on its first vocal"),
+    GenreProfile("country", "song", (70, 140), 8, 4, 0.7,
+                 ("quick_cut", "echo_out", "smart_fade", "filter_fade"), "bassline",
+                 "story songs: play through the chorus, cut or echo out at its end, short overlaps only"),
     GenreProfile("pop", "song", (88, 132), 8, 8, 0.7,
                  ("echo_out", "quick_cut", "smart_fade", "word_play"), "bassline",
-                 "radio records with short intros: echo out or cut on the chorus, keep overlaps short"),
+                 "radio records with short intros: cut from the end of the chorus into the next verse or hook, keep overlaps short"),
 )}
 
 # Aliases matched as whole words against the genre tag, longest first, so "melodic techno"
@@ -116,8 +147,17 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "afrobeats": ("afrobeats", "afrobeat", "afropop", "afro pop", "afro-pop", "afro fusion", "afro-fusion", "afroswing",
                   "alte"),
     "dancehall": ("dancehall", "reggaeton", "reggae", "soca", "dembow"),
-    "pop": ("pop", "dance pop", "dance-pop", "electropop"),
-    "house": ("house", "uk garage", "garage house", "disco", "nu disco", "nu-disco", "funky house", "jackin"),
+    "pop": ("pop", "dance pop", "dance-pop", "electropop", "k-pop", "kpop", "j-pop", "synth pop", "synthpop"),
+    "uk garage": ("uk garage", "ukg", "2-step", "2 step", "speed garage", "bassline house"),
+    "baile funk": ("baile funk", "funk carioca", "brazilian funk", "funk brasileiro", "phonk brasileiro"),
+    "latin": ("latin", "salsa", "bachata", "cumbia", "merengue", "latin pop", "regional mexicano", "corridos",
+              "banda", "tango", "samba", "bossa nova"),
+    "soul & funk": ("soul", "funk", "motown", "boogie", "go-go"),
+    "rock": ("rock", "indie", "alternative", "punk", "metal", "grunge", "emo", "classic rock", "hard rock"),
+    "jazz": ("jazz", "swing", "bebop", "smooth jazz", "acid jazz", "big band"),
+    "gospel": ("gospel", "worship", "praise", "christian"),
+    "country": ("country", "bluegrass", "americana", "folk"),
+    "house": ("house", "garage house", "disco", "nu disco", "nu-disco", "funky house", "jackin"),
 }
 _PATTERNS: list[tuple[re.Pattern[str], str]] = sorted(
     ((re.compile(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])"), fam)
@@ -140,10 +180,23 @@ def profile_for_genre(genre: str | None) -> GenreProfile | None:
     return None
 
 
-def genre_in_text(text: str) -> str | None:
-    """First genre family named anywhere in free text ("give me more amapiano" -> amapiano)."""
+# Everyday words that name a genre in a request ("more rock") but not reliably in a song title
+# ("Country Grammar" is rap, "Soul Sister" is pop): skipped when guessing a genre from a title.
+TITLE_UNSAFE = frozenset({
+    "soul", "funk", "praise", "christian", "worship", "country", "folk", "swing", "indie", "alternative", "emo",
+    "latin", "banda", "rock", "metal", "punk", "pop", "house", "rap", "trap", "drill", "minimal", "jungle", "disco",
+    "uplifting", "boogie", "tango", "samba", "edm", "reggae", "alte", "2 step", "2-step", "grime", "garage",
+})
+_TITLE_PATTERNS = [(p, f) for p, f in _PATTERNS
+                   if p.pattern.replace("(?<![a-z0-9])", "").replace("(?![a-z0-9])", "").replace("\\", "")
+                   not in TITLE_UNSAFE]
+
+
+def genre_in_text(text: str, title: bool = False) -> str | None:
+    """First genre family named anywhere in free text ("give me more amapiano" -> amapiano).
+    title=True only trusts specific genre names (amapiano, drum & bass, reggaeton), not everyday words."""
     g = (text or "").lower()
-    for pat, fam in _PATTERNS:
+    for pat, fam in (_TITLE_PATTERNS if title else _PATTERNS):
         if pat.search(g):
             return fam
     return None

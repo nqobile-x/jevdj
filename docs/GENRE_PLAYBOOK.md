@@ -49,3 +49,33 @@ hip hop and R&B stay in the 60-80s instead of doubling. Tracks with no genre tag
 - EDM Ghost Production: mixing by genre, and mixing across BPMs
 - Pioneer DJ blog and DJ school guides on phrasing, EQ swaps and harmonic mixing
 - Amapiano DJ guides on log drum and vocal stacking
+
+## Pro craft added (December 2026)
+
+| Rule | What a pro does | What NQ DJ does |
+| --- | --- | --- |
+| Drop on the first vocal | Hip hop and R&B DJs cue the first word or the hook and drop it on the one | Song records (hip hop, R&B, afrobeats, pop, dancehall) enter on the phrase where their first vocal lands, not the beat intro |
+| Cut after the hook | Play a verse, let the hook land, cut on the one | Cuts and echo outs from song records stay on the phrase instead of waiting for a gap in the vocals; blends still dodge vocal clashes |
+| Don't sweat amapiano | Keep amapiano near 110-116 BPM, don't pitch it up | Riding the tempo never pushes a track past its genre's range |
+| Mix after the payload | Tech house DJs mix only once the drop has landed | Added to the brain's genre tips |
+
+Sources: Pioneer DJ "mixing techniques behind every major genre", Blackout Audio "How to DJ hip-hop and open format sets", Digital DJ Pool transitions guide, TEMPUS amapiano guide.
+
+## Pro craft added (December 2026)
+
+| Rule | What a pro does | What NQ DJ does |
+| --- | --- | --- |
+| Drop on the first vocal | Hip hop and R&B DJs cue the first word or the hook and drop it on the one | Song records enter on the phrase where their first vocal lands, not the beat intro |
+| Cut after the hook | Play a verse, let the hook land, cut on the one | Cuts and echo outs from song records stay on the phrase instead of waiting for a gap in the vocals; blends still dodge vocal clashes |
+| Don't sweat amapiano | Keep amapiano near 110-116 BPM | Riding the tempo never pushes a track past its genre's range |
+| Mix after the payload | Tech house DJs mix only once the drop has landed | In the brain's genre tips |
+
+## No home genre
+
+NQ DJ is open format. Rock, soul and funk, latin, jazz, gospel, country, UK garage and baile funk now have
+their own profiles next to the club genres. Untagged tracks are no longer guessed as amapiano by default:
+specific genre names in the title or artist count for every genre ("reggaeton", "drum and bass"), everyday
+words do not ("Country Grammar" is rap), and amapiano needs real log-drum evidence (heavy sub and percussion).
+
+Sources: Pioneer DJ "mixing techniques behind every major genre", Blackout Audio "How to DJ hip-hop and open
+format sets", Digital DJ Pool transitions guide, TEMPUS amapiano guide, NaJade open format guide.
