@@ -32,6 +32,10 @@ slower in the cool-down, the way a DJ rides the tempo up by about 1 BPM a track.
 | R&B | 8 | 8 | high | Echo out, short blend |
 | Afrobeats, dancehall | 8 | 8-16 | moderate | Short blends, cuts on the hook |
 | Pop | 8 | 8 | high | Short mixes on the chorus |
+| Hardstyle, rawstyle | 16 | 16 | moderate | Kick swap on the phrase, one distorted kick at a time, drop to drop at 150-160 BPM |
+| Maskandi | 8 | 4 | high | Let the izihlabo guitar intro play, echo out or cut at the end of a verse |
+
+Highlife and bongo flava now read as afrobeats, so they get its short blends and hook cuts.
 
 Song-based genres (hip hop, R&B, pop) skip DJ intros and play the part people know, so the brain
 puts long blends last for them. When the set switches between club music and song-based music,
@@ -89,3 +93,18 @@ NQ DJ covers 34 global genre families with zero home-genre bias:
 - **Loop Out (`loop_out`):** 8-bar tight tail loop (2-4 bars) on short outros with a rising high-pass and echo tail so the incoming track enters cleanly on the one.
 - **Rollercoaster Energy Wave:** After 3+ consecutive peak-energy tracks (>= 0.76), NQ DJ inserts a breather dip so the set breathes like a real club or radio journey.
 - **BPM Airlock Bridge:** When steering toward a distant tempo (>12% gap), NQ DJ rewards stepping-stone tracks that bridge the tempo cleanly.
+
+## The DJ trains itself (December 2026)
+
+Fire and nah taps still teach the brain the most, but it now also learns from what the listener does:
+
+- Skipping the live track within 45 seconds of a mix counts as a soft nah (-0.5) on the move that
+  brought it in, and as a skip in the taste memory.
+- Letting a track play for 90 seconds or more without a skip counts as a soft fire (+0.2) on its move.
+- A late skip, a skip of another track, or a move the brain doesn't know teaches nothing.
+
+The bonus per move stays shrunk toward zero and capped at plus or minus 0.5, so a few skips nudge
+the choice without taking a move off the table.
+
+Sources for the new genres: vibesdj.io and r/DJs on hardstyle tempo (150-160 BPM, 145-160 in practice);
+the UNISA journal and maskandi guides on the izihlabo guitar intro.

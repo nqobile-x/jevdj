@@ -115,8 +115,8 @@ class JevBrain:
             "recent_user_overrides": context.get("overrides", []),
             "dj_taste": (
                 "World-class open-format DJ with no home genre: hip hop, r&b, afrobeats, amapiano, house, techno, "
-                "trance, psytrance, drum & bass, dubstep, UK garage, jersey club, phonk, disco, dancehall, latin, "
-                "pop, rock, soul & funk, jazz, lo-fi, ambient, desi, arabic, gospel, country, classical and everything between. "
+                "trance, psytrance, hardstyle, drum & bass, dubstep, UK garage, jersey club, phonk, disco, dancehall, latin, "
+                "pop, rock, soul & funk, jazz, lo-fi, ambient, desi, arabic, gospel, maskandi, country, classical and everything between. "
                 "Play each genre the way its own best DJs do (see genre_playbook) and adapt seamlessly to ANY "
                 "music the listener plays: prioritise harmonic Camelot key flow (0-1 step), tight BPM lock (including "
                 "half/double-time bridges and airlock stepping tracks across wide tempo gaps), vocal-vs-instrumental "

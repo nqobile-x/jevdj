@@ -218,3 +218,11 @@ def test_rock_and_jazz_never_get_long_beat_blends():
         b = track(2, 121, "8A", genre=g)
         opts = rules.style_options(a, b, "build", "club", "smooth")
         assert opts.index("long_blend") > 2, g
+
+
+def test_hardstyle_and_maskandi_have_their_own_playbooks():
+    assert genres.profile_for_genre("Rawstyle").family == "hardstyle"
+    assert genres.profile_for_genre("Maskanda").family == "maskandi"
+    assert genres.profile_for_genre("Highlife").family == "afrobeats"
+    assert genres.profile_for_genre("Bongo Flava").family == "afrobeats"
+    assert genres.fold_bpm(76, "hardstyle") == 152.0

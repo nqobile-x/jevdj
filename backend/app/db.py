@@ -332,6 +332,22 @@ class Database:
             (set_id, track_id, time.time(), transition, source, phase),
         ).lastrowid
 
+    def last_play(self, set_id: int | None) -> dict[str, Any] | None:
+        """The most recent history row of a set: what is on the live deck now."""
+        if set_id is None:
+            return None
+        rows = self._query("SELECT * FROM history WHERE set_id = ? ORDER BY id DESC LIMIT 1", (set_id,))
+        return dict(rows[0]) if rows else None
+
+    def skipped_since(self, set_id: int, track_id: int, ts: float) -> bool:
+        """Did the listener cut this track short at any point since ts?"""
+        rows = self._query(
+            "SELECT 1 FROM overrides WHERE set_id = ? AND track_id = ? AND ts >= ? "
+            "AND action IN ('veto', 'pick_another', 'mix_now', 'quick_skip') LIMIT 1",
+            (set_id, track_id, ts),
+        )
+        return bool(rows)
+
     def history(self, set_id: int) -> list[dict[str, Any]]:
         rows = self._query(
             "SELECT h.*, t.title, t.artist, t.bpm, t.camelot, t.energy, t.genre FROM history h "
@@ -373,7 +389,7 @@ class Database:
             "SELECT t.artist AS name, COUNT(*) AS n FROM history h JOIN tracks t ON t.id = h.track_id "
             "WHERE t.artist IS NOT NULL AND t.artist != '' GROUP BY t.artist ORDER BY n DESC LIMIT ?", (top,))
         skipped = self._query(
-            "SELECT track_id, COUNT(*) AS n FROM overrides WHERE action IN ('veto', 'pick_another') "
+            "SELECT track_id, COUNT(*) AS n FROM overrides WHERE action IN ('veto', 'pick_another', 'quick_skip') "
             "AND track_id IS NOT NULL GROUP BY track_id")
         return {
             "genres": [(r["name"], r["n"]) for r in genres],

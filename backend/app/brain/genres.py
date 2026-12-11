@@ -147,6 +147,14 @@ PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
     GenreProfile("arabic", "song", (95, 132), 8, 8, 0.55,
                  ("quick_cut", "echo_out", "filter_fade", "loop_out"), "darbuka",
                  "darbuka and maqam phrasing: respect vocal ornamentation, cut on the percussion break"),
+    GenreProfile("hardstyle", "bass", (145, 162), 16, 16, 0.6,
+                 ("double_drop", "quick_cut", "long_blend", "echo_out"), "kick",
+                 "kick-led at 150-160 BPM: swap the kicks on the 16-bar phrase, never stack two distorted kicks, "
+                 "land the next drop on the outgoing climax"),
+    GenreProfile("maskandi", "song", (90, 160), 8, 4, 0.7,
+                 ("smart_fade", "echo_out", "quick_cut", "filter_fade"), "bassline",
+                 "Zulu guitar story songs that open on an izihlabo guitar intro: let the intro play, "
+                 "cut or echo out at the end of a verse, never force a beat blend on live guitar"),
     GenreProfile("classical", "song", (55, 180), 8, 4, 0.9,
                  ("smart_fade", "wash_out", "echo_out"), "strings",
                  "orchestral dynamics and rubato tempo: fade gently at natural phrase endings, never beat-blend"),
@@ -172,7 +180,7 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "hip hop": ("hip hop", "hip-hop", "hiphop", "rap", "drill", "trap", "boom bap", "grime", "motswako"),
     "r&b": ("r&b", "rnb", "r'n'b", "r and b", "rhythm and blues", "neo soul", "neo-soul"),
     "afrobeats": ("afrobeats", "afrobeat", "afropop", "afro pop", "afro-pop", "afro fusion", "afro-fusion", "afroswing",
-                  "alte"),
+                  "alte", "highlife", "bongo flava"),
     "dancehall": ("dancehall", "reggaeton", "reggae", "soca", "dembow"),
     "pop": ("pop", "dance pop", "dance-pop", "electropop", "k-pop", "kpop", "j-pop", "synth pop", "synthpop"),
     "uk garage": ("uk garage", "ukg", "2-step", "2 step", "speed garage", "bassline house"),
@@ -194,6 +202,8 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "desi": ("bhangra", "bollywood", "desi", "punjabi", "hindi pop"),
     "arabic": ("arabic", "shaabi", "mahraganat", "khaleeji", "dabke"),
     "classical": ("classical", "orchestral", "soundtrack", "cinematic", "score"),
+    "hardstyle": ("hardstyle", "rawstyle", "euphoric hardstyle", "hard dance"),
+    "maskandi": ("maskandi", "maskanda", "umaskandi"),
 }
 _PATTERNS: list[tuple[re.Pattern[str], str]] = sorted(
     ((re.compile(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])"), fam)

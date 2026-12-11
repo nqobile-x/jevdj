@@ -1989,6 +1989,9 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             "answer": f"{t['artist']} - {t['title']}" if t else None, "reason": body.note,
         })
         out: dict[str, Any] = {"id": oid, "decision_id": saved["id"]}
+        learned = learn_from_quick_skip(set_id, body.action, body.track_id)
+        if learned:
+            out["learned"] = learned
         read = crowd_read(set_id, body.action, t)
         if read:
             out.update(read)
@@ -2005,6 +2008,36 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         return set_recap()
 
     SKIP_ACTIONS = ("veto", "pick_another", "mix_now")
+    QUICK_SKIP_S = 45.0       # cut within this long after a mix landed: the mix (or the pick) missed
+    PLAYED_THROUGH_S = 90.0   # left playing at least this long: the mix worked
+
+    def learn_from_quick_skip(set_id: int, action: str, track_id: int | None) -> dict[str, Any] | None:
+        """Auto training: the listener cutting the live track seconds after the DJ mixed it in
+        counts as a soft "nah" on that move, and as a skip in the taste memory."""
+        if action != "mix_now" or not track_id:
+            return None
+        live = db.last_play(set_id)
+        if not live or live["track_id"] != track_id or time.time() - live["started_at"] > QUICK_SKIP_S:
+            return None
+        db.add_override(set_id, "quick_skip", track_id, "cut within seconds of the mix")
+        style = live.get("transition")
+        if style not in rules.TRANSITION_BARS:
+            return None
+        db.add_feedback(set_id, "transition", -0.5, style, track_id, "auto: skipped soon after the mix")
+        log_decision({"set_id": set_id, "kind": "feedback", "source": "auto", "question": "transition",
+                      "answer": f"nah on {style}", "reason": "listener skipped within seconds of the mix"})
+        return {"style": style, "value": -0.5}
+
+    def learn_from_played_through(set_id: int) -> None:
+        """Auto training: a track the listener let run is a soft "fire" on the move that brought it in."""
+        prev = db.last_play(set_id)
+        if not prev or prev.get("transition") not in rules.TRANSITION_BARS:
+            return
+        if time.time() - prev["started_at"] < PLAYED_THROUGH_S:
+            return
+        if db.skipped_since(set_id, prev["track_id"], prev["started_at"]):
+            return
+        db.add_feedback(set_id, "transition", 0.2, prev["transition"], prev["track_id"], "auto: played through")
 
     def crowd_read(set_id: int, action: str, t: dict[str, Any] | None) -> dict[str, Any] | None:
         """Reading the room: two skips of the same genre in a row and the DJ moves on from it by itself,
@@ -2014,7 +2047,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         fam = genres.family(t)
         if not fam or fam in state.steer.avoid or fam == state.steer.focus:
             return None
-        skipped = [o for o in db.recent_overrides(set_id, 6) if o["action"] in SKIP_ACTIONS and o.get("track_id")]
+        skipped = [o for o in db.recent_overrides(set_id, 9) if o["action"] in SKIP_ACTIONS and o.get("track_id")]
         fams = [genres.family(db.get_track(o["track_id"], full=False)) for o in skipped[:3]]
         if fams.count(fam) < 2:
             return None
@@ -2040,6 +2073,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     @app.post("/history/played")
     def history_played(body: PlayedBody) -> dict[str, Any]:
         set_id = ensure_set()
+        learn_from_played_through(set_id)
         hid = db.add_history(set_id, body.track_id, body.transition, body.source, state.phase)
         state.played += 1
         bus.publish({"type": "played", "track_id": body.track_id, "played": state.played})
