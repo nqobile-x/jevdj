@@ -56,7 +56,7 @@ export class AutoDJ {
   private finishTimer: number | null = null;
   private pendingFinish: (() => void) | null = null; // completes the transition in flight, if any
   private pausedDecks: DeckId[] = []; // what media/headphone pause stopped, so play brings back the same
-  private manualFinish: ((early: boolean) => void) | null = null; // lands a MIX button transition early, if one runs
+  private manualFinish: ((early: boolean, cancel?: boolean) => void) | null = null; // lands a MIX button transition early, if one runs
   private busy = false;
   private excluded: number[] = [];
   private tracksSinceVoice = 0;
@@ -104,6 +104,7 @@ export class AutoDJ {
   async startAlbumPlayback(trackId: number): Promise<void> {
     await this.engine.resume();
     const gen = ++this.generation;
+    this.manualFinish?.(false, true); // a MIX button blend must not land on top of the album later
     this.setStatus("loading", { enabled: true, live: null, next: null, plan: null, message: "loading album..." });
     if (this.timer === null) this.timer = window.setInterval(() => this.tick(), TICK_MS);
     const deck = this.decks.A;
@@ -249,11 +250,16 @@ export class AutoDJ {
     const incTrackId = inc.track.id;
     const incTitle = inc.track.title ?? "";
     const outTrackId = out.track.id;
-    const land = (early: boolean) => {
+    const land = (early: boolean, cancel = false) => {
       if (this.manualFinish !== land) return; // already landed
       this.manualFinish = null;
       window.clearTimeout(timer);
       clearInterval(prog);
+      if (cancel) {
+        // The decks are being replaced (an album starts): drop the blend, report nothing.
+        this.store.set({ manualMix: false, scheduled: null, mixProgress: null });
+        return;
+      }
       const outPlayed = out.playedSeconds();
       out.stop();
       out.resetAutomation();

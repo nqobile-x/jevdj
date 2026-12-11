@@ -92,6 +92,27 @@ def test_paused_time_does_not_count_as_played_through(tmp_path):
         assert _transition_feedback(db) == []
 
 
+def test_reported_play_time_without_a_track_still_counts_pauses(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
+        _age_last_play(db, 200)
+        c.post("/history/played", json={"track_id": 3, "transition": "quick_cut", "source": "rules",
+                                        "prev_played_s": 60})
+        assert _transition_feedback(db) == []
+
+
+def test_mix_now_pressed_twice_is_one_penalty(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
+        c.post("/brain/override", json={"action": "mix_now", "track_id": 2})
+        c.post("/brain/override", json={"action": "mix_now", "track_id": 2})
+        assert [f["value"] for f in _transition_feedback(db)] == [-0.5]
+
+
 def test_reported_play_time_about_another_track_earns_nothing(tmp_path):
     c, _ = make_client(tmp_path, FakeJev())
     with c:

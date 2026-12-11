@@ -349,6 +349,14 @@ class Database:
         rows = self._query("SELECT * FROM history WHERE set_id = ? ORDER BY id DESC LIMIT 1", (set_id,))
         return dict(rows[0]) if rows else None
 
+    def has_override(self, set_id: int, track_id: int, ts: float, action: str) -> bool:
+        """Was this exact override already logged for this track since ts?"""
+        rows = self._query(
+            "SELECT 1 FROM overrides WHERE set_id = ? AND track_id = ? AND ts >= ? AND action = ? LIMIT 1",
+            (set_id, track_id, ts, action),
+        )
+        return bool(rows)
+
     def skipped_since(self, set_id: int, track_id: int, ts: float) -> bool:
         """Did the listener cut this track short at any point since ts?"""
         rows = self._query(

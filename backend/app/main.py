@@ -2031,6 +2031,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         live = db.last_play(set_id)
         if not live or live["track_id"] != track_id or time.time() - live["started_at"] > QUICK_SKIP_S:
             return None
+        if db.has_override(set_id, track_id, live["started_at"], "quick_skip"):
+            return None  # one penalty per play, however many times mix-now is pressed
         db.add_override(set_id, "quick_skip", track_id, "cut within seconds of the mix")
         style = live.get("transition")
         if style not in rules.TRANSITION_BARS:
@@ -2050,12 +2052,12 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if not prev or prev.get("transition") not in rules.TRANSITION_BARS:
             return
         wall = time.time() - prev["started_at"]
-        if played_s is not None and played_track_id is not None:
-            if played_track_id != prev["track_id"]:
-                return  # a stale or mismatched report: it is not about the mix on air
-            ran = min(played_s, wall)
-        else:
+        if played_s is None:
             ran = wall
+        elif played_track_id is not None and played_track_id != prev["track_id"]:
+            return  # a stale or mismatched report: it is not about the mix on air
+        else:
+            ran = min(played_s, wall)  # a report never claims more than the clock allows
         if ran < PLAYED_THROUGH_S:
             return
         if db.skipped_since(set_id, prev["track_id"], prev["started_at"]):
