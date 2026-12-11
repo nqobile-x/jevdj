@@ -17,7 +17,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,6 +32,7 @@ from app.sources import audius, ytstream
 from app.analysis.scanner import find_audio, scan_library
 from app.brain import order as smart
 from app.brain import rules
+from app.security import LocalOnlyGuard
 from app.brain.cards import track_card
 from app.brain.jev import JevBrain
 from app.brain import evolve, genres, moods, recap
@@ -145,11 +146,11 @@ class SamplerPickBody(BaseModel):
 
 
 class FeedbackBody(BaseModel):
-    kind: str = "transition"  # transition | track | sampler
+    kind: Literal["transition", "track", "sampler"] = "transition"
     value: float = Field(ge=-1, le=1)  # +1 fire, -1 nah
-    style: str | None = None
-    track_id: int | None = None
-    note: str | None = None
+    style: str | None = Field(default=None, max_length=40)
+    track_id: int | None = Field(default=None, ge=1)
+    note: str | None = Field(default=None, max_length=300)
 
 
 # Override actions only the server writes: a client sending one could fake a learning marker.
@@ -425,12 +426,15 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         # Never echo the rejected input back: a NaN or a huge payload would break or bloat the reply.
         detail = [{"loc": e.get("loc"), "msg": e.get("msg"), "type": e.get("type")} for e in exc.errors()]
         return JSONResponse(status_code=422, content={"detail": detail})
+    dev_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_origins=dev_origins,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Added last so it runs first: cross-site writes, DNS rebinding and foreign WebSockets never reach a route.
+    app.add_middleware(LocalOnlyGuard, allowed_origins=dev_origins)
     app.state.db = db
     app.state.set = state
 
@@ -2464,6 +2468,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         return mastery_cache["report"]
 
     craft_cache: dict[str, Any] = {}
+    training_lock = threading.Lock()  # one self-play run at a time: it is minutes of CPU and rewrites the priors
 
     @app.get("/brain/mix-craft")
     def brain_mix_craft() -> dict[str, Any]:
@@ -2479,8 +2484,13 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         """Self-play mix craft training: practise thousands of transitions and learn the smoothest moves."""
         from app.brain import mixcraft
 
-        ensure_set()
-        out = mixcraft.train(transitions=12000, rounds=3, log=lambda m: log.info("mix craft %s", m))
+        if not training_lock.acquire(blocking=False):
+            raise HTTPException(409, "mix craft training is already running")
+        try:
+            ensure_set()
+            out = mixcraft.train(transitions=12000, rounds=3, log=lambda m: log.info("mix craft %s", m))
+        finally:
+            training_lock.release()
         report = {**out["after"], "before": out["before"], "contexts": out["contexts"], "transitions": out["transitions"]}
         report.pop("round", None)
         report.pop("practised", None)

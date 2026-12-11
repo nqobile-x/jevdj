@@ -824,16 +824,37 @@ def load_mix_priors() -> dict[str, dict[str, float]]:
     global _priors_cache
     if _priors_cache is None:
         try:
-            _priors_cache = json.loads(_PRIORS_PATH.read_text(encoding="utf-8")).get("priors", {})
-        except (OSError, ValueError):
-            _priors_cache = {}
+            raw = json.loads(_PRIORS_PATH.read_text(encoding="utf-8")).get("priors", {})
+        except (OSError, ValueError, AttributeError):
+            raw = {}
+        _priors_cache = _clean_priors(raw)
     return _priors_cache
+
+
+def _clean_priors(raw: Any) -> dict[str, dict[str, float]]:
+    """Keep only known styles with finite numbers, clamped to +/-0.5: a damaged or edited file can
+    nudge the order of allowed moves at most, never crash a transition or override the rules."""
+    out: dict[str, dict[str, float]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for ctx, table in raw.items():
+        if not isinstance(ctx, str) or not isinstance(table, dict):
+            continue
+        clean = {}
+        for style, v in table.items():
+            if style in TRANSITION_BARS and isinstance(v, (int, float)) and v == v and abs(v) != float("inf"):
+                clean[style] = max(-0.5, min(0.5, float(v)))
+        if clean:
+            out[ctx] = clean
+    return out
 
 
 def save_mix_priors(priors: dict[str, dict[str, float]]) -> None:
     global _priors_cache
-    _PRIORS_PATH.write_text(json.dumps({"version": 1, "priors": priors}, sort_keys=True, separators=(",", ":")),
-                            encoding="utf-8")
+    priors = _clean_priors(priors)
+    tmp = _PRIORS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"version": 1, "priors": priors}, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(_PRIORS_PATH)  # atomic: a crash mid-save leaves the old table, never half a file
     _priors_cache = priors
 
 
