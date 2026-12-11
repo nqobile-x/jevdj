@@ -125,6 +125,7 @@ const MANUAL_STYLES: [ManualMixStyle, string][] = [
   ["chop", "CHOP"], ["tease", "TEASE"], ["rewind", "REWIND"],
   ["log_drum_swap", "LOG SWAP"], ["word_play", "WORDPLAY"], ["double_drop", "DBL DROP"], ["siren_spin", "SIREN"],
   ["stem_mashup", "MASHUP"], ["breakdown_bridge", "BRK BRIDGE"], ["loop_out", "LOOP OUT"],
+  ["drum_bridge", "DRUM BRIDGE"],
 ];
 
 interface Props {

@@ -783,6 +783,8 @@ class Database:
         """Wipe only what the DJ taught itself; the listener's own ratings and crate training stay."""
         self._exec("DELETE FROM feedback WHERE COALESCE(note, '') LIKE 'auto:%'")
         self._exec("DELETE FROM brain_checks")
+        self.set_setting("evolved_params", "{}")
+        self.set_setting("evolved_params_baseline", "{}")
 
     def mine_sampler_bank(self, tracks: list[dict[str, Any]] | None = None, limit: int = 8) -> list[dict[str, Any]]:
         """Scan analysed tracks for their strongest vocal hooks, drum chops, and 4-bar mashup loops."""

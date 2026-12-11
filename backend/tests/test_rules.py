@@ -81,7 +81,7 @@ def test_drop_styles_enter_on_the_drop():
 def test_style_rules():
     a = track(1, 113, "8A", energy=0.6)
     assert rules.pick_style(a, track(2, 113, "8A", energy=0.62), "build") == "long_blend"
-    assert rules.pick_style(a, track(3, 113, "2A"), "build") == "quick_cut"
+    assert rules.pick_style(a, track(3, 113, "2A"), "build") == "drum_bridge"
     assert rules.pick_style(a, track(4, 113, "8A", genre="deep house"), "build") == "filter_fade"
     assert rules.pick_style(track(5, 113, "8A", energy=0.85), track(6, 113, "8A", energy=0.7), "peak") == "echo_out"
 
@@ -129,9 +129,10 @@ def test_tempo_bridge_meets_in_the_middle():
 def test_key_clash_never_long_blends():
     a, b = track(1, 113, "8A", energy=0.6), track(2, 117, "12A", energy=0.57)
     plan = rules.plan_transition(a, b, "long_blend", shift_vocals=False)
-    assert plan.style == "quick_cut" and any("clash" in n for n in plan.notes)
+    # Clashing keys never get a full blend: the drum bridge keeps the melodies apart.
+    assert plan.style == "drum_bridge" and any("clash" in n for n in plan.notes)
     up = rules.plan_transition(a, track(3, 113, "2A", energy=0.8), "filter_fade", shift_vocals=False)
-    assert up.style == "loop_roll"
+    assert up.style == "drum_bridge"  # rising energy into a clash: still blended, not rolled in
     ok = rules.plan_transition(a, track(4, 113, "9A"), "long_blend", shift_vocals=False)
     assert ok.style == "long_blend"
 
@@ -193,7 +194,7 @@ def test_auto_mix_style_resolves_and_plans():
 
     short_a = track(5, 120, "8A", energy=0.6, bars=48)  # ~101s <= 135s
     assert rules.resolve_mix_style(short_a, build_b, "build", "auto") == "quick"
-    assert rules.resolve_mix_style(build_a, track(6, 120, "3B"), "build", "auto") == "quick"
+    assert rules.resolve_mix_style(build_a, track(6, 120, "3B"), "build", "auto") == "club"  # key clash is blended, not rushed
     assert rules.resolve_mix_style(build_a, track(7, 155, "8A"), "build", "auto") == "quick"
     peak_hip = track(8, 95, "8A", energy=0.82, genre="hip hop", bars=96)
     assert rules.resolve_mix_style(peak_hip, track(9, 95, "8A", energy=0.8), "peak", "auto") == "quick"
@@ -253,7 +254,7 @@ def test_smart_fade_options_and_planning():
     assert loop_plan.style == "smart_fade" and loop_plan.loop and loop_plan.loop["bars"] == 8
 
     clash_plan = rules.plan_transition(a, track(10, 113, "3B", energy=0.45), "smart_fade", shift_vocals=False)
-    assert clash_plan.style == "quick_cut"
+    assert clash_plan.style == "drum_bridge"
     gap_plan = rules.plan_transition(track(11, 90, "8A"), b, "smart_fade", shift_vocals=False)
     assert gap_plan.style == "quick_cut"
 

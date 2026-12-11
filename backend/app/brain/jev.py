@@ -36,6 +36,7 @@ STYLE_CRITERIA = {
     "stem_mashup": "Stem Mashup (Acapella + Instrumental): 16-bar live mashup that isolates the outgoing song's vocal hook (cutting its sub-bass & highs) and rides it over the incoming song's instrumental groove and bassline.",
     "smart_fade": "Smart Fade: 16-bar beat-synced studio fade-in and fade-out. Incoming S-curves in with tucked bass, swaps bass cleanly on bar 8, then sweeps outgoing out through a 3/4-beat dub echo, reverb wash, high-pass sweep, and smooth level curve.",
     "smart_transition": "Smart Transition + Auto Pitch: 16-bar adaptive hybrid mix. Automatically locks & glides pitch across both decks to bridge BPM gaps seamlessly, carves vocal/harmonic EQ pockets when vocals or keys overlap, swaps bass with a 2-beat tension lift on bar 8, and exits through a 3/4 dub-echo + wash tail.",
+    "drum_bridge": "Drum Bridge: 16-bar key-safe blend for clashing keys. Incoming drums ride in with bass and mids cut, outgoing melody steps back, bass swaps on bar 8, then the incoming melody blooms in once the outgoing one is gone. Smooth and long, never out of tune.",
     "breakdown_bridge": "Breakdown Bridge: 16-bar melodic/electronic handoff. Sweeps outgoing into a reverb wash while incoming builds underneath with lows killed, then slams the full bass swap on bar 12 as the incoming drop hits.",
     "loop_out": "Loop Out: 8-bar tight tail loop on the outgoing track (2-4 bars) with a rising high-pass and echo tail, buying clean rhythmic room for the incoming record to enter on the one.",
 }
@@ -224,6 +225,7 @@ class JevBrain:
         learned: dict[str, dict[str, float]] | None = None,
         rng: Any = None,
         explore: float = 0.12,
+        params: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         eff_mix = rules.resolve_mix_style(a, b, phase, mix_style)
         eff_flair = rules.resolve_flair(a, b, phase, flair)
@@ -232,9 +234,13 @@ class JevBrain:
         bonus = {s: v["bonus"] for s, v in (learned or {}).items()}
         rule_style = rules.pick_style(a, b, phase, recent_styles, mix_style, flair, bonus, rng, explore)
         default = rules.plan_transition(a, b, rule_style, start_s=start_s, mix_style=mix_style, flair=flair, rng=rng,
-                                        phase=phase)
+                                        phase=phase, params=params)
         # NQ DJ chooses only among moves that suit this pair at this flair level (guards stay in rules).
-        allowed = {s: STYLE_CRITERIA[s] for s in rules.style_options(a, b, phase, mix_style, flair)}
+        opts = rules.style_options(a, b, phase, mix_style, flair)
+        if not rules.cuts_fit(a, b) and rule_style not in rules.THROWN:
+            # Blend, don't throw records in: outside cut genres the model chooses between smooth moves only.
+            opts = [s for s in opts if s not in rules.THROWN] or opts
+        allowed = {s: STYLE_CRITERIA[s] for s in opts}
         feedback = ", ".join(f"{s}: {int(v['up'])} liked / {int(v['down'])} disliked" for s, v in (learned or {}).items()) or "none yet"
         state = {
             "outgoing": track_card(a),
@@ -249,6 +255,8 @@ class JevBrain:
             "flair": flair_label,
             "listener_ratings_of_moves": feedback,
             "creative_brief": (
+                f"Blend, never throw the next record in: overlap for a full phrase with a clean bass swap, and when "
+                f"keys clash use drum_bridge (drums blend first, melodies swap one at a time) instead of a cut. "
                 f"Mix like a world-class resident DJ across any global genre: vary the moves (never repeat "
                 f"the last 2 styles), use stem_mashup when the outgoing track has a strong vocal hook and the incoming "
                 f"track has a clean instrumental/groove intro in a compatible key, use log_drum_swap for amapiano/3-step/afro-house "
@@ -293,7 +301,7 @@ class JevBrain:
             fallback = f"NQ DJ unavailable: {_short(exc)}"
 
         plan = rules.plan_transition(a, b, style, shift_vocals=shift, start_s=start_s, mix_style=mix_style,
-                                     flair=flair, rng=rng, phase=phase)
+                                     flair=flair, rng=rng, phase=phase, params=params)
         if source == "rules":
             d = self._log({
                 "set_id": set_id, "kind": "transition_style", "source": "rules", "question": style_q,

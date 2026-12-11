@@ -1,5 +1,5 @@
 import type {
-  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, GenreMasteryReport, Health, HistoryRow, LearnedStyle, MixStyle, MoodOption, MoodOptions, MoodStartResult, MoodStatus, NextChoiceCard, NextResponse, OnlineCollection, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TasteSuggestions, TrackDetail, TrackSummary, TransitionPlan, Vibe, VideoStatus, VoiceLine,
+  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, GenreMasteryReport, Health, MixCraftReport, HistoryRow, LearnedStyle, MixStyle, MoodOption, MoodOptions, MoodStartResult, MoodStatus, NextChoiceCard, NextResponse, OnlineCollection, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TasteSuggestions, TrackDetail, TrackSummary, TransitionPlan, Vibe, VideoStatus, VoiceLine,
 } from "./types";
 
 export const API = "/api";
@@ -242,6 +242,8 @@ export const api = {
   videoUrl: (id: number) => `${API}/video/${id}`,
   brainMastery: () => req<GenreMasteryReport>("/brain/mastery"),
   trainAllGenres: () => post<GenreMasteryReport>("/brain/train-all-genres"),
+  mixCraft: () => req<MixCraftReport>("/brain/mix-craft"),
+  trainMixing: () => post<MixCraftReport>("/brain/train-mixing"),
 };
 
 /** Reconnecting WebSocket for /events. */

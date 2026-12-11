@@ -6,8 +6,10 @@ these rules make the call on their own.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from app.analysis.camelot import camelot_distance
@@ -22,7 +24,7 @@ TRANSITION_BARS = {
     "chop": 8, "tease": 8, "rewind": 2,
     "log_drum_swap": 16, "word_play": 8, "double_drop": 16, "siren_spin": 2,
     "stem_mashup": 16, "smart_fade": 16, "smart_transition": 16,
-    "breakdown_bridge": 16, "loop_out": 8,
+    "breakdown_bridge": 16, "loop_out": 8, "drum_bridge": 16,
 }
 # Styles that drop the new track in on its drop (the energy lands on the one).
 DROP_STYLES = ("quick_cut", "loop_roll", "brake", "echo_out", "tease", "rewind", "siren_spin", "word_play")
@@ -34,7 +36,10 @@ TRANSITION_STYLES = list(TRANSITION_BARS)
 SYNC_LIMIT = 0.08    # pitch range for a straight tempo sync
 BRIDGE_LIMIT = 0.20  # gaps up to this are bridged: outgoing ramps up/down, incoming starts halfway
 LOOPABLE = ("long_blend", "filter_fade", "log_drum_swap", "double_drop", "stem_mashup", "smart_fade", "smart_transition", "breakdown_bridge")
-SYNCED = LOOPABLE + ("chop", "tease", "word_play", "loop_out")  # both tracks sound together (or trade bars): tempos must match
+# drum_bridge never lets both melodies play at full level, so it is the smooth blend for clashing keys.
+SYNCED = LOOPABLE + ("chop", "tease", "word_play", "loop_out", "drum_bridge")
+# Moves that drop the next record in with little or no overlap. Fine for hip hop, rough everywhere else.
+THROWN = ("quick_cut", "chop", "brake", "rewind", "siren_spin", "loop_roll", "word_play")  # both tracks sound together (or trade bars): tempos must match
 # The outgoing stops dead (or echoes away) instead of overlapping: its vocals after the cut never clash.
 CUT_OUT = ("quick_cut", "echo_out", "brake", "rewind", "siren_spin", "loop_roll")
 VOCAL_ENTRY_MAX_BAR = 32  # a first vocal later than this is a long intro: use the usual entry
@@ -264,15 +269,16 @@ def _fam_in(t: Track, *families: str) -> bool:
     return genres.family(t) in families
 
 
-def target_energy(current: Track | None, phase: str, recent_energies: list[float] | None = None) -> float:
+def target_energy(current: Track | None, phase: str, recent_energies: list[float] | None = None, cadence: int = 3) -> float:
     base = PHASE_ENERGY.get(phase, 0.6)
     if current is None:
         return base
     cur = current.get("energy") or 0.5
     step = {"warm-up": 0.02, "build": 0.07, "peak": 0.03, "cool-down": -0.07}.get(phase, 0.0)
     target = 0.5 * base + 0.5 * (cur + step)
-    # Rollercoaster wave: after 3+ consecutive high-energy peak tracks (>= 0.76), insert a breather dip.
-    if phase == "peak" and recent_energies and len(recent_energies) >= 3 and all(e >= 0.76 for e in recent_energies[-3:]):
+    # Rollercoaster wave: after N consecutive high-energy peak tracks (>= 0.76), insert a breather dip.
+    win = max(2, min(5, int(round(cadence))))
+    if phase == "peak" and recent_energies and len(recent_energies) >= win and all(e >= 0.76 for e in recent_energies[-win:]):
         target = max(0.50, target - 0.14)
     return target
 
@@ -533,7 +539,7 @@ def resolve_mix_style(a: Track, b: Track | None = None, phase: str = "build", mi
     dur = float(a.get("duration") or 180.0)
     en = float(a.get("energy") or 0.5)
     genre = (a.get("genre") or "").lower()
-    if b is not None and (key_distance(a, b) > 2 or abs(bpm_ratio(a["bpm"], b["bpm"]) - 1) > BRIDGE_LIMIT):
+    if b is not None and abs(bpm_ratio(a["bpm"], b["bpm"]) - 1) > BRIDGE_LIMIT:
         return "quick"
     prof = genres.profile(a)
     quick_genre = bool(prof and (prof.kind in ("song", "bass") or prof.family == "gqom")) or any(
@@ -607,8 +613,10 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
         routines.append("smart_fade")  # smooth 16-bar studio fade for warm-up/cool-down or energy step-downs
     if synced_ok and kd <= 2 and delta > 0.05:
         routines.append("tease")  # tease the new drop over the outgoing hook, then switch
-    if synced_ok and (kd > 2 or mix_style == "quick" or _hip(b)):
-        routines.append("chop")  # trading bars never overlaps, so clashing keys are fine
+    if synced_ok and kd > 2:
+        routines.append("drum_bridge")  # blend the drums, swap the melodies one at a time: no clash, no gap
+    if synced_ok and _hip(a) and _hip(b):
+        routines.append("chop")  # trading bars is hip hop craft; elsewhere it sounds like the next track was thrown in
     if synced_ok and kd <= 1 and (phase == "peak" or (b.get("energy") or 0.5) >= 0.72):
         routines.append("double_drop")  # layer both drops with swapped lows for massive peak energy
     if synced_ok and kd <= 2 and groove:
@@ -634,7 +642,13 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
         routines.append("rewind")
         sig_routines = [s for s in sig_allowed if s in routines or s in (pa.signature[:2] if pa else ())]
         merged = sig_routines + [s for s in routines if s not in sig_routines]
-        return _finish(merged + [s for s in base if s not in merged])
+        ordered = merged + [s for s in base if s not in merged]
+        if not (_hip(a) or _hip(b)):
+            # Turnt still means mixed: fire blends (double drop, log drum swap, tease) lead, tricks come last,
+            # unless cutting is the genre's own craft (dancehall, jersey club, phonk keep their signature cuts).
+            keep = set(sig_allowed)
+            ordered = [s for s in ordered if s not in THROWN or s in keep] + [s for s in ordered if s in THROWN and s not in keep]
+        return _finish(ordered)
     # creative: same-genre signature craft leads, then context-matched routines, then classic moves
     extra = [s for s in ("stem_mashup", "log_drum_swap", "word_play", "double_drop", "tease", "chop")
              if s not in routines and synced_ok and (s not in ("tease", "log_drum_swap", "double_drop", "stem_mashup") or kd <= 2)]
@@ -654,6 +668,14 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
     else:
         out_opts = routines + [s for s in base if s not in routines]
     return _finish(out_opts + [s for s in extra if s not in out_opts])
+
+
+def cuts_fit(a: Track, b: Track) -> bool:
+    """Genres where cutting is the craft (hip hop, dancehall, jersey club, phonk...), so throw-ins are fair."""
+    if _hip(a) or _hip(b):
+        return True
+    pa = genres.profile(a)
+    return bool(pa and pa.signature and pa.signature[0] in THROWN and genres.family(a) == genres.family(b))
 
 
 def _hip(t: Track) -> bool:
@@ -709,6 +731,12 @@ def genre_shape(base: list[str], a: Track, b: Track, kd: int, gap: float, routin
 def _base_options(a: Track, b: Track, phase: str, mix_style: str) -> list[str]:
     delta = (b.get("energy") or 0.5) - (a.get("energy") or 0.5)
     bpm_gap = abs(bpm_ratio(a["bpm"], b["bpm"]) - 1)
+    if key_distance(a, b) > 2 and bpm_gap <= BRIDGE_LIMIT:
+        if delta > 0.25:
+            return ["drum_bridge", "echo_out", "loop_roll", "wash_out"]
+        if delta < -0.1:
+            return ["drum_bridge", "wash_out", "echo_out", "quick_cut"]
+        return ["drum_bridge", "echo_out", "wash_out", "loop_roll"]
     if key_distance(a, b) > 2 or bpm_gap > BRIDGE_LIMIT:
         if delta > 0.1:
             return ["loop_roll", "quick_cut", "brake"]
@@ -746,6 +774,7 @@ def pick_style(
     learned: dict[str, float] | None = None,
     rng: Any = None,
     explore: float = 0.12,
+    priors: dict[str, dict[str, float]] | None = None,
 ) -> str:
     """Best-suited style: musical fit first, then what the listener has rated up or down,
     skipping the last two moves so the set doesn't sound samey. Now and then (not in SMOOTH)
@@ -753,9 +782,10 @@ def pick_style(
     eff_mix = resolve_mix_style(a, b, phase, mix_style)
     eff_flair = resolve_flair(a, b, phase, flair)
     options = style_options(a, b, phase, eff_mix, eff_flair)
+    trained = (load_mix_priors() if priors is None else priors).get(mix_context(a, b, phase), {})
     scored = []
     for i, s in enumerate(options):
-        score = 1.0 - 0.15 * i + (learned or {}).get(s, 0.0)
+        score = 1.0 - 0.15 * i + (learned or {}).get(s, 0.0) + PRIOR_WEIGHT * trained.get(s, 0.0)
         if s in (recent or [])[-2:]:
             score -= 0.6
         scored.append((score, s))
@@ -763,6 +793,48 @@ def pick_style(
     if rng is not None and eff_flair != "smooth" and len(scored) > 1 and rng.random() < explore:
         return scored[rng.randrange(1, min(3, len(scored)))][1]
     return scored[0][1]
+
+
+# ---------------------------------------------------------------- trained mix craft
+
+PRIOR_WEIGHT = 0.6  # a strong trained preference moves a style about two places up or down the list
+_PRIORS_PATH = Path(__file__).with_name("mix_priors.json")
+_priors_cache: dict[str, dict[str, float]] | None = None
+
+
+def mix_context(a: Track, b: Track, phase: str) -> str:
+    """The situation a transition is in, as the mix craft trainer sees it."""
+    kd = key_distance(a, b)
+    gap = abs(bpm_ratio(a["bpm"], b["bpm"]) - 1)
+    va, vb = _vocal_mean(a) > 0.35, _vocal_mean(b) > 0.35
+    delta = (b.get("energy") or 0.5) - (a.get("energy") or 0.5)
+    prof = genres.profile(a)
+    return "|".join((
+        "match" if kd <= 1 else "near" if kd == 2 else "clash",
+        "lock" if gap <= 0.03 else "bridge" if gap <= BRIDGE_LIMIT else "far",
+        "dual" if va and vb else "one" if va or vb else "none",
+        "up" if delta > 0.12 else "down" if delta < -0.12 else "flat",
+        "hip" if _hip(a) or _hip(b) else "cut" if cuts_fit(a, b) else (prof.kind if prof else "club"),
+        phase,
+    ))
+
+
+def load_mix_priors() -> dict[str, dict[str, float]]:
+    """Per-context style preferences learned by brain/mixcraft.py self-play (empty if never trained)."""
+    global _priors_cache
+    if _priors_cache is None:
+        try:
+            _priors_cache = json.loads(_PRIORS_PATH.read_text(encoding="utf-8")).get("priors", {})
+        except (OSError, ValueError):
+            _priors_cache = {}
+    return _priors_cache
+
+
+def save_mix_priors(priors: dict[str, dict[str, float]]) -> None:
+    global _priors_cache
+    _PRIORS_PATH.write_text(json.dumps({"version": 1, "priors": priors}, sort_keys=True, separators=(",", ":")),
+                            encoding="utf-8")
+    _priors_cache = priors
 
 
 @dataclass
@@ -779,6 +851,7 @@ class TransitionPlan:
     loop: dict[str, float] | None = None  # {"start_s", "end_s", "bars"}: loop the outgoing to stretch its outro
     pre: dict[str, Any] | None = None  # routine on the outgoing before the transition (e.g. run it back)
     edit: dict[str, float] | None = None  # skip-the-dull-part jump inside the incoming track once it is live
+    mix_params: dict[str, float] | None = None  # evolved continuous audio parameters for Web Audio
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -794,6 +867,7 @@ class TransitionPlan:
             "loop": self.loop,
             "pre": self.pre,
             "edit": self.edit,
+            "mix_params": self.mix_params,
         }
 
 
@@ -973,6 +1047,7 @@ def plan_transition(
     flair: str = "smooth",
     rng: Any = None,
     phase: str = "build",
+    params: dict[str, float] | None = None,
 ) -> TransitionPlan:
     """Choose beat-aligned mix points. shift_vocals=None means decide from vocal density here.
     start_s is where the outgoing track started playing (for the club/quick play-time window)."""
@@ -996,10 +1071,11 @@ def plan_transition(
     # Percussive styles (gqom, hip hop, stripped techno) hide a 3-step key gap; melodic ones never do.
     clash_kd = 3 if genres.pair_harmonic(a, b) <= 0.35 else 2
     if kd > clash_kd and style in LOOPABLE:
-        # Long overlaps between clashing keys sound out of tune: switch to a short, energetic change.
+        # Long overlaps between clashing keys sound out of tune. Within tempo range, blend the drums and
+        # swap the melodies one at a time instead; only a tempo gap too wide to sync falls back to a cut.
         delta = (b.get("energy") or 0.5) - (a.get("energy") or 0.5)
-        style = "loop_roll" if delta > 0.05 else "quick_cut"
-        notes.append(f"keys {a.get('camelot')} and {b.get('camelot')} clash ({kd} steps): {style} instead of a blend")
+        style = "drum_bridge" if gap <= BRIDGE_LIMIT else ("loop_roll" if delta > 0.05 else "quick_cut")
+        notes.append(f"keys {a.get('camelot')} and {b.get('camelot')} clash ({kd} steps): {style} instead of a full blend")
     bars = TRANSITION_BARS[style]
     if style == "long_blend":
         g_bars = genres.blend_bars(a, b, bars)
@@ -1008,6 +1084,14 @@ def plan_transition(
         if g_bars != bars:
             notes.append(f"{genres.family(a) or 'track'} -> {genres.family(b) or 'track'}: {g_bars}-bar blend")
             bars = g_bars
+    if params and style in LOOPABLE:
+        scale = max(0.75, min(1.50, float(params.get("bar_scale", 1.0))))
+        if abs(scale - 1.0) >= 0.04:
+            scaled = bars * scale
+            valid_bars = (4, 8, 16, 32, 64)
+            max_headroom = max(4, min(64, len(dbs_a) // 2)) if dbs_a else 64
+            candidates_b = [v for v in valid_bars if v <= max_headroom] or [4]
+            bars = min(candidates_b, key=lambda v: abs(v - scaled))
     if (gap > SYNC_LIMIT and gap <= BRIDGE_LIMIT) or (style == "smart_transition" and 0.02 < gap <= BRIDGE_LIMIT):
         rate = ratio ** 0.5
         ramp_bars = min(RAMP_BARS, bars)
@@ -1118,6 +1202,14 @@ def plan_transition(
     if edit:
         notes.append(f"edit: skip bars {edit['from_bar']}-{edit['to_bar']} of the incoming (the quiet stretch)")
 
+    mix_params = None
+    if params:
+        mix_params = {
+            "bass_swap_ratio": round(max(0.35, min(0.65, float(params.get("bass_swap_ratio", 0.50)))), 4),
+            "vocal_carve_db": round(max(-12.0, min(-3.0, float(params.get("vocal_carve_db", -6.0)))), 2),
+            "echo_feedback": round(max(0.30, min(0.65, float(params.get("echo_feedback", 0.45)))), 4),
+        }
+
     return TransitionPlan(
         style=style,
         bars=bars,
@@ -1131,6 +1223,7 @@ def plan_transition(
         loop=loop,
         pre=pre,
         edit=edit,
+        mix_params=mix_params,
     )
 
 
