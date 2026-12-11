@@ -107,7 +107,8 @@ def test_transition_vocal_noul_shifts(tmp_path):
     with c:
         t = c.post("/brain/transition", json={"from_id": 1, "to_id": 2}).json()
         assert t["source"] == "jev"
-        assert t["style"] in ("long_blend", "filter_fade", "wash_out", "tease", "chop", "quick_cut")
+        assert t["style"] in ("long_blend", "filter_fade", "wash_out", "tease", "chop", "quick_cut", "double_drop",
+                              "drum_bridge", "smart_transition", "log_drum_swap", "smart_fade", "echo_out")
         kinds = [d["kind"] for d in c.get("/decisions").json()]
         assert "vocal_check" in kinds
 

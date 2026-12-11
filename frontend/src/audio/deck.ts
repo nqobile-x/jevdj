@@ -73,6 +73,7 @@ export class Deck {
   readonly lp: BiquadFilterNode;
   // transition automation chain
   readonly autoLow: BiquadFilterNode;
+  readonly autoMid: BiquadFilterNode; // transition-only mid lane: lets a mix swap melodies without touching the user's EQ
   readonly autoHigh: BiquadFilterNode;
   readonly autoHP: BiquadFilterNode;
   readonly dry: GainNode;
@@ -105,6 +106,7 @@ export class Deck {
     this.hp = new BiquadFilterNode(ctx, { type: "highpass", frequency: 10, Q: 0.9 });
     this.lp = new BiquadFilterNode(ctx, { type: "lowpass", frequency: 22000, Q: 0.9 });
     this.autoLow = new BiquadFilterNode(ctx, { type: "lowshelf", frequency: 220 });
+    this.autoMid = new BiquadFilterNode(ctx, { type: "peaking", frequency: 900, Q: 0.6 });
     this.autoHigh = new BiquadFilterNode(ctx, { type: "highshelf", frequency: 3500 });
     this.autoHP = new BiquadFilterNode(ctx, { type: "highpass", frequency: 10, Q: 1.2 });
     this.dry = new GainNode(ctx, { gain: 1 });
@@ -119,7 +121,7 @@ export class Deck {
     this.srcGain.connect(this.trim);
     this.srcGain.connect(this.tap);
     this.trim.connect(this.eqLow).connect(this.eqMid).connect(this.eqHigh).connect(this.hp).connect(this.lp)
-      .connect(this.autoLow).connect(this.autoHigh).connect(this.autoHP);
+      .connect(this.autoLow).connect(this.autoMid).connect(this.autoHigh).connect(this.autoHP);
     this.autoHP.connect(this.dry).connect(this.mix);
     this.autoHP.connect(this.echoSend).connect(this.echoDelay);
     this.echoDelay.connect(this.echoFeedback).connect(this.echoDelay);
@@ -984,7 +986,7 @@ export class Deck {
   }
 
   resetAutomation(at = this.engine.now): void {
-    for (const p of [this.autoLow.gain, this.autoHigh.gain]) {
+    for (const p of [this.autoLow.gain, this.autoMid.gain, this.autoHigh.gain]) {
       p.cancelScheduledValues(at);
       p.setValueAtTime(0, at);
     }

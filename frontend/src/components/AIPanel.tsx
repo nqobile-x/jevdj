@@ -2,7 +2,7 @@ import type { AutoState } from "../audio/autodj";
 import type { Soundboard } from "../audio/soundboard";
 import { useEffect, useState } from "react";
 import { api, type CommandResult } from "../api";
-import type { BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, GenreMasteryReport, LearnedStyle, NextChoiceCard, QueueTuner, RadioStatus, SamplerBankItem, TasteDNA } from "../types";
+import type { BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, GenreMasteryReport, LearnedStyle, MixCraftReport, NextChoiceCard, QueueTuner, RadioStatus, SamplerBankItem, TasteDNA } from "../types";
 import { AskDJ } from "./AskDJ";
 import { SetList } from "./SetList";
 
@@ -17,7 +17,7 @@ const STYLE_LABEL: Record<string, string> = {
   wash_out: "WASH OUT", brake: "BRAKE", loop_roll: "LOOP ROLL", chop: "CHOP", tease: "TEASE", rewind: "REWIND",
   log_drum_swap: "LOG DRUM SWAP", word_play: "WORD PLAY", double_drop: "DOUBLE DROP", siren_spin: "SIREN SPIN",
   stem_mashup: "STEM MASHUP", smart_fade: "SMART FADE", smart_transition: "SMART TRANSITION",
-  breakdown_bridge: "BRK BRIDGE", loop_out: "LOOP OUT",
+  breakdown_bridge: "BRK BRIDGE", loop_out: "LOOP OUT", drum_bridge: "DRUM BRIDGE",
 };
 
 const KIND_LABEL: Record<string, string> = {
@@ -90,6 +90,8 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
   const [evolution, setEvolution] = useState<EvolutionStatus | null>(null);
   const [mastery, setMastery] = useState<GenreMasteryReport | null>(null);
   const [trainingAll, setTrainingAll] = useState(false);
+  const [craft, setCraft] = useState<MixCraftReport | null>(null);
+  const [trainingMix, setTrainingMix] = useState(false);
   const [armReset, setArmReset] = useState(false);
 
   const refreshStyles = () =>
@@ -102,6 +104,7 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
       if (!live && !gone) setEvolution(evo);
     }).catch(() => undefined);
     void api.brainMastery().then(setMastery).catch(() => undefined);
+    void api.mixCraft().then(setCraft).catch(() => undefined);
     const onEvo = (ev: Event) => {
       live = true;
       const next = (ev as CustomEvent<EvolutionStatus>).detail;
@@ -176,6 +179,15 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
       soundboard.applyLearned(r.sampler, r.bank);
     } finally {
       setTrainingSampler(false);
+    }
+  };
+
+  const runTrainMixing = async () => {
+    setTrainingMix(true);
+    try {
+      setCraft(await api.trainMixing());
+    } finally {
+      setTrainingMix(false);
     }
   };
 
@@ -270,6 +282,25 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
           </div>
         </div>
       )}
+      {craft && (
+        <div className="mastery-card">
+          <div className="mastery-head">
+            <span className="lbl">SMOOTH MIX CRAFT</span>
+            <span className="mono small ok" title="Share of mixes that blend for a phrase or more (cuts only where the genre cuts), and the critic score from -1 to +1">
+              {craft.smooth_pct}% SMOOTH · CRITIC {craft.score >= 0 ? "+" : ""}{craft.score.toFixed(2)} · {craft.contexts} SITUATIONS
+              {craft.before ? ` · WAS ${craft.before.smooth_pct}%` : ""}
+            </span>
+            <button
+              className="btn tiny go"
+              disabled={trainingMix}
+              onClick={() => void runTrainMixing()}
+              title="Self-play: practise 12,000 transitions, grade each like a DJ would, and learn the smoothest move for every situation (about 2 minutes)"
+            >
+              {trainingMix ? "PRACTISING..." : "TRAIN SMOOTH MIXING"}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="dim small">Preferences and crate training guide NQ DJ's choice. Musical safety rules (keys, tempo) always win.</div>
     </div>
   );
@@ -298,13 +329,27 @@ function SelfImprovement({ evo, armed, onReset }: { evo: EvolutionStatus; armed:
         <span className="mono small">{evo.window.scored}/{evo.window.size} MIXES TO NEXT SELF-CHECK</span>
       </div>
       {last && <div className="dim small">Last check: {last.note}</div>}
-      {genreRows.length > 0 && genreRows.map(([fam, g]) => (
-        <div key={fam} className="learned-row">
-          <span>{fam.toUpperCase()}</span>
-          <span className="mono dim">{g.mixes} mixes · best {STYLE_LABEL[g.best_move] ?? g.best_move}</span>
-          <span className="bias"><i style={{ left: `${50 + g.bonus * 100}%` }} /></span>
+      {evo.ears && evo.ears.checks > 0 && (
+        <div className="dim small mono">
+          EARS: {evo.ears.checks} checks
+          {evo.ears.avg_score !== null && ` · ${evo.ears.avg_score}/10`}
+          {evo.ears.avg_beat_error_ms !== null && ` · ${evo.ears.avg_beat_error_ms}ms`}
+          {evo.ears.last_adjustment && ` · ${evo.ears.last_adjustment}`}
         </div>
-      ))}
+      )}
+      {genreRows.length > 0 && genreRows.map(([fam, g]) => {
+        const gp = evo.params?.[fam];
+        return (
+          <div key={fam} className="learned-row">
+            <span>{fam.toUpperCase()}</span>
+            <span className="mono dim">
+              {g.mixes} mixes · best {STYLE_LABEL[g.best_move] ?? g.best_move}
+              {gp ? ` · x${gp.bar_scale.toFixed(2)} · swap ${Math.round(gp.bass_swap_ratio * 100)}%` : ""}
+            </span>
+            <span className="bias"><i style={{ left: `${50 + g.bonus * 100}%` }} /></span>
+          </div>
+        );
+      })}
     </section>
   );
 }

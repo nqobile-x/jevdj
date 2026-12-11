@@ -17,11 +17,12 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -110,14 +111,21 @@ class AlternativesBody(BaseModel):
     limit: int = Field(default=2, ge=1, le=4)
 
 
+_Note = Annotated[str, Field(max_length=200)]
+
+
 class PrelistenLogBody(BaseModel):
-    score: float
-    style: str
-    issues: list[str] = Field(default_factory=list)
-    fixes: list[str] = Field(default_factory=list)
-    beat_error_ms: float | None = None
-    switched_from: str | None = None
-    render_ms: int | None = None
+    # Bounded: this feeds the self-tuning loop, so a NaN or a wild value must never reach the averages.
+    score: float = Field(ge=0, le=10)
+    style: str = Field(max_length=40)
+    issues: list[_Note] = Field(default_factory=list, max_length=20)
+    fixes: list[_Note] = Field(default_factory=list, max_length=20)
+    beat_error_ms: float | None = Field(default=None, ge=-5000, le=5000)
+    switched_from: str | None = Field(default=None, max_length=40)
+    render_ms: int | None = Field(default=None, ge=0, le=600_000)
+    from_id: int | None = Field(default=None, ge=1)
+    to_id: int | None = Field(default=None, ge=1)
+    key_consonance: float | None = Field(default=None, ge=-1, le=1)
 
 
 class SoundboardLogBody(BaseModel):
@@ -411,6 +419,12 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         db.close()  # waits for any query in flight, then refuses new ones
 
     app = FastAPI(title="NQ DJ", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def _bad_request(_req: Request, exc: RequestValidationError) -> JSONResponse:
+        # Never echo the rejected input back: a NaN or a huge payload would break or bloat the reply.
+        detail = [{"loc": e.get("loc"), "msg": e.get("msg"), "type": e.get("type")} for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": detail})
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -2329,24 +2343,26 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             }
         recent = [h["transition"] for h in db.history(set_id) if h.get("transition")][-3:]
         learned, explore = evolve.learned_for(db, b)
+        params = evolve.params_for(db, b)
         return await brain.choose_transition(a, b, state.phase, set_id, body.start_s, state.mix_style, recent,
-                                             state.flair, learned, rng, explore=explore)
+                                             state.flair, learned, rng, explore=explore, params=params)
 
     @app.post("/brain/alternatives")
     def brain_alternatives(body: AlternativesBody) -> list[dict[str, Any]]:
         """Other ways to do this mix (used when the pre-listen doesn't like the plan)."""
         a, b = get_or_404(body.from_id), get_or_404(body.to_id)
+        params = evolve.params_for(db, b)
         options = [s for s in rules.style_options(a, b, state.phase, state.mix_style, state.flair) if s not in body.exclude]
         plans = []
         for style in options[: body.limit]:
             p = rules.plan_transition(a, b, style, start_s=body.start_s, mix_style=state.mix_style, flair=state.flair,
-                                      phase=state.phase)
+                                      phase=state.phase, params=params)
             plans.append({**p.to_dict(), "source": "rules", "confidence": None, "fallback": "pre-listen alternative"})
         return plans
 
     @app.post("/brain/prelisten")
     def brain_prelisten(body: PrelistenLogBody) -> dict[str, Any]:
-        """Log what NQ DJ heard when it pre-listened to the next mix."""
+        """Log what NQ DJ heard when it pre-listened to the next mix and close the EARS RSI loop."""
         parts = []
         if body.switched_from:
             parts.append(f"switched from {body.switched_from}")
@@ -2356,9 +2372,30 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             "set_id": state.set_id, "kind": "prelisten", "source": "rules", "question": "pre-listen the next mix",
             "answer": f"{body.style} scored {body.score:.1f}/10", "confidence": round(body.score / 10, 3),
             "reason": "; ".join(parts) or "clean",
-            "extra": {"beat_error_ms": body.beat_error_ms, "render_ms": body.render_ms},
+            "extra": {"beat_error_ms": body.beat_error_ms, "render_ms": body.render_ms, "key_consonance": body.key_consonance},
         })
-        return {"decision_id": saved["id"]}
+        ref_tid = body.to_id or body.from_id or (db.last_play(state.set_id) or {}).get("track_id")
+        ref_track = db.get_track(ref_tid, full=False) if ref_tid else None
+        fam = genres.family(ref_track) if ref_track else None
+        try:
+            ears_res = evolve.learn_from_ears(
+                db,
+                fam,
+                body.style,
+                body.score,
+                issues=body.issues,
+                beat_error_ms=body.beat_error_ms,
+                switched_from=body.switched_from,
+                key_consonance=body.key_consonance,
+                track_id=ref_tid,
+                set_id=state.set_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - the pre-listen log must land even if self-tuning fails
+            log.warning("EARS learning failed: %s", exc)
+            return {"decision_id": saved["id"], "ears_learning": None}
+        run_self_check(state.set_id)
+        bus.publish({"type": "evolution", **evolve.status(db)})
+        return {"decision_id": saved["id"], "ears_learning": ears_res}
 
     @app.post("/brain/soundboard")
     def brain_soundboard(body: SoundboardLogBody) -> dict[str, Any]:
@@ -2393,6 +2430,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             note = f"listener: {note}"  # a rating the listener gave is never mistaken for self-learning
         fid = db.add_feedback(state.set_id, body.kind, body.value, body.style, body.track_id, note)
         if body.kind == "transition":
+            target_tid = body.track_id or (db.last_play(state.set_id) or {}).get("track_id")
+            target_t = db.get_track(target_tid, full=False) if target_tid else None
+            fam = genres.family(target_t) if target_t else None
+            evolve.evolve_params(db, fam, body.value, body.style)
             run_self_check(state.set_id)
         log_decision({"set_id": state.set_id, "kind": "feedback", "source": "user", "question": body.kind,
                       "answer": ("fire" if body.value > 0 else "nah") + (f" on {body.style}" if body.style else ""),
@@ -2421,6 +2462,36 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if not mastery_cache.get("report"):
             mastery_cache["report"] = trainer.evaluate_all_genres(db)
         return mastery_cache["report"]
+
+    craft_cache: dict[str, Any] = {}
+
+    @app.get("/brain/mix-craft")
+    def brain_mix_craft() -> dict[str, Any]:
+        """How smoothly NQ DJ mixes right now, graded by the mix craft critic on simulated pairs."""
+        from app.brain import mixcraft
+
+        if not craft_cache.get("report"):
+            craft_cache["report"] = {**mixcraft.evaluate(n=600), "contexts": len(rules.load_mix_priors())}
+        return craft_cache["report"]
+
+    @app.post("/brain/train-mixing")
+    def brain_train_mixing() -> dict[str, Any]:
+        """Self-play mix craft training: practise thousands of transitions and learn the smoothest moves."""
+        from app.brain import mixcraft
+
+        ensure_set()
+        out = mixcraft.train(transitions=12000, rounds=3, log=lambda m: log.info("mix craft %s", m))
+        report = {**out["after"], "before": out["before"], "contexts": out["contexts"], "transitions": out["transitions"]}
+        report.pop("round", None)
+        report.pop("practised", None)
+        craft_cache["report"] = report
+        log_decision({
+            "set_id": state.set_id, "kind": "training", "source": "rules",
+            "question": "smooth mix craft self-play",
+            "answer": f"{report['smooth_pct']}% smooth, critic {report['score']:+.2f} over {out['contexts']} situations",
+            "reason": f"practised {out['transitions']} transitions; was {out['before']['smooth_pct']}% smooth",
+        })
+        return report
 
     @app.post("/brain/train-all-genres")
     def brain_train_all_genres() -> dict[str, Any]:
@@ -2608,6 +2679,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if db.skipped_since(set_id, prev["track_id"], prev["started_at"]):
             return
         db.add_feedback(set_id, "transition", 0.2, prev["transition"], prev["track_id"], "auto: played through")
+        prev_t = db.get_track(prev["track_id"], full=False)
+        evolve.evolve_params(db, genres.family(prev_t) if prev_t else None, 0.2, prev["transition"])
         run_self_check(set_id)
 
     def run_self_check(set_id: int | None) -> None:
@@ -2622,6 +2695,21 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     @app.get("/brain/evolution")
     def brain_evolution() -> dict[str, Any]:
         return evolve.status(db)
+
+    @app.get("/brain/params")
+    def brain_params() -> dict[str, Any]:
+        return {
+            "defaults": evolve.DEFAULT_PARAMS,
+            "bounds": evolve.PARAM_BOUNDS,
+            "genres": evolve.all_evolved_params(db),
+        }
+
+    @app.post("/brain/params/reset")
+    def brain_params_reset() -> dict[str, Any]:
+        evolve.reset_params(db)
+        st = evolve.status(db)
+        bus.publish({"type": "evolution", **st})
+        return {"ok": True, "genres": st["params"]}
 
     @app.post("/brain/evolution/reset")
     def brain_evolution_reset() -> dict[str, Any]:

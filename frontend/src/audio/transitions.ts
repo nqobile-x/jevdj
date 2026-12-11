@@ -4,7 +4,7 @@
  * placed on T0 + k bars, so the incoming downbeat lands on an outgoing downbeat.
  */
 
-import type { TransitionPlan, TransitionStyle } from "../types";
+import type { MixParams, TransitionPlan, TransitionStyle } from "../types";
 import { KILL_DB, type Deck } from "./deck";
 import type { Engine } from "./engine";
 
@@ -12,8 +12,10 @@ export const STYLE_BARS: Record<TransitionStyle, number> = {
   long_blend: 32, quick_cut: 4, filter_fade: 16, echo_out: 8, wash_out: 8, brake: 2, loop_roll: 4,
   chop: 8, tease: 8, rewind: 2,
   log_drum_swap: 16, word_play: 8, double_drop: 16, siren_spin: 2, stem_mashup: 16, smart_fade: 16,
-  smart_transition: 16, breakdown_bridge: 16, loop_out: 8,
+  smart_transition: 16, breakdown_bridge: 16, loop_out: 8, drum_bridge: 16,
 };
+
+const MID_CUT = -24; // peaking cut deep enough to take chords and vocals out, drums stay
 
 export interface ScheduledTransition {
   style: TransitionStyle;
@@ -73,29 +75,33 @@ export function scheduleTransition(
   mixOutPos: number,
   mixInPos: number,
   t0Override?: number,
+  mixParams?: MixParams | null,
 ): ScheduledTransition {
   const t0 = t0Override ?? out.timeAt(mixOutPos);
   const bar = out.barLength();
   const inStart = t0 + incomingOffsetBars(style, bars) * bar;
   const end = t0 + bars * bar;
+  const swapRatio = Math.max(0.35, Math.min(0.65, mixParams?.bass_swap_ratio ?? 0.5));
+  const carveDb = Math.max(-12, Math.min(-3, mixParams?.vocal_carve_db ?? -6));
+  const echoFb = Math.max(0.3, Math.min(0.65, mixParams?.echo_feedback ?? 0.45));
 
   inc.setRate(syncRate(out, inc));
   inc.resetAutomation();
   out.resetAutomation(t0); // from the mix point on: keeps pre-routines (run it back) intact
 
-  const o = { low: out.autoLow.gain, high: out.autoHigh.gain, hp: out.autoHP.frequency, mix: out.mix.gain,
+  const o = { low: out.autoLow.gain, mid: out.autoMid.gain, high: out.autoHigh.gain, hp: out.autoHP.frequency, mix: out.mix.gain,
     dry: out.dry.gain, send: out.echoSend.gain, fb: out.echoFeedback.gain, rev: out.reverbSend.gain };
-  const i = { low: inc.autoLow.gain, high: inc.autoHigh.gain, mix: inc.mix.gain };
+  const i = { low: inc.autoLow.gain, mid: inc.autoMid.gain, high: inc.autoHigh.gain, mix: inc.mix.gain };
   const at = (b: number) => t0 + b * bar;
 
   switch (style) {
     case "long_blend": {
-      // Incoming fades in with no bass; bass swap at the halfway phrase; outgoing fades out after.
-      const half = bars / 2;
+      // Incoming fades in with no bass; bass swap at the evolved phrase bar; outgoing fades out after.
+      const half = Math.max(2, Math.min(bars - 2, Math.round(bars * swapRatio)));
       i.mix.setValueAtTime(0, at(0));
       i.mix.linearRampToValueAtTime(1, at(half));
       i.low.setValueAtTime(KILL_DB, at(0));
-      i.high.setValueAtTime(-6, at(0));
+      i.high.setValueAtTime(carveDb, at(0));
       i.high.linearRampToValueAtTime(0, at(half));
       // Bass swap over one beat, exactly on the halfway downbeat.
       o.low.setValueAtTime(0, at(half) - bar / 4);
@@ -221,12 +227,12 @@ export function scheduleTransition(
       out.echoDelay.delayTime.setValueAtTime(bar / 4, at(0));
       o.send.setValueAtTime(0, at(0));
       o.send.linearRampToValueAtTime(0.9, at(1));
-      o.fb.setValueAtTime(0.55, at(0));
+      o.fb.setValueAtTime(Math.min(0.65, echoFb + 0.08), at(0));
       o.dry.setValueAtTime(1, at(1) - 0.01);
       o.dry.linearRampToValueAtTime(0, at(1));
       o.send.setValueAtTime(0.9, at(1));
       o.send.linearRampToValueAtTime(0, at(1) + 0.02);
-      o.fb.setValueAtTime(0.55, at(2));
+      o.fb.setValueAtTime(Math.min(0.65, echoFb + 0.08), at(2));
       o.fb.linearRampToValueAtTime(0, at(bars));
       o.mix.setValueAtTime(1, at(bars) - bar);
       o.mix.linearRampToValueAtTime(0, at(bars));
@@ -234,8 +240,8 @@ export function scheduleTransition(
       break;
     }
     case "log_drum_swap": {
-      // Amapiano / 3-Step signature: 8-bar percussion intro with bass killed, 2-bar high-pass tension fake-out, then slam the log drum at bar 8.
-      const swap = Math.floor(bars / 2);
+      // Amapiano / 3-Step signature: 8-bar percussion intro with bass killed, 2-bar high-pass tension fake-out, then slam the log drum at `swap`.
+      const swap = Math.max(3, Math.min(bars - 2, Math.round(bars * swapRatio)));
       i.mix.setValueAtTime(0, at(0));
       i.mix.linearRampToValueAtTime(0.95, at(swap - 2));
       i.low.setValueAtTime(KILL_DB, at(0));
@@ -379,7 +385,7 @@ export function scheduleTransition(
       o.send.setValueAtTime(0, at(half));
       o.send.linearRampToValueAtTime(0.68, tailPeak);
       o.send.linearRampToValueAtTime(0, at(bars));
-      o.fb.setValueAtTime(0.48, at(half));
+      o.fb.setValueAtTime(echoFb, at(half));
       o.fb.linearRampToValueAtTime(0, at(bars));
       o.rev.setValueAtTime(0, at(half));
       o.rev.linearRampToValueAtTime(0.55, tailPeak);
@@ -394,7 +400,7 @@ export function scheduleTransition(
     }
 
     case "smart_transition": {
-      const half = Math.max(6, bars / 2);
+      const half = Math.max(5, Math.min(bars - 3, Math.round(bars * swapRatio)));
       const outVox = out.vocalDensityNow() >= 0.48;
       const inBars = inc.track?.vocal_bars;
       const inBarIdx = inBars?.length
@@ -415,7 +421,7 @@ export function scheduleTransition(
       o.hp.setValueAtTime(10, at(4));
       o.hp.exponentialRampToValueAtTime(340, at(half));
       o.high.setValueAtTime(0, at(4));
-      o.high.linearRampToValueAtTime(dualVox ? -7.5 : -6, at(half));
+      o.high.linearRampToValueAtTime(dualVox ? Math.min(carveDb, -7.5) : carveDb, at(half));
       o.mix.setValueAtTime(1, at(4));
       o.mix.linearRampToValueAtTime(dualVox ? 0.82 : 0.9, at(half));
 
@@ -436,7 +442,7 @@ export function scheduleTransition(
       o.send.setValueAtTime(0, at(half));
       o.send.linearRampToValueAtTime(0.65, peak);
       o.send.linearRampToValueAtTime(0, at(bars));
-      o.fb.setValueAtTime(0.45, at(half));
+      o.fb.setValueAtTime(echoFb, at(half));
       o.fb.linearRampToValueAtTime(0, at(bars));
       o.rev.setValueAtTime(0, at(half));
       o.rev.linearRampToValueAtTime(0.5, peak);
@@ -444,6 +450,46 @@ export function scheduleTransition(
       o.hp.exponentialRampToValueAtTime(1850, at(bars));
       o.mix.setValueAtTime(dualVox ? 0.82 : 0.9, at(half));
       o.mix.linearRampToValueAtTime(0.5, at(half + (bars - half) * 0.5));
+      o.mix.linearRampToValueAtTime(0, at(bars));
+      break;
+    }
+
+    case "drum_bridge": {
+      // Key-safe blend for clashing keys: lock the grooves on drums only, swap the bass on the phrase,
+      // then hand the melody over one record at a time, so the two harmonies never play loud together.
+      const swap = Math.max(4, Math.round(bars / 2));
+      const open = Math.min(bars - 2, swap + 2);
+      // Bars 0..4: incoming drums ride in under the outgoing track (no bass, no chords or vocals).
+      i.mix.setValueAtTime(0, at(0));
+      i.mix.linearRampToValueAtTime(1, at(4));
+      i.low.setValueAtTime(KILL_DB, at(0));
+      i.mid.setValueAtTime(MID_CUT, at(0));
+      i.high.setValueAtTime(-3, at(0));
+      // Bars 2..swap: the outgoing melody steps back so the drums carry the blend.
+      o.mid.setValueAtTime(0, at(2));
+      o.mid.linearRampToValueAtTime(-9, at(swap));
+      // Bass swap, one beat, exactly on the phrase.
+      o.low.setValueAtTime(0, at(swap) - bar / 4);
+      o.low.linearRampToValueAtTime(KILL_DB, at(swap));
+      i.low.setValueAtTime(KILL_DB, at(swap) - bar / 4);
+      i.low.linearRampToValueAtTime(0, at(swap));
+      // swap..open: outgoing melody leaves completely, highs dim.
+      o.mid.linearRampToValueAtTime(MID_CUT, at(open));
+      o.high.setValueAtTime(0, at(swap));
+      o.high.linearRampToValueAtTime(-12, at(open));
+      // open..open+2: the incoming melody blooms in over a clean groove.
+      i.mid.setValueAtTime(MID_CUT, at(open));
+      i.mid.linearRampToValueAtTime(0, at(open + 2));
+      i.high.setValueAtTime(-3, at(open));
+      i.high.linearRampToValueAtTime(0, at(open + 2));
+      // Outgoing drums dissolve with a short 1/8 echo.
+      out.echoDelay.delayTime.setValueAtTime(Math.min(3.9, bar / 8), at(open));
+      o.send.setValueAtTime(0, at(open));
+      o.send.linearRampToValueAtTime(0.35, at(bars - 1));
+      o.send.linearRampToValueAtTime(0, at(bars));
+      o.fb.setValueAtTime(0.3, at(open));
+      o.fb.linearRampToValueAtTime(0, at(bars));
+      o.mix.setValueAtTime(1, at(open));
       o.mix.linearRampToValueAtTime(0, at(bars));
       break;
     }
@@ -548,5 +594,5 @@ export function runPlan(
   } else if (plan.loop && mixOut <= plan.loop.start_s + 0.01) {
     out.setLoop(plan.loop.start_s, plan.loop.end_s);
   }
-  return scheduleTransition(engine, out, inc, plan.style, plan.bars, mixOut, plan.mix_in_s, t0Override);
+  return scheduleTransition(engine, out, inc, plan.style, plan.bars, mixOut, plan.mix_in_s, t0Override, plan.mix_params);
 }

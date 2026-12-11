@@ -25,6 +25,11 @@ const FX_MODES: { id: VideoFxMode; label: string; tip: string }[] = [
   { id: "zoom", label: "ZOOM", tip: "Iris opens from the centre while the new video settles in" },
   { id: "split", label: "SPLIT", tip: "Both videos side by side through the blend" },
   { id: "glitch", label: "GLITCH", tip: "Bass-driven slice and shake glitch for spinbacks and brakes" },
+  { id: "blur", label: "BLUR", tip: "Focus pull: the old video melts out of focus as the new one sharpens in" },
+  { id: "push", label: "PUSH", tip: "The new video pushes the old one off the screen" },
+  { id: "spin", label: "SPIN", tip: "The new video spins and grows in from the centre" },
+  { id: "strobe", label: "STROBE", tip: "Flicks between both videos on every kick through the blend, then lands" },
+  { id: "blinds", label: "BLINDS", tip: "Venetian-blind bars open the new video in, in time with the mix" },
 ];
 
 const QUALITIES: { q: VideoQuality; label: string; tip: string }[] = [
@@ -43,11 +48,16 @@ const TITLE_MS = 8000;
 
 function fxForAudioStyle(style?: TransitionStyle | null): Fx {
   if (!style) return "fade";
-  if (style === "quick_cut" || style === "double_drop") return "flash";
+  if (style === "quick_cut") return "flash";
+  if (style === "double_drop" || style === "chop") return "strobe";
   if (style === "filter_fade" || style === "breakdown_bridge") return "zoom";
-  if (style === "chop" || style === "word_play" || style === "tease") return "split";
+  if (style === "word_play" || style === "stem_mashup") return "split";
+  if (style === "tease") return "push";
+  if (style === "loop_roll") return "spin";
   if (style === "brake" || style === "rewind" || style === "siren_spin") return "glitch";
-  if (style === "log_drum_swap" || style === "smart_transition") return "wipe";
+  if (style === "log_drum_swap") return "blinds";
+  if (style === "smart_transition") return "wipe";
+  if (style === "drum_bridge" || style === "echo_out" || style === "wash_out") return "blur";
   return "fade";
 }
 
@@ -194,6 +204,7 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
     let bassAvg = 0;
     let cutAt: number | null = null; // FLASH: when the cut fired
     let crossedAt: number | null = null;
+    let strobeShow = false; // STROBE: which video the last kick showed
     let lastDraw = 0;
     let bins = new Uint8Array(engine.analyser.frequencyBinCount);
 
@@ -304,6 +315,9 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
       let topClip = "none";
       let topTransform = `scale(${zoomBeat.toFixed(4)})`;
       let topFilter = "none";
+      let baseTransform = `scale(${zoomBeat.toFixed(4)})`;
+      let baseFilter = "none";
+      const sw = smooth(w);
       let edgePos: number | null = null;
 
       if (fx === "flash") {
@@ -341,6 +355,33 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
           }
           topFilter = `saturate(${(1 + bassSmooth * k).toFixed(2)}) hue-rotate(${(bassSmooth * 40 * k).toFixed(0)}deg)`;
         }
+      } else if (fx === "blur") {
+        topOpacity = sw;
+        topFilter = `blur(${((1 - sw) * 14 * k).toFixed(1)}px)`;
+        baseFilter = `blur(${(sw * 14 * k).toFixed(1)}px)`;
+      } else if (fx === "push") {
+        topOpacity = w > 0.01 ? 1 : 0;
+        const dir = top === "B" ? 1 : -1;
+        topTransform = `translateX(${(dir * (1 - sw) * 100).toFixed(2)}%) scale(${zoomBeat.toFixed(4)})`;
+        baseTransform = `translateX(${(-dir * sw * 100).toFixed(2)}%) scale(${zoomBeat.toFixed(4)})`;
+      } else if (fx === "spin") {
+        topOpacity = Math.min(1, sw * 1.6);
+        topTransform = `rotate(${((1 - sw) * -120 * k).toFixed(1)}deg) scale(${(0.25 + 0.75 * sw + bassSmooth * 0.04 * k).toFixed(4)})`;
+        baseTransform = `scale(${(zoomBeat + sw * 0.12).toFixed(4)})`;
+      } else if (fx === "strobe") {
+        if (!mid) strobeShow = w >= 0.5;
+        else if (kick) strobeShow = Math.random() < 0.35 + w * 0.6; // leans to the new video as the blend goes on
+        topOpacity = w >= 0.92 ? 1 : strobeShow ? 1 : 0;
+        if (mid && kick && flash.current) flash.current.style.opacity = String(0.18 * k);
+      } else if (fx === "blinds") {
+        topOpacity = w > 0.01 ? 1 : 0;
+        const n = 8, h = 100 / n, open = sw * h;
+        const pts: string[] = [];
+        for (let b = 0; b < n; b++) {
+          const y0 = (b * h).toFixed(2), y1 = (b * h + open).toFixed(2);
+          pts.push(`0% ${y0}%, 100% ${y0}%, 100% ${y1}%, 0% ${y1}%, 0% ${y0}%`);
+        }
+        topClip = w >= 0.99 ? "none" : `polygon(evenodd, ${pts.join(", ")})`;
       }
       // An incoming deck with no video shows the visualizer: fade the outgoing picture away instead.
       const baseOpacity = hasVid(top) ? 1 : 1 - smooth(w);
@@ -356,8 +397,8 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
         baseEl.style.zIndex = "1";
         baseEl.style.opacity = L.blackout ? "0" : baseOpacity.toFixed(3);
         baseEl.style.clipPath = "none";
-        baseEl.style.transform = `scale(${zoomBeat.toFixed(4)})`;
-        baseEl.style.filter = "none";
+        baseEl.style.transform = baseTransform;
+        baseEl.style.filter = baseFilter;
       }
       if (edge.current) {
         edge.current.style.opacity = edgePos !== null && !L.blackout ? "1" : "0";

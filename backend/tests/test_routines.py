@@ -19,10 +19,13 @@ def test_smooth_has_no_routines():
     assert not {"chop", "tease", "rewind"} & set(rules.style_options(a, b, "build", "club", "smooth"))
 
 
-def test_creative_teases_rising_energy_and_chops_clashes():
+def test_creative_teases_rising_energy_and_drum_bridges_clashes():
     a = track(1, 113, "8A", energy=0.5)
     assert rules.style_options(a, track(2, 113, "9A", energy=0.7), "build", "club", "creative")[0] == "tease"
-    assert rules.style_options(a, track(3, 113, "3B", energy=0.5), "build", "club", "creative")[0] == "chop"
+    assert rules.style_options(a, track(3, 113, "3B", energy=0.5), "build", "club", "creative")[0] == "drum_bridge"
+    # Chop stays hip hop craft: two hip hop records still trade bars.
+    h = track(4, 92, "8A", genre="hip hop")
+    assert "chop" in rules.style_options(h, track(5, 92, "3B", genre="hip hop"), "build", "club", "creative")
 
 
 def test_turnt_leads_with_routines_and_never_breaks_guards():

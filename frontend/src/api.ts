@@ -1,5 +1,5 @@
 import type {
-  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, GenreMasteryReport, Health, HistoryRow, LearnedStyle, MixStyle, MoodOption, MoodOptions, MoodStartResult, MoodStatus, NextChoiceCard, NextResponse, OnlineCollection, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TasteSuggestions, TrackDetail, TrackSummary, TransitionPlan, Vibe, VideoStatus, VoiceLine,
+  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, GenreMasteryReport, Health, MixCraftReport, HistoryRow, LearnedStyle, MixStyle, MoodOption, MoodOptions, MoodStartResult, MoodStatus, NextChoiceCard, NextResponse, OnlineCollection, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TasteSuggestions, TrackDetail, TrackSummary, TransitionPlan, Vibe, VideoStatus, VoiceLine,
 } from "./types";
 
 export const API = "/api";
@@ -192,7 +192,8 @@ export const api = {
   alternatives: (from_id: number, to_id: number, start_s: number | null, exclude: string[]) =>
     post<TransitionPlan[]>("/brain/alternatives", { from_id, to_id, start_s, exclude }),
   prelistenLog: (body: { score: number; style: string; issues: string[]; fixes: string[]; beat_error_ms: number | null;
-    switched_from?: string | null; render_ms?: number }) => post("/brain/prelisten", body),
+    switched_from?: string | null; render_ms?: number; from_id?: number | null; to_id?: number | null; key_consonance?: number | null }) =>
+    post("/brain/prelisten", body),
   soundboardLog: (
     pad: string,
     label: string,
@@ -242,6 +243,8 @@ export const api = {
   videoUrl: (id: number) => `${API}/video/${id}`,
   brainMastery: () => req<GenreMasteryReport>("/brain/mastery"),
   trainAllGenres: () => post<GenreMasteryReport>("/brain/train-all-genres"),
+  mixCraft: () => req<MixCraftReport>("/brain/mix-craft"),
+  trainMixing: () => post<MixCraftReport>("/brain/train-mixing"),
 };
 
 /** Reconnecting WebSocket for /events. */

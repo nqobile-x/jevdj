@@ -3,13 +3,13 @@ export type Phase = Exclude<Vibe, "auto">;
 export type TransitionStyle =
   | "long_blend" | "quick_cut" | "filter_fade" | "echo_out" | "wash_out" | "brake" | "loop_roll"
   | "chop" | "tease" | "rewind" | "log_drum_swap" | "word_play" | "double_drop" | "siren_spin" | "stem_mashup"
-  | "smart_fade" | "smart_transition" | "breakdown_bridge" | "loop_out";
+  | "smart_fade" | "smart_transition" | "breakdown_bridge" | "loop_out" | "drum_bridge";
 export type MixStyle = "auto" | "radio" | "club" | "quick" | "sample";
 export type Flair = "auto" | "smooth" | "creative" | "turnt";
 export type QueueTuner = "balanced" | "familiar" | "discovery" | "deep_cuts";
 export type DJPersona = "auto" | "mc" | "host" | "crate_digger" | "chill";
 export type BoothMode = "dj" | "video";
-export type VideoFxMode = "auto" | "fade" | "wipe" | "flash" | "zoom" | "split" | "glitch";
+export type VideoFxMode = "auto" | "fade" | "wipe" | "flash" | "zoom" | "split" | "glitch" | "blur" | "push" | "spin" | "strobe" | "blinds";
 export type DeckId = "A" | "B";
 
 export type TrackSource = "audius" | "youtube" | "tiktok";
@@ -63,6 +63,12 @@ export interface NextResponse {
   album_mode?: "purist" | "party";
 }
 
+export interface MixParams {
+  bass_swap_ratio: number;
+  vocal_carve_db: number;
+  echo_feedback: number;
+}
+
 export interface TransitionPlan {
   style: TransitionStyle;
   bars: number;
@@ -79,6 +85,7 @@ export interface TransitionPlan {
   loop?: { start_s: number; end_s: number; bars: number } | null;
   pre?: { type: "run_it_back"; bar: number; jump_to_s: number; bars: number } | null;
   edit?: { at_s: number; to_s: number; from_bar: number; to_bar: number } | null;
+  mix_params?: MixParams | null;
 }
 
 export interface EvolutionGeneration {
@@ -90,6 +97,14 @@ export interface EvolutionGeneration {
   note: string | null;
 }
 
+export interface EarsStats {
+  checks: number;
+  avg_score: number | null;
+  avg_beat_error_ms: number | null;
+  switches: number;
+  last_adjustment: string | null;
+}
+
 export interface EvolutionStatus {
   generation: number;
   rollbacks: number;
@@ -97,6 +112,8 @@ export interface EvolutionStatus {
   window: { scored: number; size: number };
   baseline: number | null;
   genres: Record<string, { mixes: number; best_move: string; bonus: number }>;
+  params?: Record<string, Record<string, number>>;
+  ears?: EarsStats | null;
   history: EvolutionGeneration[];
 }
 
@@ -396,6 +413,14 @@ export interface GenreMasteryItem {
   clash_safe: boolean;
   variety: number;
   best_move: string;
+}
+
+export interface MixCraftReport {
+  score: number; // mean critic score, about -1 (thrown in) to +1 (seamless)
+  smooth_pct: number;
+  contexts: number; // mixing situations with trained preferences
+  before?: { score: number; smooth_pct: number };
+  transitions?: number;
 }
 
 export interface GenreMasteryReport {
