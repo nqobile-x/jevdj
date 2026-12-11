@@ -97,6 +97,14 @@ export interface EvolutionGeneration {
   note: string | null;
 }
 
+export interface EarsStats {
+  checks: number;
+  avg_score: number | null;
+  avg_beat_error_ms: number | null;
+  switches: number;
+  last_adjustment: string | null;
+}
+
 export interface EvolutionStatus {
   generation: number;
   rollbacks: number;
@@ -105,6 +113,7 @@ export interface EvolutionStatus {
   baseline: number | null;
   genres: Record<string, { mixes: number; best_move: string; bonus: number }>;
   params?: Record<string, Record<string, number>>;
+  ears?: EarsStats | null;
   history: EvolutionGeneration[];
 }
 

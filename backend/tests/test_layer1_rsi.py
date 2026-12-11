@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.brain import evolve, rules
 from app.db import Database
 from tests.test_api import FakeJev, make_client
@@ -75,3 +77,109 @@ def test_layer1_rsi_api_endpoints(tmp_path):
 
         rst = c.post("/brain/params/reset")
         assert rst.status_code == 200 and rst.json()["genres"] == {}
+
+
+def test_layer2_ears_acoustic_feedback_and_rollback(tmp_path):
+    db = Database(tmp_path / "l2.db")
+    try:
+        sid = db.new_set("build")
+        # 1. Vocal clash + bass mud + beat drift -> deepens carve, moves bass swap earlier, tightens bars
+        res1 = evolve.learn_from_ears(
+            db,
+            family="amapiano",
+            style="long_blend",
+            score=4.5,
+            issues=["vocal clash on overlap", "bass mud in low end"],
+            beat_error_ms=34.0,
+            switched_from="filter_fade",
+            set_id=sid,
+        )
+        p1 = res1["params"]
+        assert p1["vocal_carve_db"] < evolve.DEFAULT_PARAMS["vocal_carve_db"]
+        assert p1["bass_swap_ratio"] < evolve.DEFAULT_PARAMS["bass_swap_ratio"]
+        assert p1["bar_scale"] < evolve.DEFAULT_PARAMS["bar_scale"]
+        assert res1["ears"]["checks"] == 1
+        assert res1["ears"]["switches"] == 1
+
+        # Verify switched_from logged a rollback-safe auto feedback signal
+        sigs = db.transition_signals()
+        assert any(r["style"] == "filter_fade" and str(r.get("note", "")).startswith("auto: ears") for r in sigs)
+        # ...but the DJ's own verdicts never count as evidence in a self-check window
+        assert not any(str(r.get("note", "")).startswith("auto: ears") for r in db.transition_signals(scored_only=True))
+
+        # 2. Clean acoustic check -> reinforces & logs positive auto: ears clean
+        res2 = evolve.learn_from_ears(
+            db,
+            family="amapiano",
+            style="log_drum_swap",
+            score=9.1,
+            issues=[],
+            beat_error_ms=4.2,
+            set_id=sid,
+        )
+        assert res2["ears"]["checks"] == 2
+        assert res2["ears"]["avg_score"] == 6.8
+        assert any(r["style"] == "log_drum_swap" and r["value"] > 0 for r in db.transition_signals())
+
+        # 3. forget_self_learning wipes EARS auto signals and stats while keeping human ratings
+        db.add_feedback(sid, "transition", 1.0, "long_blend", None, "listener fire")
+        db.forget_self_learning()
+        assert evolve.ears_stats(db)["checks"] == 0
+        rem = db.transition_signals()
+        assert len(rem) == 1 and rem[0]["note"] == "listener fire"
+    finally:
+        db.close()
+
+
+def test_layer2_prelisten_endpoint_updates_evolution(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev(confidence=0.9))
+    with c:
+        ids = [t["id"] for t in c.get("/library").json()]
+        r = c.post("/brain/prelisten", json={
+            "score": 4.2,
+            "style": "long_blend",
+            "issues": ["vocal clash", "echo tail"],
+            "fixes": [],
+            "beat_error_ms": 30.0,
+            "switched_from": "filter_fade",
+            "from_id": ids[0],
+            "to_id": ids[1],
+            "key_consonance": -0.25,
+        })
+        assert r.status_code == 200
+        body = r.json()
+        assert "decision_id" in body and "ears_learning" in body
+        assert body["ears_learning"]["ears"]["checks"] == 1
+
+        evo = c.get("/brain/evolution").json()
+        assert evo["ears"]["checks"] == 1
+        assert evo["ears"]["switches"] == 1
+        assert evo["params"]
+
+
+
+def test_ears_self_grades_cannot_keep_their_own_tuning(tmp_path):
+    """A full window of clean EARS verdicts must not close a self-check: only real mixes count."""
+    db = Database(tmp_path / "self.db")
+    try:
+        sid = db.new_set("build")
+        for _ in range(evolve.WINDOW * 2):
+            evolve.learn_from_ears(db, "amapiano", "long_blend", 9.5, issues=[], set_id=sid)
+        assert evolve.self_check(db) is None
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("bad", [
+    {"score": float("nan")}, {"score": 11}, {"score": -1}, {"style": "x" * 41},
+    {"issues": ["x"] * 21}, {"issues": ["x" * 201]}, {"beat_error_ms": 1e9}, {"key_consonance": 3},
+    {"render_ms": -5}, {"to_id": 0},
+])
+def test_prelisten_rejects_out_of_range_input(tmp_path, bad):
+    c, _ = make_client(tmp_path, FakeJev(confidence=0.9))
+    with c:
+        body = {"score": 7.0, "style": "long_blend", "issues": [], "fixes": [], "beat_error_ms": None, **bad}
+        r = c.post("/brain/prelisten", content=__import__("json").dumps(body, allow_nan=True),
+                   headers={"content-type": "application/json"})
+        assert r.status_code == 422
+        assert c.get("/brain/evolution").json()["ears"]["checks"] == 0

@@ -910,6 +910,7 @@ export class AutoDJ {
       void api.prelistenLog({
         score: report.score, style: plan.style, issues: report.issues, fixes: report.fixes,
         beat_error_ms: report.beatErrorMs, switched_from: switchedFrom, render_ms: report.renderMs,
+        from_id: out.track.id, to_id: inc.track.id, key_consonance: report.keyConsonance,
       }).catch(() => undefined);
     } catch (e) {
       if (gen === this.generation) this.store.set({ ears: { status: "skipped" } });

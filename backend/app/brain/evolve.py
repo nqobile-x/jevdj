@@ -48,6 +48,7 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
 }
 _PARAMS_KEY = "evolved_params"
 _PARAMS_BASE_KEY = "evolved_params_baseline"
+_EARS_STATS_KEY = "ears_stats"
 
 _check_lock = threading.Lock()  # one window closes at a time
 
@@ -201,6 +202,118 @@ def evolve_params(db: Any, family: str | None, value: float, style: str | None =
 def reset_params(db: Any) -> None:
     db.set_setting(_PARAMS_KEY, "{}")
     db.set_setting(_PARAMS_BASE_KEY, "{}")
+    db.set_setting(_EARS_STATS_KEY, "{}")
+
+
+def ears_stats(db: Any) -> dict[str, Any]:
+    """Rolling acoustic pre-listen telemetry across the booth."""
+    default = {"checks": 0, "avg_score": None, "avg_beat_error_ms": None, "switches": 0, "last_adjustment": None}
+    raw = db.get_setting(_EARS_STATS_KEY)
+    if not raw:
+        return default
+    try:
+        loaded = json.loads(raw)
+        if isinstance(loaded, dict):
+            return {**default, **loaded}
+    except Exception:
+        pass
+    return default
+
+
+def learn_from_ears(
+    db: Any,
+    family: str | None,
+    style: str,
+    score: float,
+    issues: list[str] | None = None,
+    beat_error_ms: float | None = None,
+    switched_from: str | None = None,
+    key_consonance: float | None = None,
+    track_id: int | None = None,
+    set_id: int | None = None,
+) -> dict[str, Any]:
+    """Close the EARS acoustic loop: tune per-genre params & move weights from offline audio checks."""
+    from app.brain import rules
+
+    fam = (family or "").strip().lower() or "open_format"
+    iss_list = [str(i).strip().lower() for i in (issues or []) if str(i).strip()]
+    iss_blob = " ".join(iss_list)
+    step = 0.5 if mode(db) == "cautious" else 1.0
+    adjustments: list[str] = []
+
+    with _check_lock:
+        all_p = _load_params_map(db, _PARAMS_KEY)
+        cur = params_for(db, family=fam) if fam not in all_p else clamp_params(all_p[fam])
+
+        if any(w in iss_blob for w in ("vocal", "mid", "clash", "crowd")):
+            cur["vocal_carve_db"] -= 1.0 * step
+            cur["bar_scale"] -= 0.04 * step
+            adjustments.append("deepened vocal carve")
+        if any(w in iss_blob for w in ("bass", "low", "mud", "sub")):
+            cur["bass_swap_ratio"] -= 0.03 * step
+            adjustments.append("shifted bass swap earlier")
+        if any(w in iss_blob for w in ("echo", "wash", "tail", "ring")):
+            cur["echo_feedback"] -= 0.03 * step
+            adjustments.append("trimmed echo tail")
+        if (beat_error_ms is not None and beat_error_ms > 25.0) or any(w in iss_blob for w in ("beat", "drift", "phase")):
+            cur["bar_scale"] -= 0.05 * step
+            adjustments.append("tightened blend bars for beat lock")
+        if key_consonance is not None and key_consonance < -0.15:
+            cur["bar_scale"] -= 0.04 * step
+            cur["vocal_carve_db"] -= 0.5 * step
+            adjustments.append("reduced harmonic overlap")
+
+        long_styles = {"long_blend", "smart_fade", "smart_transition", "filter_fade", "log_drum_swap", "breakdown_bridge"}
+        if score >= 8.2 and not iss_list:
+            if style in long_styles:
+                cur["bar_scale"] += 0.02 * step
+            prof = genres.PROFILES.get(fam)
+            target_swap = 0.52 if (prof and prof.kind in ("club", "melodic")) else 0.46
+            cur["bass_swap_ratio"] += (target_swap - cur["bass_swap_ratio"]) * 0.15 * step
+            adjustments.append("reinforced clean acoustic params")
+        elif score < 5.5 and not adjustments:
+            cur["bar_scale"] -= 0.04 * step
+            cur["vocal_carve_db"] -= 0.5 * step
+            adjustments.append("tightened rough transition")
+
+        updated = clamp_params(cur)
+        all_p[fam] = updated
+        db.set_setting(_PARAMS_KEY, json.dumps(all_p))
+
+        # Rollback-safe move-weight signals (all tagged with auto: so self_check/forget_self_learning manage them)
+        if switched_from and switched_from in rules.TRANSITION_BARS:
+            db.add_feedback(set_id, "transition", -0.35, switched_from, track_id, f"auto: ears rejected ({score:.1f}/10)")
+        elif score >= 8.5 and not iss_list and style in rules.TRANSITION_BARS:
+            db.add_feedback(set_id, "transition", 0.25, style, track_id, f"auto: ears clean ({score:.1f}/10)")
+        elif score < 5.0 and style in rules.TRANSITION_BARS:
+            db.add_feedback(set_id, "transition", -0.35, style, track_id, f"auto: ears rough ({score:.1f}/10)")
+
+        prev = ears_stats(db)
+        n = int(prev.get("checks") or 0)
+        new_n = n + 1
+        prev_avg_s = prev.get("avg_score")
+        avg_score = round((((prev_avg_s or 0.0) * n) + float(score)) / new_n, 2)
+        avg_beat = prev.get("avg_beat_error_ms")
+        if beat_error_ms is not None:
+            beat_n = int(prev.get("_beat_n") or 0)
+            avg_beat = round((((avg_beat or 0.0) * beat_n) + abs(float(beat_error_ms))) / (beat_n + 1), 1)
+            beat_n_next = beat_n + 1
+        else:
+            beat_n_next = int(prev.get("_beat_n") or 0)
+
+        last_adj = f"{fam}: {', '.join(adjustments)}" if adjustments else prev.get("last_adjustment")
+        next_stats = {
+            "checks": new_n,
+            "avg_score": avg_score,
+            "avg_beat_error_ms": avg_beat,
+            "switches": int(prev.get("switches") or 0) + (1 if switched_from else 0),
+            "last_adjustment": last_adj,
+            "_beat_n": beat_n_next,
+        }
+        db.set_setting(_EARS_STATS_KEY, json.dumps(next_stats))
+
+    public_stats = {k: v for k, v in next_stats.items() if not k.startswith("_")}
+    return {"genre": fam, "params": updated, "adjustments": adjustments, "ears": public_stats}
 
 
 def self_check(db: Any) -> dict[str, Any] | None:
@@ -250,5 +363,6 @@ def status(db: Any) -> dict[str, Any]:
         "baseline": sum(kept) / len(kept) if kept else None,
         "genres": genres_out,
         "params": all_evolved_params(db),
+        "ears": {k: v for k, v in ears_stats(db).items() if not k.startswith("_")},
         "history": db.recent_checks(8),
     }

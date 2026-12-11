@@ -141,6 +141,7 @@ SAMPLER_MODES = ("auto", "shot", "loop", "stutter", "chop")
 # Feedback the booth writes for itself before any real mix: useful for style learning,
 # but never evidence of how a real mix went.
 PRIOR_NOTES = ("crate training prior", "EARS prelisten quality prior")
+EARS_SELF_NOTE = "auto: ears "  # self-graded pre-listen verdicts (evolve.learn_from_ears)
 
 
 class Database:
@@ -749,7 +750,10 @@ class Database:
             sql += " AND f.id > ?"
             params.append(since_id)
         if scored_only:
+            # The DJ's own pre-listen verdicts are not evidence of how a mix landed: counting them would let
+            # the EARS loop vote to keep the settings it just tuned itself.
             sql += f" AND COALESCE(f.note, '') NOT IN ({', '.join('?' * len(PRIOR_NOTES))})"
+            sql += f" AND COALESCE(f.note, '') NOT LIKE '{EARS_SELF_NOTE}%'"
             params.extend(PRIOR_NOTES)
         return [dict(r) for r in self._query(sql + " ORDER BY f.id", tuple(params))]
 
@@ -785,6 +789,7 @@ class Database:
         self._exec("DELETE FROM brain_checks")
         self.set_setting("evolved_params", "{}")
         self.set_setting("evolved_params_baseline", "{}")
+        self.set_setting("ears_stats", "{}")
 
     def mine_sampler_bank(self, tracks: list[dict[str, Any]] | None = None, limit: int = 8) -> list[dict[str, Any]]:
         """Scan analysed tracks for their strongest vocal hooks, drum chops, and 4-bar mashup loops."""

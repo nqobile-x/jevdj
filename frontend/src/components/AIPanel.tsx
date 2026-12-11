@@ -329,6 +329,14 @@ function SelfImprovement({ evo, armed, onReset }: { evo: EvolutionStatus; armed:
         <span className="mono small">{evo.window.scored}/{evo.window.size} MIXES TO NEXT SELF-CHECK</span>
       </div>
       {last && <div className="dim small">Last check: {last.note}</div>}
+      {evo.ears && evo.ears.checks > 0 && (
+        <div className="dim small mono">
+          EARS: {evo.ears.checks} checks
+          {evo.ears.avg_score !== null && ` · ${evo.ears.avg_score}/10`}
+          {evo.ears.avg_beat_error_ms !== null && ` · ${evo.ears.avg_beat_error_ms}ms`}
+          {evo.ears.last_adjustment && ` · ${evo.ears.last_adjustment}`}
+        </div>
+      )}
       {genreRows.length > 0 && genreRows.map(([fam, g]) => {
         const gp = evo.params?.[fam];
         return (

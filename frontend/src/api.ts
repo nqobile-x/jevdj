@@ -192,7 +192,8 @@ export const api = {
   alternatives: (from_id: number, to_id: number, start_s: number | null, exclude: string[]) =>
     post<TransitionPlan[]>("/brain/alternatives", { from_id, to_id, start_s, exclude }),
   prelistenLog: (body: { score: number; style: string; issues: string[]; fixes: string[]; beat_error_ms: number | null;
-    switched_from?: string | null; render_ms?: number }) => post("/brain/prelisten", body),
+    switched_from?: string | null; render_ms?: number; from_id?: number | null; to_id?: number | null; key_consonance?: number | null }) =>
+    post("/brain/prelisten", body),
   soundboardLog: (
     pad: string,
     label: string,

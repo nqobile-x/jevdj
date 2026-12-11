@@ -17,11 +17,12 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -110,14 +111,21 @@ class AlternativesBody(BaseModel):
     limit: int = Field(default=2, ge=1, le=4)
 
 
+_Note = Annotated[str, Field(max_length=200)]
+
+
 class PrelistenLogBody(BaseModel):
-    score: float
-    style: str
-    issues: list[str] = Field(default_factory=list)
-    fixes: list[str] = Field(default_factory=list)
-    beat_error_ms: float | None = None
-    switched_from: str | None = None
-    render_ms: int | None = None
+    # Bounded: this feeds the self-tuning loop, so a NaN or a wild value must never reach the averages.
+    score: float = Field(ge=0, le=10)
+    style: str = Field(max_length=40)
+    issues: list[_Note] = Field(default_factory=list, max_length=20)
+    fixes: list[_Note] = Field(default_factory=list, max_length=20)
+    beat_error_ms: float | None = Field(default=None, ge=-5000, le=5000)
+    switched_from: str | None = Field(default=None, max_length=40)
+    render_ms: int | None = Field(default=None, ge=0, le=600_000)
+    from_id: int | None = Field(default=None, ge=1)
+    to_id: int | None = Field(default=None, ge=1)
+    key_consonance: float | None = Field(default=None, ge=-1, le=1)
 
 
 class SoundboardLogBody(BaseModel):
@@ -411,6 +419,12 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         db.close()  # waits for any query in flight, then refuses new ones
 
     app = FastAPI(title="NQ DJ", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def _bad_request(_req: Request, exc: RequestValidationError) -> JSONResponse:
+        # Never echo the rejected input back: a NaN or a huge payload would break or bloat the reply.
+        detail = [{"loc": e.get("loc"), "msg": e.get("msg"), "type": e.get("type")} for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": detail})
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -2348,7 +2362,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     @app.post("/brain/prelisten")
     def brain_prelisten(body: PrelistenLogBody) -> dict[str, Any]:
-        """Log what NQ DJ heard when it pre-listened to the next mix."""
+        """Log what NQ DJ heard when it pre-listened to the next mix and close the EARS RSI loop."""
         parts = []
         if body.switched_from:
             parts.append(f"switched from {body.switched_from}")
@@ -2358,9 +2372,30 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             "set_id": state.set_id, "kind": "prelisten", "source": "rules", "question": "pre-listen the next mix",
             "answer": f"{body.style} scored {body.score:.1f}/10", "confidence": round(body.score / 10, 3),
             "reason": "; ".join(parts) or "clean",
-            "extra": {"beat_error_ms": body.beat_error_ms, "render_ms": body.render_ms},
+            "extra": {"beat_error_ms": body.beat_error_ms, "render_ms": body.render_ms, "key_consonance": body.key_consonance},
         })
-        return {"decision_id": saved["id"]}
+        ref_tid = body.to_id or body.from_id or (db.last_play(state.set_id) or {}).get("track_id")
+        ref_track = db.get_track(ref_tid, full=False) if ref_tid else None
+        fam = genres.family(ref_track) if ref_track else None
+        try:
+            ears_res = evolve.learn_from_ears(
+                db,
+                fam,
+                body.style,
+                body.score,
+                issues=body.issues,
+                beat_error_ms=body.beat_error_ms,
+                switched_from=body.switched_from,
+                key_consonance=body.key_consonance,
+                track_id=ref_tid,
+                set_id=state.set_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - the pre-listen log must land even if self-tuning fails
+            log.warning("EARS learning failed: %s", exc)
+            return {"decision_id": saved["id"], "ears_learning": None}
+        run_self_check(state.set_id)
+        bus.publish({"type": "evolution", **evolve.status(db)})
+        return {"decision_id": saved["id"], "ears_learning": ears_res}
 
     @app.post("/brain/soundboard")
     def brain_soundboard(body: SoundboardLogBody) -> dict[str, Any]:
