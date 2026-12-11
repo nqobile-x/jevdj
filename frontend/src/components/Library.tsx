@@ -386,6 +386,8 @@ export function Library(p: Props) {
                       <button
                         type="button"
                         className={`btn-like ${t.liked ? "on" : ""}`}
+                        aria-pressed={!!t.liked}
+                        aria-label={`${t.liked ? "Unlike" : "Like"} ${t.title}`}
                         onClick={(e) => { e.stopPropagation(); p.onToggleLike?.(t.id); }}
                         title={t.liked ? "Unlike track" : "Heart track (feeds Taste DNA & Familiar mode)"}
                       >
@@ -413,6 +415,7 @@ export function Library(p: Props) {
                         LOAD
                       </button>
                       <button
+                        aria-label={`Remove ${t.title}`}
                         type="button"
                         className="btn-del"
                         title="Remove track from crate"

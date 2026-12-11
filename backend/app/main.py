@@ -1318,10 +1318,11 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             return False
         is_stream = radio.get("source") == "stream"
         known = set(radio["ids"]) | set(_radio_have())
+        seeds = radio["seeds"]  # each new station gets a fresh set: this tells us the station is still the same one
         for q in _extend_queries():
-            if q.lower() in radio["seeds"] or not radio["active"]:
+            if q.lower() in seeds or not radio["active"]:
                 continue
-            radio["seeds"].add(q.lower())
+            seeds.add(q.lower())
             radio["extends"] += 1
             try:
                 if is_stream:
@@ -1333,6 +1334,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             except Exception as exc:  # one failed search never ends the set
                 log.warning("station follow-up search %r failed: %s", q, exc)
                 continue
+            if radio["seeds"] is not seeds or not radio["active"]:
+                return False  # the listener switched or stopped the station while this search ran
             new = [t for t in results if t.get("id") and t["id"] not in known]
             if is_stream:
                 for t in new:

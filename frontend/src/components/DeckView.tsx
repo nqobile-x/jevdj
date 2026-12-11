@@ -103,7 +103,7 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
 
       <div className="deck-controls">
         <button className="btn cue" onClick={() => deck.cue()} disabled={!t}>CUE</button>
-        <button className={`btn play ${st.playing ? "on" : ""}`} onClick={play} disabled={!t}>
+        <button className={`btn play ${st.playing ? "on" : ""}`} onClick={play} disabled={!t} aria-label={st.playing ? "Pause" : "Play"} aria-pressed={st.playing}>
           {st.playing ? "❚❚" : "▶"}
         </button>
         <button className="btn sync" onClick={() => deck.sync(other)} disabled={!t || !other.track}
@@ -214,8 +214,8 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
         </div>
         <span className="sep" />
         <span className="lbl">GRID</span>
-        <button className="btn tiny" disabled={!t} onClick={() => void deck.shiftGrid(-nudgeMs / 1000)} title="Move beat grid 10 ms earlier">◀</button>
-        <button className="btn tiny" disabled={!t} onClick={() => void deck.shiftGrid(nudgeMs / 1000)} title="Move beat grid 10 ms later">▶</button>
+        <button className="btn tiny" disabled={!t} onClick={() => void deck.shiftGrid(-nudgeMs / 1000)} title="Move beat grid 10 ms earlier" aria-label="Move beat grid 10 ms earlier">◀</button>
+        <button className="btn tiny" disabled={!t} onClick={() => void deck.shiftGrid(nudgeMs / 1000)} title="Move beat grid 10 ms later" aria-label="Move beat grid 10 ms later">▶</button>
         <button className="btn tiny" disabled={!t} onClick={() => void deck.shiftGrid(deck.beatPeriod / 2)}
           title="Grid is on the offbeat: shift half a beat">½</button>
         <span className="sep" />

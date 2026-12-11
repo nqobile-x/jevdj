@@ -371,7 +371,7 @@ export function AIPanel({
               <div className="seg micro" role="group" aria-label="Queue Tuner">
                 <span className="lbl">TUNER</span>
                 {TUNERS.map(([id, lbl]) => (
-                  <button key={id} className={`seg-btn ${tuner === id ? "on" : ""}`} onClick={() => onTuner(id)}>{lbl}</button>
+                  <button key={id} className={`seg-btn ${tuner === id ? "on" : ""}`} aria-pressed={tuner === id} onClick={() => onTuner(id)}>{lbl}</button>
                 ))}
               </div>
             )}
@@ -379,7 +379,7 @@ export function AIPanel({
               <div className="seg micro" role="group" aria-label="MC Persona">
                 <span className="lbl">MC</span>
                 {PERSONAS.map(([id, lbl]) => (
-                  <button key={id} className={`seg-btn ${persona === id ? "on" : ""}`} onClick={() => onPersona(id)}>{lbl}</button>
+                  <button key={id} className={`seg-btn ${persona === id ? "on" : ""}`} aria-pressed={persona === id} onClick={() => onPersona(id)}>{lbl}</button>
                 ))}
               </div>
             )}

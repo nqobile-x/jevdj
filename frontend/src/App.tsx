@@ -15,6 +15,7 @@ import { Mixer } from "./components/Mixer";
 import { NameModal } from "./components/NameModal";
 import { Splitter } from "./components/Splitter";
 import { TopBar } from "./components/TopBar";
+import { useMediaSession, useWakeLock } from "./audio/nowplaying";
 import { loadPrefs, savePrefs } from "./prefs";
 import { useStore } from "./store";
 import type { AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, Decision, DeckId, DJPersona, Health, NextChoiceCard, OrderShape, OrderStatus, Phase, QueueTuner, RadioStatus, SamplerMode, ServerEvent, TrackSummary } from "./types";
@@ -752,6 +753,19 @@ export default function App() {
     document.title = titleText;
   }, [titleText]);
 
+  // Lock screen / media keys show the live track; play-pause and next work from headphones too.
+  useMediaSession(liveTrack, a.playing || b.playing, {
+    playPause: () => {
+      void engine.resume();
+      const live = auto.store.get().live;
+      const deck = live ? decks[live] : decks.B.playing && !decks.A.playing ? decks.B : decks.A;
+      deck.toggle();
+    },
+    next: () => void auto.mixNow(),
+  });
+  // A long AUTO set should not stop because the laptop went to sleep.
+  useWakeLock(autoState.enabled && (a.playing || b.playing));
+
   return (
     <div className="app" ref={appRef} onPointerDown={() => void engine.resume().then(() => lock.start()).catch(() => undefined)}>
       <TopBar
@@ -879,7 +893,7 @@ export default function App() {
       </div>
       {help && <HelpOverlay onClose={() => setHelp(false)} />}
       {askName && <NameModal current={listener} onSave={saveName} onClose={() => setAskName(false)} />}
-      {toast && <div className="toast">{toast}</div>}
+      <div className="toast-live" role="status" aria-live="polite">{toast && <div className="toast">{toast}</div>}</div>
     </div>
   );
 }

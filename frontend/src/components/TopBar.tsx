@@ -56,7 +56,7 @@ export function TopBar(p: Props) {
       <div className="logo">
         NQ<span>DJ</span>
       </div>
-      <button className={`btn toggle ${p.auto ? "on" : ""}`} onClick={p.onAuto}>
+      <button className={`btn toggle ${p.auto ? "on" : ""}`} onClick={p.onAuto} aria-pressed={p.auto}>
         AUTO: {p.auto ? "ON" : "OFF"}
       </button>
       {p.album?.active && (
@@ -67,7 +67,7 @@ export function TopBar(p: Props) {
       <div className="seg" role="group" aria-label="Vibe">
         <span className="lbl">VIBE</span>
         {VIBES.map((v) => (
-          <button key={v} className={`seg-btn ${p.vibe === v ? "on" : ""}`} onClick={() => p.onVibe(v)}>
+          <button key={v} className={`seg-btn ${p.vibe === v ? "on" : ""}`} aria-pressed={p.vibe === v} onClick={() => p.onVibe(v)}>
             {v === "auto" && p.vibe === "auto" && p.phase ? `AUTO · ${p.phase}` : v}
           </button>
         ))}
@@ -81,7 +81,7 @@ export function TopBar(p: Props) {
       <div className="seg" role="group" aria-label="Mix length">
         <span className="lbl">MIX</span>
         {MIX_STYLES.map(([m, label, tip]) => (
-          <button key={m} className={`seg-btn ${p.mixStyle === m ? "on" : ""}`} title={tip} onClick={() => p.onMixStyle(m)}>{label}</button>
+          <button key={m} className={`seg-btn ${p.mixStyle === m ? "on" : ""}`} aria-pressed={p.mixStyle === m} title={tip} onClick={() => p.onMixStyle(m)}>{label}</button>
         ))}
       </div>
       <label className="seg-compact" title={MIX_STYLES.map(([, label, tip]) => `${label}: ${tip}`).join("\n")}>
@@ -93,7 +93,7 @@ export function TopBar(p: Props) {
       <div className="seg" role="group" aria-label="Flair">
         <span className="lbl">FLAIR</span>
         {FLAIRS.map(([f, label, tip]) => (
-          <button key={f} className={`seg-btn ${p.flair === f ? "on" : ""}`} title={tip} onClick={() => p.onFlair(f)}>{label}</button>
+          <button key={f} className={`seg-btn ${p.flair === f ? "on" : ""}`} aria-pressed={p.flair === f} title={tip} onClick={() => p.onFlair(f)}>{label}</button>
         ))}
       </div>
       <label className="seg-compact" title={FLAIRS.map(([, label, tip]) => `${label}: ${tip}`).join("\n")}>
@@ -102,11 +102,11 @@ export function TopBar(p: Props) {
           {FLAIRS.map(([f, label]) => <option key={f} value={f}>{label}</option>)}
         </select>
       </label>
-      <button className={`btn toggle ${p.autoMatch ? "on" : ""}`} onClick={p.onAutoMatch}
+      <button className={`btn toggle ${p.autoMatch ? "on" : ""}`} onClick={p.onAutoMatch} aria-pressed={p.autoMatch}
         title="AUTO MATCH: loaded tracks sync tempo, start on the beat, and the beat lock keeps them in phase">
         MATCH: {p.autoMatch ? "ON" : "OFF"}
       </button>
-      <button className={`btn toggle ${p.voice ? "on" : ""}`} onClick={p.onVoice}>
+      <button className={`btn toggle ${p.voice ? "on" : ""}`} onClick={p.onVoice} aria-pressed={p.voice}>
         VOICE: {p.voice ? "ON" : "OFF"}
       </button>
       <button className={`btn toggle fm ${p.fm ? "on" : ""}`} onClick={p.onFm} aria-pressed={p.fm}

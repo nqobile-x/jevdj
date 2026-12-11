@@ -60,3 +60,40 @@ def test_focus_that_only_matches_the_current_track_falls_back():
     s.update("gqom", "only")
     pool = s.apply([cur, *others], cur)
     assert any(t["id"] != cur["id"] for t in pool)
+
+
+def test_station_refill_never_lands_in_a_newer_station(tmp_path, monkeypatch):
+    """A follow-up search that finishes after the listener switched stations is dropped."""
+    import threading
+    import time
+
+    from app.sources import audius
+
+    in_search, release = threading.Event(), threading.Event()
+
+    def fake_search(q, limit=40, m=90):
+        if q == "amapiano":
+            return [{"id": i, "title": i} for i in ("s1", "s2")]
+        if q == "gqom":
+            return [{"id": i, "title": i} for i in ("g1", "g2", "g3")]
+        if q.startswith("amapiano"):  # the old station's follow-up: slow, the user moves on meanwhile
+            in_search.set()
+            release.wait(5)
+            return [{"id": i, "title": i} for i in ("late1", "late2")]
+        return []
+
+    monkeypatch.setattr(audius, "search", fake_search)
+    monkeypatch.setattr(audius, "trending", lambda *a, **k: [])
+    def offline(*_a, **_k):
+        raise RuntimeError("offline in tests")
+
+    monkeypatch.setattr(audius, "track", offline)
+    monkeypatch.setattr(audius, "fetch", offline)
+    c, _ = make_client(tmp_path, FakeJev(confidence=0.9))
+    with c:
+        c.post("/radio/start", json={"query": "amapiano"})
+        assert in_search.wait(10)
+        assert c.post("/radio/start", json={"query": "gqom"}).json()["total"] == 3
+        release.set()
+        time.sleep(0.5)
+        assert c.get("/radio").json()["total"] == 3

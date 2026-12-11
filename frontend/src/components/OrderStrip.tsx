@@ -99,7 +99,7 @@ export function OrderStrip({ order, tracks, playingIds, onShape, onPinNext, onMi
               ? `AUTO · ${order.resolved_shape.toUpperCase()}`
               : s.label;
             return (
-              <button key={s.id} className={`seg-btn ${order.shape === s.id ? "on" : ""}`} title={s.tip} onClick={() => onShape(s.id)}>
+              <button key={s.id} className={`seg-btn ${order.shape === s.id ? "on" : ""}`} aria-pressed={order.shape === s.id} title={s.tip} onClick={() => onShape(s.id)}>
                 {label}
               </button>
             );
@@ -240,10 +240,10 @@ export function OrderStrip({ order, tracks, playingIds, onShape, onPinNext, onMi
                         <button type="button" className="upnext-btn" onClick={() => onPinNext(i.id)} title="Lock as next track">PIN</button>
                       )}
                       {onMixIn && (
-                        <button type="button" className="upnext-btn go" onClick={() => onMixIn(i.id)} title="Mix in right now">▶</button>
+                        <button type="button" className="upnext-btn go" onClick={() => onMixIn(i.id)} title="Mix in right now" aria-label="Mix in right now">▶</button>
                       )}
                       {onReorderQueue && (
-                        <button type="button" className="upnext-btn del" onClick={() => removeQueueItem(i.id)} title="Remove from queue">×</button>
+                        <button type="button" className="upnext-btn del" onClick={() => removeQueueItem(i.id)} title="Remove from queue" aria-label="Remove from queue">×</button>
                       )}
                     </div>
                   );
