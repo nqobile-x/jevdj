@@ -76,7 +76,7 @@ def test_steer_narrows_but_never_empties():
     s.update("amapiano", "more")
     assert [t["id"] for t in s.apply(lib)] == [1, 4]
     s.update(mood="dark")
-    assert [t["id"] for t in s.apply(lib, lib[0])] == [1]
+    assert [t["id"] for t in s.apply(lib, lib[0])] == [1, 4]  # only the playing track is dark: the rule steps aside
     s.clear()
     s.update("trance", "only")  # nothing in the crate: the rule steps aside
     assert s.apply(lib) == lib

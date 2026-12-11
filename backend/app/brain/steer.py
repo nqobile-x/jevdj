@@ -64,9 +64,11 @@ class Steer:
     def apply(self, library: list[Track], current: Track | None = None) -> list[Track]:
         """Narrow the crate rule by rule, most important first. A rule that would leave nothing is skipped."""
         pool = list(library)
+        cur_id = (current or {}).get("id")
         for rule in self._rules(current):
             kept = [t for t in pool if rule(t)]
-            if kept:
+            # The current track is never a next pick, so a rule that keeps only it would leave nothing.
+            if any(t.get("id") != cur_id for t in kept):
                 pool = kept
         return pool
 

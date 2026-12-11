@@ -530,8 +530,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             return existing
         stream_dir = base_data_dir / "streams"
         path, meta = ytstream.fetch(item["id"], stream_dir, item.get("permalink"), meta_hint=item)
-        from app.analysis.analyser import analyse
-        analysis = analyse(path).to_dict()
+        import app.analysis.analyser as analyser
+        analysis = analyser.analyse_file(path).to_dict()
         analysis.update({
             "title": item.get("title") or analysis["title"],
             "artist": item.get("artist") or analysis["artist"],
@@ -2220,8 +2220,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 else:
                     cmd["action"] = "chat"
             elif mc_act == "love" and current:
-                db.toggle_like(current["id"])
-                bus.publish({"type": "like", "track_id": current["id"], "liked": True})
+                loved = db.get_track(current["id"], full=False) or {}
+                if not loved.get("liked"):  # "love" only ever turns the heart on
+                    loved = db.toggle_like(current["id"]) or loved
+                bus.publish({"type": "like", "track_id": current["id"], "liked": bool(loved.get("liked"))})
                 cmd["track_id"] = current["id"]
             text = mc["reply"]
         else:
