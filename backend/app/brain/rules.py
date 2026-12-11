@@ -693,6 +693,7 @@ def pick_style(
     flair: str = "smooth",
     learned: dict[str, float] | None = None,
     rng: Any = None,
+    explore: float = 0.12,
 ) -> str:
     """Best-suited style: musical fit first, then what the listener has rated up or down,
     skipping the last two moves so the set doesn't sound samey. Now and then (not in SMOOTH)
@@ -707,7 +708,7 @@ def pick_style(
             score -= 0.6
         scored.append((score, s))
     scored.sort(reverse=True)
-    if rng is not None and eff_flair != "smooth" and len(scored) > 1 and rng.random() < 0.12:
+    if rng is not None and eff_flair != "smooth" and len(scored) > 1 and rng.random() < explore:
         return scored[rng.randrange(1, min(3, len(scored)))][1]
     return scored[0][1]
 

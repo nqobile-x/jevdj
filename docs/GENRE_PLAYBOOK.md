@@ -108,3 +108,27 @@ the choice without taking a move off the table.
 
 Sources for the new genres: vibesdj.io and r/DJs on hardstyle tempo (150-160 BPM, 145-160 in practice);
 the UNISA journal and maskandi guides on the izihlabo guitar intro.
+
+## Self-improvement loop (December 2026)
+
+On top of the skip and full-play scores, NQ DJ now improves itself over time (code in
+`backend/app/brain/evolve.py`):
+
+1. **Per-genre learning.** Once a genre has 3 or more ratings for a move, that genre's own
+   preference counts for 60% of the move's bonus when the DJ mixes into a track of that genre.
+2. **Exploring.** In a genre it barely knows (under 12 scored mixes) it tries a runner-up move
+   20% of the time, then 8% once it knows the genre. It only explores outside SMOOTH flair.
+3. **Self-checks.** Every 12 scored mixes it works out how many landed. If that is 20 points or more
+   below the average of its last 3 good windows, it rolls back what it taught itself in that
+   window and explores only 3% of the time until the next check.
+
+Guardrails:
+
+- It only chooses among the moves the rules already allow for that pair, so key, tempo and genre
+  safety always win.
+- Every learned bonus stays capped at plus or minus 0.5.
+- A rollback never removes the listener's own fire or nah ratings.
+- RESET SELF-LEARNING in the learning panel (or `POST /brain/evolution/reset`) wipes only what the
+  DJ taught itself. The older RESET still clears every rating.
+- `GET /brain/evolution` shows the generation, rollbacks, mode, progress to the next check and the
+  best move per genre.

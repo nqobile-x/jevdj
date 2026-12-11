@@ -88,6 +88,15 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS brain_generations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    window_start REAL NOT NULL,
+    n INTEGER NOT NULL,
+    success REAL NOT NULL,
+    verdict TEXT NOT NULL,
+    note TEXT
+);
 CREATE TABLE IF NOT EXISTS overrides (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -595,11 +604,17 @@ class Database:
             (time.time(), set_id, kind, style, track_id, value, note),
         ).lastrowid
 
+    # Self-learning that a self-check rolled back is forgotten; the listener's own ratings never are.
+    NOT_FORGOTTEN = (
+        "NOT (f.note LIKE 'auto:%' AND EXISTS (SELECT 1 FROM brain_generations g WHERE g.verdict = 'rolled_back' "
+        "AND f.ts > g.window_start AND f.ts <= g.ts))"
+    )
+
     def _learned_by_kind(self, kind: str) -> dict[str, dict[str, float]]:
         rows = self._query(
-            "SELECT style, SUM(CASE WHEN value > 0 THEN value ELSE 0 END) AS up, "
-            "SUM(CASE WHEN value < 0 THEN -value ELSE 0 END) AS down, COUNT(*) AS n "
-            "FROM feedback WHERE kind = ? AND style IS NOT NULL GROUP BY style",
+            "SELECT f.style AS style, SUM(CASE WHEN f.value > 0 THEN f.value ELSE 0 END) AS up, "
+            "SUM(CASE WHEN f.value < 0 THEN -f.value ELSE 0 END) AS down, COUNT(*) AS n "
+            f"FROM feedback f WHERE f.kind = ? AND f.style IS NOT NULL AND {self.NOT_FORGOTTEN} GROUP BY f.style",
             (kind,),
         )
         out = {}
@@ -618,6 +633,40 @@ class Database:
 
     def reset_learning(self) -> None:
         self._exec("DELETE FROM feedback")
+        self._exec("DELETE FROM brain_generations")
+
+    # ------------------------------------------------------------ self-improvement
+
+    def transition_signals(self, since: float | None = None, scored_only: bool = False) -> list[dict[str, Any]]:
+        """Every transition rating still remembered, with the genre of the track it brought in.
+        scored_only leaves out the crate-training priors, which say nothing about how a real mix went."""
+        sql = (
+            "SELECT f.ts, f.style, f.value, f.note, t.genre, t.title FROM feedback f "
+            f"LEFT JOIN tracks t ON t.id = f.track_id WHERE f.kind = 'transition' AND f.style IS NOT NULL "
+            f"AND {self.NOT_FORGOTTEN}"
+        )
+        params: list[Any] = []
+        if since is not None:
+            sql += " AND f.ts > ?"
+            params.append(since)
+        if scored_only:
+            sql += " AND (f.note IS NULL OR f.note != 'crate training prior')"
+        return [dict(r) for r in self._query(sql + " ORDER BY f.ts", tuple(params))]
+
+    def add_generation(self, window_start: float, n: int, success: float, verdict: str, note: str | None) -> int:
+        return self._exec(
+            "INSERT INTO brain_generations (ts, window_start, n, success, verdict, note) VALUES (?, ?, ?, ?, ?, ?)",
+            (time.time(), window_start, n, success, verdict, note),
+        ).lastrowid
+
+    def generations(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._query("SELECT * FROM brain_generations ORDER BY id DESC LIMIT ?", (limit,))
+        return [dict(r) for r in reversed(rows)]
+
+    def forget_self_learning(self) -> None:
+        """Wipe only what the DJ taught itself; the listener's own ratings and crate training stay."""
+        self._exec("DELETE FROM feedback WHERE note LIKE 'auto:%'")
+        self._exec("DELETE FROM brain_generations")
 
     def mine_sampler_bank(self, tracks: list[dict[str, Any]] | None = None, limit: int = 8) -> list[dict[str, Any]]:
         """Scan analysed tracks for their strongest vocal hooks, drum chops, and 4-bar mashup loops."""

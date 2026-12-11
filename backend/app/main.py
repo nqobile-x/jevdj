@@ -33,7 +33,7 @@ from app.brain import order as smart
 from app.brain import rules
 from app.brain.cards import track_card
 from app.brain.jev import JevBrain
-from app.brain import genres, recap
+from app.brain import evolve, genres, recap
 from app.brain.proactive import ProactiveEngine
 from app.brain.steer import Steer
 from app.config import AUDIO_EXTENSIONS, Settings, settings as default_settings
@@ -1810,8 +1810,9 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 "decision_ids": [],
             }
         recent = [h["transition"] for h in db.history(set_id) if h.get("transition")][-3:]
+        learned, explore = evolve.learned_for(db, b)
         return await brain.choose_transition(a, b, state.phase, set_id, body.start_s, state.mix_style, recent,
-                                             state.flair, db.learned_styles(), rng)
+                                             state.flair, learned, rng, explore=explore)
 
     @app.post("/brain/alternatives")
     def brain_alternatives(body: AlternativesBody) -> list[dict[str, Any]]:
@@ -1870,6 +1871,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if body.kind == "sampler" and not body.style:
             raise HTTPException(400, "sampler feedback requires style")
         fid = db.add_feedback(state.set_id, body.kind, body.value, body.style, body.track_id, body.note)
+        if body.kind == "transition":
+            run_self_check(state.set_id)
         log_decision({"set_id": state.set_id, "kind": "feedback", "source": "user", "question": body.kind,
                       "answer": ("fire" if body.value > 0 else "nah") + (f" on {body.style}" if body.style else ""),
                       "reason": body.note})
@@ -2024,6 +2027,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if style not in rules.TRANSITION_BARS:
             return None
         db.add_feedback(set_id, "transition", -0.5, style, track_id, "auto: skipped soon after the mix")
+        run_self_check(set_id)
         log_decision({"set_id": set_id, "kind": "feedback", "source": "auto", "question": "transition",
                       "answer": f"nah on {style}", "reason": "listener skipped within seconds of the mix"})
         return {"style": style, "value": -0.5}
@@ -2038,6 +2042,27 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if db.skipped_since(set_id, prev["track_id"], prev["started_at"]):
             return
         db.add_feedback(set_id, "transition", 0.2, prev["transition"], prev["track_id"], "auto: played through")
+        run_self_check(set_id)
+
+    def run_self_check(set_id: int | None) -> None:
+        """Self-improvement: every few scored mixes, keep what the DJ taught itself or roll it back."""
+        verdict = evolve.self_check(db)
+        if not verdict:
+            return
+        log_decision({"set_id": set_id, "kind": "self_check", "source": "auto", "question": "did the last mixes land",
+                      "answer": verdict["verdict"], "reason": verdict["note"]})
+        bus.publish({"type": "evolution", **evolve.status(db)})
+
+    @app.get("/brain/evolution")
+    def brain_evolution() -> dict[str, Any]:
+        return evolve.status(db)
+
+    @app.post("/brain/evolution/reset")
+    def brain_evolution_reset() -> dict[str, Any]:
+        db.forget_self_learning()
+        log_decision({"set_id": state.set_id, "kind": "feedback", "source": "user", "question": "reset",
+                      "answer": "self-learning reset", "reason": "listener cleared what NQ DJ taught itself"})
+        return evolve.status(db)
 
     def crowd_read(set_id: int, action: str, t: dict[str, Any] | None) -> dict[str, Any] | None:
         """Reading the room: two skips of the same genre in a row and the DJ moves on from it by itself,

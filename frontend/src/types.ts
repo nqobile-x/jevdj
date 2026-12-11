@@ -79,6 +79,25 @@ export interface TransitionPlan {
   edit?: { at_s: number; to_s: number; from_bar: number; to_bar: number } | null;
 }
 
+export interface EvolutionGeneration {
+  id: number;
+  ts: number;
+  n: number;
+  success: number;
+  verdict: "kept" | "rolled_back";
+  note: string | null;
+}
+
+export interface EvolutionStatus {
+  generation: number;
+  rollbacks: number;
+  mode: "steady" | "cautious";
+  window: { scored: number; size: number };
+  baseline: number | null;
+  genres: Record<string, { mixes: number; best_move: string; bonus: number }>;
+  history: EvolutionGeneration[];
+}
+
 export interface LearnedStyle {
   up: number;
   down: number;

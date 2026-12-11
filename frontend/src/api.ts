@@ -1,5 +1,5 @@
 import type {
-  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, Flair, Health, HistoryRow, LearnedStyle, MixStyle, NextChoiceCard, NextResponse, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TrackDetail, TrackSummary, TransitionPlan, Vibe, VoiceLine,
+  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, Health, HistoryRow, LearnedStyle, MixStyle, NextChoiceCard, NextResponse, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TrackDetail, TrackSummary, TransitionPlan, Vibe, VoiceLine,
 } from "./types";
 
 export const API = "/api";
@@ -177,6 +177,8 @@ export const api = {
   samplerPick: (body: { current_id?: number | null; track_id?: number | null; mode?: SamplerMode | null } = {}) =>
     post<SongSamplePick>("/sampler/pick", body),
   resetLearning: () => post("/learning/reset"),
+  evolution: () => req<EvolutionStatus>("/brain/evolution"),
+  resetEvolution: () => post<EvolutionStatus>("/brain/evolution/reset"),
   alternatives: (from_id: number, to_id: number, start_s: number | null, exclude: string[]) =>
     post<TransitionPlan[]>("/brain/alternatives", { from_id, to_id, start_s, exclude }),
   prelistenLog: (body: { score: number; style: string; issues: string[]; fixes: string[]; beat_error_ms: number | null;

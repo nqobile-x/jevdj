@@ -1418,3 +1418,16 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
 /* Live region for toasts: out of the page grid, so it never takes a row of the booth. */
 .toast-live { position: fixed; left: 0; right: 0; bottom: 0; height: 0; z-index: 50; pointer-events: none; }
 .toast-live .toast { pointer-events: auto; }
+
+/* ------------------------------------------------------------ self-improvement */
+.evo { display: grid; gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.evo-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.evo-head .btn { margin-left: auto; }
+.evo-mode { font: 600 10px/1 "JetBrains Mono", monospace; letter-spacing: 0.08em; padding: 3px 6px; border: 1px solid currentColor; }
+.evo-mode.steady { color: var(--green); }
+.evo-mode.cautious { color: var(--amber); }
+.evo-window { position: relative; height: 18px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.02); }
+.evo-window i { position: absolute; inset: 0 auto 0 0; background: rgba(255, 176, 32, 0.22); transition: width 0.3s ease; }
+.evo-window span { position: relative; display: block; padding: 0 6px; line-height: 16px; }
+.evo b.ok { color: var(--green); }
+@media (prefers-reduced-motion: reduce) { .evo-window i { transition: none; } }

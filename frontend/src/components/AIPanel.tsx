@@ -2,7 +2,7 @@ import type { AutoState } from "../audio/autodj";
 import type { Soundboard } from "../audio/soundboard";
 import { useEffect, useState } from "react";
 import { api, type CommandResult } from "../api";
-import type { BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, LearnedStyle, NextChoiceCard, QueueTuner, RadioStatus, SamplerBankItem, TasteDNA } from "../types";
+import type { BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, LearnedStyle, NextChoiceCard, QueueTuner, RadioStatus, SamplerBankItem, TasteDNA } from "../types";
 import { AskDJ } from "./AskDJ";
 import { SetList } from "./SetList";
 
@@ -84,6 +84,27 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
   const [profile, setProfile] = useState<CrateProfile | null>(null);
   const [training, setTraining] = useState(false);
   const [trainingSampler, setTrainingSampler] = useState(false);
+  const [evolution, setEvolution] = useState<EvolutionStatus | null>(null);
+  const [armReset, setArmReset] = useState(false);
+
+  useEffect(() => {
+    void api.evolution().then(setEvolution).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!armReset) return;
+    const t = window.setTimeout(() => setArmReset(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [armReset]);
+
+  const resetSelfLearning = () => {
+    if (!armReset) {
+      setArmReset(true);
+      return;
+    }
+    setArmReset(false);
+    void api.resetEvolution().then(setEvolution).catch(() => undefined);
+  };
 
   useEffect(() => {
     void api.learning().then((l) => {
@@ -189,8 +210,43 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
           ))}
         </>
       )}
+      {evolution && <SelfImprovement evo={evolution} armed={armReset} onReset={resetSelfLearning} />}
       <div className="dim small">Preferences and crate training guide NQ DJ's choice. Musical safety rules (keys, tempo) always win.</div>
     </div>
+  );
+}
+
+function SelfImprovement({ evo, armed, onReset }: { evo: EvolutionStatus; armed: boolean; onReset: () => void }) {
+  const genreRows = Object.entries(evo.genres).sort((a, b) => b[1].mixes - a[1].mixes).slice(0, 6);
+  const last = evo.history[evo.history.length - 1];
+  const pct = Math.round((evo.window.scored / evo.window.size) * 100);
+  return (
+    <section className="evo" aria-label="Self-improvement">
+      <div className="evo-head">
+        <span className="lbl">SELF-IMPROVEMENT</span>
+        <span className={`evo-mode ${evo.mode}`}>{evo.mode === "cautious" ? "PLAYING IT SAFE" : "LEARNING"}</span>
+        <button className={`btn tiny ${armed ? "warn" : ""}`} onClick={onReset} aria-label={armed ? "Tap again to reset self-learning" : "Reset self-learning"}>
+          {armed ? "TAP AGAIN" : "RESET SELF-LEARNING"}
+        </button>
+      </div>
+      <div className="mono small">
+        GEN <b>{evo.generation}</b> · ROLLBACKS <b>{evo.rollbacks}</b>
+        {evo.baseline !== null && <> · LANDING <b className="ok">{Math.round(evo.baseline * 100)}%</b></>}
+      </div>
+      <div className="evo-window" role="progressbar" aria-label="Mixes until the next self-check"
+        aria-valuemin={0} aria-valuemax={evo.window.size} aria-valuenow={evo.window.scored}>
+        <i style={{ width: `${Math.min(100, pct)}%` }} />
+        <span className="mono small">{evo.window.scored}/{evo.window.size} MIXES TO NEXT SELF-CHECK</span>
+      </div>
+      {last && <div className="dim small">Last check: {last.note}</div>}
+      {genreRows.length > 0 && genreRows.map(([fam, g]) => (
+        <div key={fam} className="learned-row">
+          <span>{fam.toUpperCase()}</span>
+          <span className="mono dim">{g.mixes} mixes · best {STYLE_LABEL[g.best_move] ?? g.best_move}</span>
+          <span className="bias"><i style={{ left: `${50 + g.bonus * 100}%` }} /></span>
+        </div>
+      ))}
+    </section>
   );
 }
 

@@ -222,13 +222,14 @@ class JevBrain:
         flair: str = "smooth",
         learned: dict[str, dict[str, float]] | None = None,
         rng: Any = None,
+        explore: float = 0.12,
     ) -> dict[str, Any]:
         eff_mix = rules.resolve_mix_style(a, b, phase, mix_style)
         eff_flair = rules.resolve_flair(a, b, phase, flair)
         mix_label = f"auto ({eff_mix})" if mix_style == "auto" else mix_style
         flair_label = f"auto ({eff_flair})" if flair == "auto" else flair
         bonus = {s: v["bonus"] for s, v in (learned or {}).items()}
-        rule_style = rules.pick_style(a, b, phase, recent_styles, mix_style, flair, bonus, rng)
+        rule_style = rules.pick_style(a, b, phase, recent_styles, mix_style, flair, bonus, rng, explore)
         default = rules.plan_transition(a, b, rule_style, start_s=start_s, mix_style=mix_style, flair=flair, rng=rng,
                                         phase=phase)
         # NQ DJ chooses only among moves that suit this pair at this flair level (guards stay in rules).
