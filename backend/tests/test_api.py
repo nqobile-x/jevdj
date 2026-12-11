@@ -338,3 +338,37 @@ def test_same_artist_is_only_a_tie_breaker():
     clash = {**track(4, 113, "2B", energy=0.55), "artist": "Kelvin Momo"}
     assert rules.pick_next(cur, [same, other], "build")["id"] == 3
     assert rules.pick_next(cur, [same, clash], "build")["id"] == 2  # a key clash is still worse
+
+
+def test_hot_cues_persistence_and_loudness_db(client):
+    c = client
+    db = c.app.state.db
+    tracks = c.get("/library").json()
+    tid = tracks[0]["id"]
+
+    res = c.post(f"/library/{tid}/cues", json={"hot_cues": [12.345, 48.0, None, 190.5]})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["hot_cues"] == [12.345, 48.0, None, 190.5]
+
+    reloaded = c.get(f"/library/{tid}").json()
+    assert reloaded["hot_cues"] == [12.345, 48.0, None, 190.5]
+
+    assert c.post("/library/999999/cues", json={"hot_cues": [1.0, None, None, None]}).status_code == 404
+
+    tid2 = tracks[1]["id"]
+    db._exec("UPDATE tracks SET loudness_db = ? WHERE id = ?", (-11.25, tid2))
+    summary = next(t for t in c.get("/library").json() if t["id"] == tid2)
+    assert summary["loudness_db"] == -11.25
+
+
+def test_order_queue_reorder(client):
+    c = client
+    tracks = c.get("/library").json()
+    ids = [t["id"] for t in tracks[:3]]
+    reversed_ids = list(reversed(ids))
+    res = c.post("/set/order/queue", json={"ids": reversed_ids})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["active"] is True
+    assert [item["id"] for item in body["items"]] == reversed_ids

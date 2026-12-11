@@ -6,7 +6,7 @@
 
 import { api } from "../api";
 import { Store } from "../store";
-import type { DeckId, Flair, MixStyle, NextResponse, TrackSummary, TransitionPlan, TransitionStyle, Vibe, VoiceLine } from "../types";
+import type { AlbumSessionStatus, DeckId, Flair, MixStyle, NextResponse, TrackSummary, TransitionPlan, TransitionStyle, Vibe, VoiceLine } from "../types";
 import type { Deck } from "./deck";
 import type { Engine } from "./engine";
 import { prelisten, type PrelistenReport } from "./prelisten";
@@ -38,6 +38,7 @@ export interface AutoState {
   voiceLine: VoiceLine | null;
   lastVoice: VoiceLine | null;
   history: number[];
+  album: AlbumSessionStatus | null;
 }
 
 const LOOKAHEAD_S = 4; // schedule the transition this far ahead of the mix point
@@ -49,7 +50,7 @@ export class AutoDJ {
   readonly store = new Store<AutoState>({
     enabled: false, status: "off", message: "", live: null, next: null, nextManual: false, plan: null,
     scheduled: null, barsToMix: null, mixProgress: null, vibe: "auto", mixStyle: "auto", flair: "auto", manualMix: false, lastMix: null, editArmed: null, ears: null, voiceOn: true, voiceLine: null,
-    lastVoice: null, history: [], fm: false,
+    lastVoice: null, history: [], fm: false, album: null,
   });
   private timer: number | null = null;
   private finishTimer: number | null = null;
@@ -91,6 +92,36 @@ export class AutoDJ {
   private livePaused(): boolean {
     const live = this.liveDeck();
     return !!live?.track && !live.playing && !live.state.loading && live.position() < live.state.duration - 0.5;
+  }
+
+  setAlbum(album: AlbumSessionStatus | null): void {
+    this.store.set({ album });
+  }
+
+  async startAlbumPlayback(trackId: number): Promise<void> {
+    await this.engine.resume();
+    const gen = ++this.generation;
+    this.setStatus("loading", { enabled: true, live: null, next: null, plan: null, message: "loading album..." });
+    if (this.timer === null) this.timer = window.setInterval(() => this.tick(), TICK_MS);
+    const deck = this.decks.A;
+    this.decks.B.stop();
+    this.decks.B.resetAutomation();
+    this.inflight++;
+    try {
+      await api.startSet(this.s.vibe).catch(() => undefined);
+      await deck.load(trackId);
+      if (gen !== this.generation) return;
+      deck.resetAutomation();
+      deck.setRate(1);
+      deck.play(this.engine.now + 0.08, 0);
+      this.startedAt[deck.id] = 0;
+      this.store.set({ enabled: true, live: deck.id, history: [] });
+      await this.onTrackStarted(deck, "album", "album");
+    } catch (e) {
+      if (gen === this.generation) this.fail(e);
+    } finally {
+      this.inflight--;
+    }
   }
 
   /** Mix length and flair live on the server (they survive a page reload): show what it is using. */
@@ -267,8 +298,26 @@ export class AutoDJ {
     // Logging the override must never block the re-pick.
     const res = await api.override(action, next.track.id, action === "veto" ? "user vetoed this pick" : "user asked for another option")
       .catch(() => undefined);
+    void api.boothEvent({ kind: "skip" }).catch(() => undefined);
     if (res?.say) this.announce(res.say);
     await this.prepareNext();
+  }
+
+  /** Instant crowd-pleaser: 2-beat vinyl spinback + dub siren + jump back to the drop/hook! */
+  reloadLive(): boolean {
+    const deck = this.liveDeck() ?? (this.decks.A.playing ? this.decks.A : this.decks.B.playing ? this.decks.B : null);
+    if (!deck?.track || !deck.playing) return false;
+    const now = this.engine.now;
+    const beat = deck.barLength() / 4;
+    const pos = deck.position(now);
+    const introHook = Math.max(deck.track.first_downbeat || 0, deck.track.intro_end || 0);
+    const target = pos > introHook + 4 * deck.barLength() ? introHook : Math.max(0, pos - 8 * deck.barLength());
+    const spinDur = Math.max(0.25, Math.min(0.9, 2 * beat));
+    deck.scheduleRewind(now + 0.02, spinDur, 2);
+    deck.scheduleJump(now + spinDur + 0.04, target);
+    this.soundboard?.trigger("dub_siren", "user", "wheel up reload");
+    void api.boothEvent({ kind: "reload" }).catch(() => undefined);
+    return true;
   }
 
   /** The listener steered the set ("more amapiano", "darker"): re-pick the lined-up track under the new request.
@@ -473,16 +522,20 @@ export class AutoDJ {
     const detail = await deck.load(next.track.id);
     if (gen !== this.generation) return;
     deck.resetAutomation();
+    const isAlbum = !!this.s.album?.active;
+    if (isAlbum) deck.setRate(1);
     const rawHookStart = Math.max(detail.first_downbeat || 0, (detail.intro_end || 0) - 2 * deck.barLength());
-    const startPos = this.s.mixStyle === "sample"
-      ? (detail.duration > 16 ? Math.min(detail.duration - 12, rawHookStart) : rawHookStart)
-      : (detail.first_downbeat || 0);
+    const startPos = isAlbum
+      ? 0
+      : this.s.mixStyle === "sample"
+        ? (detail.duration > 16 ? Math.min(detail.duration - 12, rawHookStart) : rawHookStart)
+        : (detail.first_downbeat || 0);
     deck.play(this.engine.now + 0.1, startPos);
     this.startedAt[deck.id] = startPos;
     this.store.set({ live: deck.id, next });
-    if (this.s.voiceOn) {
+    if (this.s.voiceOn && !(isAlbum && this.s.album?.mode === "purist")) {
       // Like Spotify's DJ: say hello over the opening bars.
-      api.voiceLine(null, detail.id, "intro").then((line) => {
+      api.voiceLine(null, detail.id, isAlbum ? "album_intro" : "intro").then((line) => {
         const at = this.engine.now + 2 * deck.barLength();
         void speak(this.engine, line, at);
         setTimeout(() => this.store.set({ lastVoice: { ...line } }), 2 * deck.barLength() * 1000);
@@ -493,9 +546,23 @@ export class AutoDJ {
 
   private async onTrackStarted(deck: Deck, transition: string | null, source: string | null): Promise<void> {
     const id = deck.track!.id;
+    const prevId = this.s.history.length ? this.s.history[this.s.history.length - 1] : null;
     this.store.set({ history: [...this.s.history, id].slice(-60) });
     this.excluded = [];
     await api.played(id, transition, source).catch(() => undefined);
+    const puristAlbum = !!this.s.album?.active && this.s.album.mode === "purist";
+    if (!puristAlbum) {
+      void api.checkProactive({ current_id: id, previous_id: prevId, speak: this.s.voiceOn })
+        .then((p) => {
+          if (p.should_speak && p.text) {
+            if (p.audio && this.s.voiceOn) {
+              void speak(this.engine, p.audio, this.engine.now + 1.2);
+            }
+            this.store.set({ lastVoice: p.audio ?? { text: p.text, source: "proactive", audio_url: null } });
+          }
+        })
+        .catch(() => undefined);
+    }
     await this.prepareNext();
   }
 
@@ -548,7 +615,7 @@ export class AutoDJ {
       if (plan.mix_out_s < minMixOut && minMixOut < live.state.duration - 8) {
         plan = { ...plan, mix_out_s: live.nextDownbeat(minMixOut) };
       }
-      inc.setGain(1); // a fresh track starts at unity gain; the pre-listen matches loudness
+      // Keep auto-gain trim computed on load so loudness stays matched at -14 dBFS
       this.preMixFxFired = false;
       this.lastPhraseBar = -1;
       this.setStatus("ready", { plan, message: "" });
@@ -560,6 +627,7 @@ export class AutoDJ {
   }
 
   private prefetchVoice(track: TrackSummary, mode: "next" | "switch" = "next", force = false): void {
+    if (this.s.album?.active && this.s.album.mode === "purist") return;
     const fm = this.s.fm;
     if (!this.s.voiceOn || (!force && !fm && this.tracksSinceVoice + 1 < this.voiceEvery)) return;
     const live = this.liveDeck();
@@ -670,13 +738,36 @@ export class AutoDJ {
     if (!out?.track || !inc.track || !plan || this.busy || this.s.status === "mixing") return;
     this.busy = true;
     try {
+      let sched: ScheduledTransition;
       let mixOut = plan.mix_out_s;
-      if (forceSoon || out.timeAt(mixOut) < this.engine.now + 0.25) {
-        // Missed it (tab was busy): take the next downbeat that is still safely in the future.
-        mixOut = out.nextDownbeat(out.position(this.engine.now + 0.5));
+      if (this.s.album?.active) {
+        const xf = Math.max(0, this.s.album.crossfade_s || 0);
+        const t0 = Math.max(this.engine.now + 0.05, out.timeAt(mixOut));
+        const end = t0 + Math.max(0.05, xf);
+        inc.setRate(1);
+        inc.resetAutomation();
+        out.resetAutomation(t0);
+        if (xf > 0) {
+          out.mix.gain.setValueAtTime(1, t0);
+          out.mix.gain.linearRampToValueAtTime(0, end);
+          inc.mix.gain.setValueAtTime(0, t0);
+          inc.mix.gain.linearRampToValueAtTime(1, end);
+        } else {
+          out.mix.gain.setValueAtTime(1, t0);
+          out.mix.gain.linearRampToValueAtTime(0, t0 + 0.02);
+          inc.mix.gain.setValueAtTime(1, t0);
+        }
+        inc.play(t0, 0);
+        sched = { style: plan.style, t0, bar: out.barLength(), bars: 1, inStart: t0, end };
+        this.startedAt[inc.id] = 0;
+      } else {
+        if (forceSoon || out.timeAt(mixOut) < this.engine.now + 0.25) {
+          // Missed it (tab was busy): take the next downbeat that is still safely in the future.
+          mixOut = out.nextDownbeat(out.position(this.engine.now + 0.5));
+        }
+        sched = runPlan(this.engine, out, inc, plan, mixOut, !forceSoon);
+        this.startedAt[inc.id] = plan.mix_in_s;
       }
-      const sched = runPlan(this.engine, out, inc, plan, mixOut, !forceSoon);
-      this.startedAt[inc.id] = plan.mix_in_s;
       this.setStatus("mixing", { scheduled: sched, mixProgress: 0, barsToMix: 0 });
       this.scheduleVoice(sched);
       if (this.finishTimer !== null) clearTimeout(this.finishTimer);
@@ -694,11 +785,15 @@ export class AutoDJ {
       this.finishTimer = null;
     }
     this.ramping = false;
+    const earsScore = this.s.ears?.report?.score ?? 8.2;
     this.store.set({
       lastMix: { style: plan.style, into: inc.track?.title ?? "", rated: null },
       ears: null,
       editArmed: plan.edit ? { at_s: plan.edit.at_s, to_s: plan.edit.to_s } : null,
     });
+    if (!this.s.album?.active) {
+      void api.boothEvent({ kind: "mix_landed", score: earsScore, style: plan.style, detail: inc.track?.title ?? "" }).catch(() => undefined);
+    }
     out.stop();
     out.resetAutomation();
     // Safety guarantee: if incoming deck stopped or wasn't playing yet, start it immediately so music never dies
@@ -724,6 +819,7 @@ export class AutoDJ {
    * current track plays; if time runs out the mix just goes ahead with the current plan.
    */
   private async earsCheck(gen: number): Promise<void> {
+    if (this.s.album?.active) return;
     const out = this.liveDeck();
     const inc = this.idleDeck();
     const plan0 = this.s.plan;
@@ -822,8 +918,9 @@ export class AutoDJ {
     }
     if (inc.track && inc.buffer) {
       inc.resetAutomation();
-      inc.setRate(syncRate(deck, inc));
-      const startOffset = this.s.plan?.mix_in_s ?? inc.track.first_downbeat ?? 0;
+      const isAlbum = !!this.s.album?.active;
+      inc.setRate(isAlbum ? 1 : syncRate(deck, inc));
+      const startOffset = isAlbum ? 0 : (this.s.plan?.mix_in_s ?? inc.track.first_downbeat ?? 0);
       inc.play(this.engine.now + 0.05, startOffset);
       this.startedAt[inc.id] = startOffset;
       this.store.set({ live: inc.id });
@@ -835,6 +932,10 @@ export class AutoDJ {
 
   private fail(e: unknown): void {
     const raw = e instanceof Error ? e.message : String(e);
+    if (/album complete/i.test(raw)) {
+      this.setStatus("ready", { next: null, plan: null, barsToMix: null, message: "Album finished" });
+      return;
+    }
     const isWarming = /warming up|409/i.test(raw);
     const msg = isWarming ? "warming up station - preparing next track..." : raw;
     this.setStatus(isWarming ? "choosing" : "error", { message: msg });

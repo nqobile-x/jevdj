@@ -3,9 +3,11 @@ export type Phase = Exclude<Vibe, "auto">;
 export type TransitionStyle =
   | "long_blend" | "quick_cut" | "filter_fade" | "echo_out" | "wash_out" | "brake" | "loop_roll"
   | "chop" | "tease" | "rewind" | "log_drum_swap" | "word_play" | "double_drop" | "siren_spin" | "stem_mashup"
-  | "smart_fade" | "smart_transition";
+  | "smart_fade" | "smart_transition" | "breakdown_bridge" | "loop_out";
 export type MixStyle = "auto" | "radio" | "club" | "quick" | "sample";
 export type Flair = "auto" | "smooth" | "creative" | "turnt";
+export type QueueTuner = "balanced" | "familiar" | "discovery" | "deep_cuts";
+export type DJPersona = "auto" | "mc" | "host" | "crate_digger" | "chill";
 export type DeckId = "A" | "B";
 
 export type TrackSource = "audius" | "youtube" | "tiktok";
@@ -27,25 +29,36 @@ export interface TrackSummary {
   energy: number;
   intro_end: number;
   outro_start: number;
+  loudness_db?: number | null;
   source?: TrackSource | null;
   permalink?: string | null;
+  artwork?: string | null;
+  album?: string | null;
+  track_number?: number | null;
+  disc_number?: number | null;
+  year?: number | null;
+  liked?: boolean | number;
 }
 
 export interface TrackDetail extends TrackSummary {
   energy_bars: number[];
   vocal_bars: number[];
   downbeats: number[];
+  hot_cues?: (number | null)[] | null;
 }
 
 export interface NextResponse {
   track: TrackSummary;
-  source: "jev" | "rules" | "order";
+  source: "jev" | "rules" | "order" | "album";
   confidence: number | null;
   reason: string;
   fallback: string | null;
   decision_ids: number[];
   phase: Phase;
   candidates: number;
+  album_index?: number;
+  album_total?: number;
+  album_mode?: "purist" | "party";
 }
 
 export interface TransitionPlan {
@@ -152,9 +165,126 @@ export interface Health {
   vibe: Vibe;
   mix_style?: MixStyle;
   flair?: Flair;
+  tuner?: QueueTuner;
+  persona?: DJPersona;
+  album?: AlbumSessionStatus;
+  momentum?: BoothMomentum;
   app?: string;
   listener?: string;
   needs_name?: boolean;
+}
+
+export interface NextChoiceCard {
+  tag: "smooth" | "lift" | "wildcard";
+  label: string;
+  accent: "cyan" | "amber" | "hot";
+  pitch: string;
+  track: TrackSummary;
+}
+
+export interface TransitionGrade {
+  label: string;
+  score: number;
+  style: string;
+  detail?: string;
+}
+
+export interface BoothStats {
+  best_streak: number;
+  total_seamless: number;
+  total_reloads: number;
+  total_bridges: number;
+  total_albums: number;
+  total_hypes: number;
+  total_roulettes: number;
+  unlocked: string[];
+}
+
+export interface BoothMomentum {
+  hype: number;
+  streak: number;
+  rank: string;
+  last_grade: TransitionGrade | null;
+  stats: BoothStats;
+  newly_unlocked?: { id: string; label: string }[];
+}
+
+export interface RouletteResult {
+  id: string;
+  label: string;
+  detail: string;
+  vibe: Vibe;
+  tuner: QueueTuner;
+  mix_style: MixStyle;
+  mc_line: string;
+  momentum: BoothMomentum;
+}
+
+export interface AlbumGroup {
+  key: string;
+  title: string;
+  artist: string;
+  year?: number | null;
+  artwork?: string | null;
+  track_count: number;
+  duration_s: number;
+  tracks: TrackSummary[];
+}
+
+export interface AlbumSessionStatus {
+  active: boolean;
+  title: string | null;
+  artist: string | null;
+  mode: "purist" | "party";
+  crossfade_s: number;
+  track_ids: number[];
+  pending_count: number;
+  index: number;
+  track_count: number;
+  artwork: string | null;
+  year: number | null;
+}
+
+export interface SessionPreset {
+  id: string;
+  title: string;
+  subtitle: string;
+  vibe: Vibe;
+  tuner: QueueTuner;
+  steer_genre?: string | null;
+  steer_mood?: "dark" | "bright" | null;
+  track_count: number;
+}
+
+export interface TasteDNA {
+  total_plays: number;
+  total_minutes: number;
+  bpm_range: { min: number; median: number; max: number } | null;
+  top_keys: { camelot: string; count: number }[];
+  top_genres: { genre: string; count: number; pct: number }[];
+  top_artists: { artist: string; count: number }[];
+  loved_tracks: TrackSummary[];
+  top_moves: ({ style: string; up: number; down: number; n: number; bonus: number })[];
+  liked_count: number;
+  album_count: number;
+}
+
+export interface ChatMessage {
+  id: number;
+  ts: number;
+  set_id?: number | null;
+  role: "user" | "dj";
+  text: string;
+  action?: string | null;
+  chips: string[];
+}
+
+export interface ProactiveReply {
+  should_speak: boolean;
+  trigger: string | null;
+  text: string;
+  chips: string[];
+  audio?: VoiceLine | null;
 }
 
 /** One played track in the set history (title etc. are null once a track has been removed). */
@@ -187,7 +317,13 @@ export type ServerEvent =
   | { type: "flair"; flair: Flair }
   | { type: "source_progress"; source: string; id: string; stage: string; title?: string; track_id?: number; error?: string }
   | ({ type: "radio" } & RadioStatus)
-  | ({ type: "order" } & OrderStatus);
+  | ({ type: "order" } & OrderStatus)
+  | ({ type: "album" } & AlbumSessionStatus)
+  | { type: "tuner"; tuner: QueueTuner }
+  | { type: "persona"; persona: DJPersona }
+  | { type: "like"; track_id: number; liked: boolean }
+  | { type: "chat"; message: ChatMessage }
+  | ({ type: "momentum" } & BoothMomentum);
 
 export type OrderShape = "auto" | "journey" | "build" | "peak" | "wave" | "chill";
 

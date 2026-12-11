@@ -1,5 +1,5 @@
 import type {
-  CrateProfile, Decision, Flair, Health, HistoryRow, LearnedStyle, MixStyle, NextResponse, OrderShape, OrderStatus, RadioStatus, SamplerBankItem, SamplerMode, ServerEvent, SongSamplePick, TrackDetail, TrackSummary, TransitionPlan, Vibe, VoiceLine,
+  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, Flair, Health, HistoryRow, LearnedStyle, MixStyle, NextChoiceCard, NextResponse, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TrackDetail, TrackSummary, TransitionPlan, Vibe, VoiceLine,
 } from "./types";
 
 export const API = "/api";
@@ -21,6 +21,10 @@ export interface CommandResult {
   mix_style?: MixStyle;
   genre?: string;
   steer?: SteerState;
+  chips?: string[];
+  tuner?: QueueTuner;
+  persona?: DJPersona;
+  album?: AlbumSessionStatus;
 }
 
 /** The DJ may answer a skip on its own: two skips of one genre and it moves on, and says so. */
@@ -103,6 +107,8 @@ export const api = {
   setMixStyle: (mix_style: MixStyle) => post("/set/mix-style", { mix_style }),
   grid: (id: number, shift_s: number, source: "user" | "beatlock") =>
     post<TrackDetail>(`/library/${id}/grid`, { shift_s, source }),
+  saveHotCues: (id: number, hot_cues: (number | null)[]) =>
+    post<TrackDetail>(`/library/${id}/cues`, { hot_cues }),
   openFolder: () => post<{ opened: string }>("/library/open-folder"),
   libraryErrors: () => req<TrackSummary[]>("/library?errors=true").then((l) => l.filter((t) => (t as TrackSummary & { error?: string }).error)),
   /** Upload files into MUSIC_DIR with progress (0..1). */
@@ -123,7 +129,7 @@ export const api = {
   played: (track_id: number, transition: string | null, source: string | null) =>
     post("/history/played", { track_id, transition, source }),
   decisions: (limit = 80) => req<Decision[]>(`/decisions?limit=${limit}`),
-  voiceLine: (current_id: number | null, next_id: number, mode: "intro" | "next" | "switch" | "ident" = "next") =>
+  voiceLine: (current_id: number | null, next_id: number, mode: "intro" | "next" | "switch" | "ident" | "album_intro" | "album_mid" | "album_outro" = "next") =>
     post<VoiceLine>("/voice/line", { current_id, next_id, mode }),
   history: () => req<HistoryRow[]>("/history"),
   profile: () => req<{ name: string; needs_name: boolean }>("/profile"),
@@ -150,6 +156,7 @@ export const api = {
   order: () => req<OrderStatus>("/set/order"),
   setOrder: (active: boolean, shape: OrderShape | null, current_id: number | null, pin_next_id: number | null = null) =>
     post<OrderStatus>("/set/order", { active, shape, current_id, pin_next_id }),
+  setOrderQueue: (ids: number[]) => post<OrderStatus>("/set/order/queue", { ids }),
   feedback: (value: 1 | -1, style: string, note?: string) =>
     post<{ learned: Record<string, LearnedStyle> }>("/feedback", { kind: "transition", value, style, note }),
   samplerFeedback: (value: 1 | -1, style: string, note?: string) =>
@@ -183,6 +190,30 @@ export const api = {
     track_id: number | null = null,
     slice_s: number | null = null,
   ) => post<{ decision_id: number }>("/brain/soundboard", { pad, label, source, reason, mode, track_id, slice_s }),
+  albums: () => req<AlbumGroup[]>("/albums"),
+  searchOnlineAlbums: (q: string) => req<Record<string, unknown>[]>(`/sources/albums/search?q=${encodeURIComponent(q)}&limit=8`),
+  albumStatus: () => req<AlbumSessionStatus>("/album"),
+  startAlbum: (body: { track_ids?: number[]; album_url?: string; title?: string; artist?: string; mode?: "purist" | "party"; crossfade_s?: number; start_index?: number }) =>
+    post<AlbumSessionStatus>("/album/start", body),
+  setAlbumMode: (body: { mode?: "purist" | "party"; crossfade_s?: number }) => post<AlbumSessionStatus>("/album/mode", body),
+  stopAlbum: () => post<AlbumSessionStatus>("/album/stop"),
+  toggleLike: (trackId: number) => post<TrackSummary>(`/library/${trackId}/like`),
+  tasteDna: () => req<TasteDNA>("/taste/dna"),
+  setTuner: (tuner: QueueTuner) => post<{ tuner: QueueTuner }>("/set/tuner", { tuner }),
+  setPersona: (persona: DJPersona) => post<{ persona: DJPersona }>("/set/persona", { persona }),
+  sessionPresets: () => req<SessionPreset[]>("/sessions/presets"),
+  startSession: (preset_id: string) => post<{ preset: SessionPreset; vibe: Vibe; tuner: QueueTuner; steer: SteerState; message: string }>("/sessions/start", { preset_id }),
+  pushQueue: (track_id: number, position: "next" | "end") => post<OrderStatus>("/set/queue/push", { track_id, position }),
+  chatHistory: (limit = 40) => req<ChatMessage[]>(`/voice/chat?limit=${limit}`),
+  clearChat: () => req<{ ok: boolean }>("/voice/chat", { method: "DELETE" }),
+  checkProactive: (body: { current_id: number | null; previous_id?: number | null; speak?: boolean }) =>
+    post<ProactiveReply>("/brain/proactive", body),
+  nextChoices: (body: { current_id: number | null; history: number[]; exclude?: number[] }) =>
+    post<NextChoiceCard[]>("/brain/choices", body),
+  boothMomentum: () => req<BoothMomentum>("/booth/momentum"),
+  boothEvent: (body: { kind: string; score?: number; style?: string; detail?: string }) =>
+    post<BoothMomentum>("/booth/event", body),
+  spinRoulette: () => post<RouletteResult>("/booth/roulette"),
 };
 
 /** Reconnecting WebSocket for /events. */

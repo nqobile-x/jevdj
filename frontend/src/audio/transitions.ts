@@ -12,7 +12,7 @@ export const STYLE_BARS: Record<TransitionStyle, number> = {
   long_blend: 32, quick_cut: 4, filter_fade: 16, echo_out: 8, wash_out: 8, brake: 2, loop_roll: 4,
   chop: 8, tease: 8, rewind: 2,
   log_drum_swap: 16, word_play: 8, double_drop: 16, siren_spin: 2, stem_mashup: 16, smart_fade: 16,
-  smart_transition: 16,
+  smart_transition: 16, breakdown_bridge: 16, loop_out: 8,
 };
 
 export interface ScheduledTransition {
@@ -444,6 +444,53 @@ export function scheduleTransition(
       o.hp.exponentialRampToValueAtTime(1850, at(bars));
       o.mix.setValueAtTime(dualVox ? 0.82 : 0.9, at(half));
       o.mix.linearRampToValueAtTime(0.5, at(half + (bars - half) * 0.5));
+      o.mix.linearRampToValueAtTime(0, at(bars));
+      break;
+    }
+
+    case "breakdown_bridge": {
+      // Melodic/electronic handoff: sweep outgoing into reverb wash bars 0..11 while incoming builds with lows killed,
+      // then slam the bass swap at bar 12 as the incoming drop lands.
+      const dropBar = Math.min(bars - 2, Math.max(4, bars - 4));
+      o.hp.setValueAtTime(10, at(0));
+      o.hp.exponentialRampToValueAtTime(420, at(dropBar));
+      o.rev.setValueAtTime(0, at(0));
+      o.rev.linearRampToValueAtTime(0.45, at(dropBar));
+      i.mix.setValueAtTime(0, at(0));
+      i.mix.linearRampToValueAtTime(1, at(dropBar));
+      i.low.setValueAtTime(KILL_DB, at(0));
+      i.high.setValueAtTime(-6, at(0));
+      i.high.linearRampToValueAtTime(0, at(dropBar));
+      const swapStart = Math.max(at(0), at(dropBar) - bar / 4);
+      o.low.setValueAtTime(0, swapStart);
+      o.low.linearRampToValueAtTime(KILL_DB, at(dropBar));
+      i.low.setValueAtTime(KILL_DB, swapStart);
+      i.low.linearRampToValueAtTime(0, at(dropBar));
+      o.rev.setValueAtTime(0.45, at(dropBar));
+      o.rev.linearRampToValueAtTime(0, at(bars));
+      o.mix.setValueAtTime(1, at(dropBar));
+      o.mix.linearRampToValueAtTime(0, at(bars));
+      break;
+    }
+
+    case "loop_out": {
+      // Tight tail loop (handled by plan.loop): HPF sweep + dub echo tail while incoming enters clean.
+      const half = Math.max(2, Math.floor(bars / 2));
+      out.echoDelay.delayTime.setValueAtTime(Math.min(3.9, (bar / 4) * 0.75), at(0));
+      o.hp.setValueAtTime(10, at(0));
+      o.hp.exponentialRampToValueAtTime(1400, at(bars));
+      o.send.setValueAtTime(0, at(0));
+      o.send.linearRampToValueAtTime(0.42, at(bars - 1));
+      o.send.linearRampToValueAtTime(0, at(bars));
+      i.mix.setValueAtTime(0, at(0));
+      i.mix.linearRampToValueAtTime(1, at(half));
+      i.low.setValueAtTime(KILL_DB, at(0));
+      const swapStart = Math.max(at(0), at(half) - bar / 4);
+      o.low.setValueAtTime(0, swapStart);
+      o.low.linearRampToValueAtTime(KILL_DB, at(half));
+      i.low.setValueAtTime(KILL_DB, swapStart);
+      i.low.linearRampToValueAtTime(0, at(half));
+      o.mix.setValueAtTime(1, at(half));
       o.mix.linearRampToValueAtTime(0, at(bars));
       break;
     }

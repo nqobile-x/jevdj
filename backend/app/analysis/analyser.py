@@ -10,6 +10,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -46,12 +47,34 @@ class TrackAnalysis:
     downbeats: list[float] = field(default_factory=list)
     intro_end: float = 0.0
     outro_start: float = 0.0
+    loudness_db: float = -14.0
+    album: str = ""
+    track_number: int | None = None
+    disc_number: int | None = None
+    year: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 # ---------------------------------------------------------------- metadata
+
+def _parse_leading_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = re.match(r"\s*(\d+)", str(raw))
+    return int(m.group(1)) if m else None
+
+
+def _parse_year(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = re.search(r"\b(19\d{2}|20\d{2}|2100)\b", str(raw))
+    return int(m.group(1)) if m else None
+
+
+_GENERIC_FOLDERS = {"music", "downloads", "streams", "audius", "desktop", "library", "tracks", "songs", "audio", "my music"}
+
 
 def read_tags(path: str) -> dict[str, str]:
     title = artist = genre = ""
@@ -80,6 +103,35 @@ def read_tags(path: str) -> dict[str, str]:
         else:
             title = stem
     return {"title": clean_tag(title), "artist": clean_tag(artist), "genre": genre.strip().lower()}
+
+
+def read_album_tags(path: str) -> dict[str, Any]:
+    """Extract album, track_number, disc_number, and release year from tags or folder structure."""
+    album = ""
+    track_number: int | None = None
+    disc_number: int | None = None
+    year: int | None = None
+    try:
+        from mutagen import File as MutagenFile
+
+        tags = MutagenFile(path, easy=True)
+        if tags is not None and tags.tags is not None:
+            album = (tags.get("album") or [""])[0]
+            track_number = _parse_leading_int((tags.get("tracknumber") or [None])[0])
+            disc_number = _parse_leading_int((tags.get("discnumber") or [None])[0])
+            year = _parse_year((tags.get("date") or tags.get("year") or [None])[0])
+    except Exception:
+        pass
+    stem = Path(path).stem
+    num_m = re.match(r"^(\d{1,3})[\s._-]+(.+)$", stem)
+    if num_m and track_number is None:
+        track_number = int(num_m.group(1))
+    album_clean = clean_tag(album) if album else ""
+    if not album_clean and track_number is not None:
+        parent = Path(path).parent.name
+        if parent and parent.lower() not in _GENERIC_FOLDERS:
+            album_clean = clean_tag(parent)
+    return {"album": album_clean, "track_number": track_number, "disc_number": disc_number, "year": year}
 
 
 def _squash(s: str) -> str:
@@ -349,6 +401,7 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     # Tempo and beat grid from mel onsets of the full mix.
     onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP)
     tags = read_tags(path)
+    alb_tags = read_album_tags(path)
     # The genre tag sets the tracker's tempo prior: drum & bass starts its search near 172, not 118.
     tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=HOP,
                                            start_bpm=tempo_prior(tags["genre"]), units="time")
@@ -389,7 +442,8 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     bar_db = per_bar(rms_db, downbeats, duration, sr)
     lo, hi = np.percentile(bar_db, 5), np.max(bar_db)
     energy_bars = np.clip((bar_db - lo) / max(hi - lo, 1e-6), 0, 1)
-    loud = float(np.clip((np.percentile(rms_db, 75) + 30) / 24, 0, 1))
+    loudness_db = float(np.percentile(rms_db, 75)) if len(rms_db) else -14.0
+    loud = float(np.clip((loudness_db + 30) / 24, 0, 1))
     perc_ratio = float(np.sum(mag_p) / (np.sum(mag_p) + np.sum(mag_h) + 1e-9))
     perc_score = float(np.clip((perc_ratio - 0.2) / 0.4, 0, 1))
     bpm = 60.0 / period
@@ -434,4 +488,9 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
         downbeats=[round(float(v), 4) for v in downbeats],
         intro_end=round(intro_end, 3),
         outro_start=round(outro_start, 3),
+        loudness_db=round(loudness_db, 2),
+        album=alb_tags["album"],
+        track_number=alb_tags["track_number"],
+        disc_number=alb_tags["disc_number"],
+        year=alb_tags["year"],
     )

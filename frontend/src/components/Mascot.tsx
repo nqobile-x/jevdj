@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 
-export type MascotMood = "sleep" | "idle" | "thinking" | "mixing" | "talking" | "listening";
+import type { BoothMomentum } from "../types";
+
+export type MascotMood = "sleep" | "idle" | "thinking" | "mixing" | "talking" | "listening" | "hype";
 
 interface Props {
   mood: MascotMood;
@@ -10,6 +12,8 @@ interface Props {
   analyser: AnalyserNode; // master output: the avatar reacts to what you actually hear
   onAir: boolean; // NQ FM (radio) mode
   name: string; // who NQ DJ is playing for
+  momentum?: BoothMomentum | null;
+  barsToMix?: number | null;
 }
 
 const CUSTOM = ["/mascot.svg", "/mascot.png", "/mascot.gif", "/mascot.webp"];
@@ -34,7 +38,7 @@ const TAIL_SPOTS: [number, number][] = [[95, 104], [100, 96], [104, 87], [106, 7
  * beat and flicks through a transition, the eyes blink, look around while thinking and close for a
  * nap when nothing plays. Drop your own art at frontend/public/mascot.(svg|png|gif|webp) to replace it.
  */
-export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name }: Props) {
+export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name, momentum, barsToMix }: Props) {
   const [custom, setCustom] = useState<string | null>(null);
   const bars = useRef<(SVGRectElement | null)[]>([]);
   const halo = useRef<SVGCircleElement>(null);
@@ -109,7 +113,7 @@ export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name }: P
 
   const beat = bpm > 0 ? 60 / bpm : 0.5;
   const style = { ["--beat" as string]: `${beat}s`, ["--xf" as string]: `${(crossfader - 0.5) * 24}deg` };
-  const music = mood === "idle" || mood === "mixing";
+  const music = mood === "idle" || mood === "mixing" || mood === "hype";
   const barW = PLATE.w / (BANDS.length - 1);
   const red = onAir || mood === "listening";
 
@@ -230,6 +234,19 @@ export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name }: P
         <span className="booth-name">NQ DJ</span>
         <span className="jog b" />
       </div>
+      {barsToMix != null && barsToMix > 0 && barsToMix <= 8 && (
+        <div className="drop-pulse mono">DROP IN {Math.ceil(barsToMix)} BARS</div>
+      )}
+      {momentum && (
+        <div className="hype-meter" title={`Rank: ${momentum.rank}`}>
+          <div className="hype-bar"><i style={{ width: `${momentum.hype}%` }} /></div>
+          <div className="hype-meta mono">
+            <span>HYPE {momentum.hype}%</span>
+            {momentum.streak > 0 && <span className="hot">STREAK {momentum.streak}</span>}
+          </div>
+          <div className="hype-rank mono dim">{momentum.rank}</div>
+        </div>
+      )}
     </div>
   );
 }

@@ -84,6 +84,14 @@ REPLIES: dict[str, list[str]] = {
     "love": ["Noted{c}, I'll play more like this.", "You've got taste{c}. I'm remembering that one.",
              "Fire, right{c}? More of this coming."],
     "who": ["I'm NQ DJ{c}: your DJ, your station, mixing live.", "NQ DJ{c}. I pick the tracks and I ride the faders."],
+    "play_album": ["Locking in the album {album}{c}.", "Starting {album} from the top{c}."],
+    "album_not_found": ["I couldn't find an album matching {query} in your crate{c}."],
+    "album_mode": ["Switched album listening to {album_mode} mode{c}."],
+    "album_stop": ["Stepping out of album mode{c}. Back to live mixing."],
+    "tuner": ["Queue tuner set to {tuner}{c}.", "Got it{c}, leaning into {tuner} picks from here."],
+    "persona": ["Switching mic style to {persona}{c}.", "You got it{c}, {persona} mode on the mic."],
+    "reload": ["PULL IT UP{c}! Running that drop back!", "WHEEL UP{c}! That one deserves a second hit!"],
+    "roulette": ["Spinning the wheel{c} - let's see where the booth lands!", "Vibe roulette locked{c} - watch this pivot!"],
     "unknown": ["I didn't catch that{c}. Try: switch it up, mix now, or play a track by name.",
                 "Say again{c}? You can ask me to switch it up, mix now, or play something."],
 }
@@ -211,6 +219,36 @@ def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[
         return {"action": "sample_now"}
     if _has(t, "auto off", "stop auto", "manual mode", "i'll mix", "let me mix", "take over"):
         return {"action": "auto_off"}
+    if _has(t, "wheel up", "reload", "pull it up", "run it back", "rewind that"):
+        return {"action": "reload"}
+    if _has(t, "roulette", "spin the wheel", "vibe roulette", "challenge me"):
+        return {"action": "roulette"}
+    if _has(t, "exit album", "stop album", "leave album", "album off"):
+        return {"action": "album_stop"}
+    if _has(t, "purist mode", "gapless mode", "album purist"):
+        return {"action": "album_mode", "mode": "purist"}
+    if _has(t, "listening party", "party mode", "album party"):
+        return {"action": "album_mode", "mode": "party"}
+    if _has(t, "discovery mode", "discover mode", "new music mode"):
+        return {"action": "tuner", "tuner": "discovery"}
+    if _has(t, "familiar mode", "heavy rotation", "my favorites", "my favourites"):
+        return {"action": "tuner", "tuner": "familiar"}
+    if _has(t, "deep cuts", "deep cut mode", "crate dig"):
+        return {"action": "tuner", "tuner": "deep_cuts"}
+    if _has(t, "balanced mode", "normal queue"):
+        return {"action": "tuner", "tuner": "balanced"}
+    if _has(t, "act like an mc", "mc mode", "club mc"):
+        return {"action": "persona", "persona": "mc"}
+    if _has(t, "chill host", "chill mode", "late night host"):
+        return {"action": "persona", "persona": "chill"}
+    if _has(t, "crate digger", "selector mode"):
+        return {"action": "persona", "persona": "crate_digger"}
+    if _has(t, "radio host", "host mode"):
+        return {"action": "persona", "persona": "host"}
+    m_alb = re.search(r"(?:play|put on|start|listen to)\s+(?:the\s+)?album\s+(.+)$", t)
+    if m_alb:
+        return {"action": "play_album", "query": m_alb.group(1).strip(),
+                "mode": "party" if _has(t, "party", "talk") else "purist"}
     if _has(t, "auto on", "start auto", "auto mode", "take the decks", "you mix", "start the set", "start the mix",
             "start mixing", "start the party", "let's go", "lets go"):
         return {"action": "auto_on"}
@@ -369,4 +407,6 @@ def reply(cmd: dict[str, Any], listener: str = "", rng: random.Random | None = N
         shape=cmd.get("shape", "auto"), mode=cmd.get("mode", "auto"), mix_style=cmd.get("mix_style", "sample"),
         genre=cmd.get("genre", "that"), reason=cmd.get("reason") or "it fit the key, the tempo and the energy",
         minutes=cmd.get("minutes", 0), played=cmd.get("played", 0), recap=cmd.get("text") or "Nothing to recap yet, we are just getting started.",
+        album=cmd.get("album", "that album"), album_mode=cmd.get("mode", "purist"),
+        tuner=cmd.get("tuner", "balanced").replace("_", " "), persona=cmd.get("persona", "auto").replace("_", " "),
     )

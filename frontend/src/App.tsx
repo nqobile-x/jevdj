@@ -17,7 +17,7 @@ import { Splitter } from "./components/Splitter";
 import { TopBar } from "./components/TopBar";
 import { loadPrefs, savePrefs } from "./prefs";
 import { useStore } from "./store";
-import type { Decision, DeckId, Health, OrderShape, OrderStatus, Phase, RadioStatus, SamplerMode, ServerEvent, TrackSummary } from "./types";
+import type { AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, Decision, DeckId, DJPersona, Health, NextChoiceCard, OrderShape, OrderStatus, Phase, QueueTuner, RadioStatus, SamplerMode, ServerEvent, TrackSummary } from "./types";
 
 const AMBER = "#ffb000";
 const CYAN = "#00e5ff";
@@ -81,6 +81,14 @@ export default function App() {
   const [sourceStatus, setSourceStatus] = useState<Record<string, { stage: string; error?: string; track_id?: number; title?: string }>>({});
   const [radio, setRadio] = useState<RadioStatus | null>(null);
   const [order, setOrder] = useState<OrderStatus | null>(null);
+  const [tuner, setTuner] = useState<QueueTuner>("balanced");
+  const [persona, setPersona] = useState<DJPersona>("auto");
+  const [album, setAlbum] = useState<AlbumSessionStatus | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [momentum, setMomentum] = useState<BoothMomentum | null>(null);
+  const [choices, setChoices] = useState<NextChoiceCard[]>([]);
+  const [hypeFlash, setHypeFlash] = useState(false);
+  const [rouletteSpinning, setRouletteSpinning] = useState(false);
   const stationKey = useRef<string>("");
   const toastTimer = useRef<number | null>(null);
   const appRef = useRef<HTMLDivElement>(null);
@@ -99,10 +107,10 @@ export default function App() {
       .catch(() => undefined);
   }, []);
 
-  // Start the ears once audio is allowed (first click), and follow the MATCH toggle.
+  // Start the ears once audio is allowed (first click), and follow the MATCH toggle (disabled in Album Mode).
   useEffect(() => {
-    lock.enabled = autoMatch || auto.store.get().enabled;
-  }, [autoMatch, lock, auto, autoState.enabled]);
+    lock.enabled = (autoMatch || auto.store.get().enabled) && !autoState.album?.active;
+  }, [autoMatch, lock, auto, autoState.enabled, autoState.album?.active]);
 
   useEffect(() => {
     loadLibrary();
@@ -110,11 +118,19 @@ export default function App() {
       setHealth(h);
       setPhase(h.phase);
       auto.applyServerSettings(h); // the server remembers MIX and FLAIR across reloads
+      if (h.tuner) setTuner(h.tuner);
+      if (h.persona) setPersona(h.persona);
+      if (h.album) {
+        setAlbum(h.album);
+        auto.setAlbum(h.album);
+      }
+      if (h.momentum) setMomentum(h.momentum);
       setListener(h.listener ?? "");
       if (h.needs_name) setAskName(true); // first run on this machine: NQ DJ asks who is listening
     }).catch(() => notify("NQ DJ backend not reachable - start it (see README) or use the desktop app"));
     api.decisions().then(setDecisions).catch(() => undefined);
     api.order().then(setOrder).catch(() => undefined);
+    api.chatHistory().then(setChatMessages).catch(() => undefined);
     void soundboard.syncLearning();
     return connectEvents((e: ServerEvent) => {
       switch (e.type) {
@@ -184,6 +200,36 @@ export default function App() {
         case "flair":
           auto.applyServerSettings({ flair: e.flair });
           break;
+        case "album": {
+          const { type: _t, ...st } = e;
+          void _t;
+          setAlbum(st);
+          auto.setAlbum(st);
+          break;
+        }
+        case "tuner":
+          setTuner(e.tuner);
+          break;
+        case "persona":
+          setPersona(e.persona);
+          break;
+        case "like":
+          setTracks((prev) => prev.map((t) => (t.id === e.track_id ? { ...t, liked: e.liked } : t)));
+          break;
+        case "chat":
+          setChatMessages((prev) => (prev.some((m) => m.id === e.message.id) ? prev : [...prev, e.message].slice(-40)));
+          break;
+        case "momentum": {
+          const { type: _t, ...mom } = e;
+          void _t;
+          setMomentum(mom);
+          if (mom.newly_unlocked?.length) {
+            notify(`UNLOCKED: ${mom.newly_unlocked.map((m) => m.label).join(", ")}`);
+            setHypeFlash(true);
+            window.setTimeout(() => setHypeFlash(false), 3000);
+          }
+          break;
+        }
       }
     }, setWsUp);
   }, [loadLibrary, notify, auto, soundboard]);
@@ -256,6 +302,7 @@ export default function App() {
       else if (k === "w") decks.B.cue();
       else if (k === "m") void auto.mixNow();
       else if (k === "n") void auto.veto("pick_another");
+      else if (k === "r") triggerReload();
       else {
         const pad = SOUND_PADS.find((p) => p.key === e.key);
         if (pad) {
@@ -310,6 +357,16 @@ export default function App() {
     }
   };
 
+  const reorderOrderQueue = async (ids: number[]) => {
+    try {
+      const st = await api.setOrderQueue(ids);
+      setOrder(st);
+      if (autoState.enabled) void auto.replan();
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
   const addFiles = async (files: File[]) => {
     setUpload(0);
     try {
@@ -353,6 +410,57 @@ export default function App() {
     }).catch((e: unknown) => notify(`Mix in failed: ${(e as Error).message}`));
   };
 
+  const flashHype = useCallback(() => {
+    setHypeFlash(true);
+    window.setTimeout(() => setHypeFlash(false), 3000);
+  }, []);
+
+  const triggerReload = useCallback(() => {
+    void engine.resume();
+    if (auto.reloadLive()) {
+      flashHype();
+      notify("WHEEL UP! Running that drop back!");
+    } else {
+      notify("Play a track first to reload its drop");
+    }
+  }, [engine, auto, flashHype, notify]);
+
+  const triggerHypeTap = async () => {
+    flashHype();
+    try {
+      const m = await api.boothEvent({ kind: "hype_tap" });
+      setMomentum(m);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const triggerRoulette = async () => {
+    if (rouletteSpinning) return;
+    setRouletteSpinning(true);
+    try {
+      const [res] = await Promise.all([
+        api.spinRoulette(),
+        new Promise((r) => setTimeout(r, 450)),
+      ]);
+      setTuner(res.tuner);
+      setMomentum(res.momentum);
+      flashHype();
+      notify(`ROULETTE: ${res.label}`);
+      if (autoState.enabled) void auto.replan();
+      else await auto.enable();
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setRouletteSpinning(false);
+    }
+  };
+
+  const pickChoice = async (trackId: number) => {
+    flashHype();
+    await auto.manualNext(trackId);
+    notify("Locked in your Next Drop!");
+  };
   const toggleAuto = async () => {
     if (autoState.enabled) auto.disable();
     else {
@@ -437,8 +545,154 @@ export default function App() {
         if (r.steer) notify(r.steer.active ? `REQUEST: ${r.steer.summary.toUpperCase()}` : "OPEN LANE: NQ DJ PICKS");
         void auto.steer();
         break;
+      case "tuner":
+        if (r.tuner) {
+          setTuner(r.tuner);
+          if (st.enabled) void auto.replan();
+        }
+        break;
+      case "persona":
+        if (r.persona) setPersona(r.persona);
+        break;
+      case "play_album":
+        if (r.album) {
+          setAlbum(r.album);
+          auto.setAlbum(r.album);
+        }
+        if (r.track_id) void auto.startAlbumPlayback(r.track_id);
+        break;
+      case "album_mode":
+        if (r.album) {
+          setAlbum(r.album);
+          auto.setAlbum(r.album);
+        }
+        break;
+      case "album_stop":
+        setAlbum(null);
+        auto.setAlbum(null);
+        break;
+      case "start_session":
+        if (st.enabled) void auto.replan();
+        break;
+      case "reload":
+        triggerReload();
+        break;
+      case "roulette":
+        flashHype();
+        if (st.enabled) void auto.replan();
+        break;
     }
     return r;
+  };
+
+  const startLocalAlbum = async (alb: AlbumGroup, mode: "purist" | "party", startIndex = 0, crossfadeS = 0) => {
+    try {
+      const st = await api.startAlbum({
+        track_ids: alb.tracks.map((t) => t.id),
+        title: alb.title,
+        artist: alb.artist,
+        mode,
+        crossfade_s: crossfadeS,
+        start_index: startIndex,
+      });
+      setAlbum(st);
+      auto.setAlbum(st);
+      const startTid = st.track_ids[st.index] ?? alb.tracks[0]?.id;
+      if (startTid) await auto.startAlbumPlayback(startTid);
+      notify(`Album: ${alb.title} (${mode.toUpperCase()})`);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const startOnlineAlbum = async (url: string, title: string, artist: string, mode: "purist" | "party", crossfadeS = 0) => {
+    try {
+      notify(`Loading album ${title}...`);
+      const st = await api.startAlbum({ album_url: url, title, artist, mode, crossfade_s: crossfadeS });
+      setAlbum(st);
+      auto.setAlbum(st);
+      if (st.track_ids[0]) await auto.startAlbumPlayback(st.track_ids[0]);
+      notify(`Album: ${st.title ?? title} (${mode.toUpperCase()})`);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const updateAlbumMode = async (mode?: "purist" | "party", crossfadeS?: number) => {
+    try {
+      const st = await api.setAlbumMode({ mode, crossfade_s: crossfadeS });
+      setAlbum(st);
+      auto.setAlbum(st);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const stopAlbumMode = async () => {
+    try {
+      const st = await api.stopAlbum();
+      setAlbum(st);
+      auto.setAlbum(st);
+      notify("Exited album mode - back to live DJ mixing");
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const toggleLike = async (trackId: number) => {
+    try {
+      const t = await api.toggleLike(trackId);
+      setTracks((prev) => prev.map((x) => (x.id === trackId ? { ...x, liked: t.liked } : x)));
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const pushQueue = async (trackId: number, position: "next" | "end") => {
+    try {
+      const st = await api.pushQueue(trackId, position);
+      setOrder(st);
+      notify(position === "next" ? "Queued to play next" : "Added to end of queue");
+      if (autoState.enabled) void auto.replan();
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const startDaylistSession = async (presetId: string) => {
+    try {
+      const r = await api.startSession(presetId);
+      setTuner(r.tuner);
+      notify(r.message);
+      if (autoState.enabled) void auto.replan();
+      else await auto.enable();
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const changeTuner = async (nextTuner: QueueTuner) => {
+    setTuner(nextTuner);
+    try {
+      await api.setTuner(nextTuner);
+      if (autoState.enabled) void auto.replan();
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const changePersona = async (nextPersona: DJPersona) => {
+    setPersona(nextPersona);
+    try {
+      await api.setPersona(nextPersona);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const clearChat = async () => {
+    setChatMessages([]);
+    await api.clearChat().catch(() => undefined);
   };
 
   const saveName = async (name: string) => {
@@ -473,9 +727,21 @@ export default function App() {
   const masterBpm = liveDeck?.bpm ?? 0;
   const plan = autoState.plan;
   const liveId = autoState.live;
+
+  useEffect(() => {
+    if (!autoState.enabled || autoState.album?.active || !liveTrack?.id) {
+      setChoices([]);
+      return;
+    }
+    void api.nextChoices({ current_id: liveTrack.id, history: autoState.history })
+      .then(setChoices)
+      .catch(() => undefined);
+  }, [autoState.enabled, autoState.album?.active, liveTrack?.id, autoState.history, tuner]);
+
   const mood: MascotMood =
     listening ? "listening"
       : talking ? "talking"
+      : hypeFlash ? "hype"
       : autoState.status === "mixing" ? "mixing"
       : autoState.status === "choosing" || autoState.status === "loading" ? "thinking"
       : a.playing || b.playing ? "idle" : "sleep";
@@ -501,6 +767,7 @@ export default function App() {
         volume={volume} onVolume={setVolume} onHelp={() => setHelp(true)}
         fm={autoState.fm} onFm={() => auto.setFm(!autoState.fm)}
         sound={sound} onSound={setSound}
+        album={album}
       />
 
       <div className="decks">
@@ -512,7 +779,7 @@ export default function App() {
           autoMatch={autoMatch}
         />
         <Mascot mood={mood} bpm={masterBpm} line={autoState.lastVoice?.text ?? null} crossfader={autoState.live === "B" ? 1 : autoState.live === "A" ? 0 : crossfader}
-          analyser={engine.analyser} onAir={autoState.fm} name={listener} />
+          analyser={engine.analyser} onAir={autoState.fm} name={listener} momentum={momentum} barsToMix={autoState.barsToMix} />
         <DeckView
           deck={decks.B} other={decks.A} color={CYAN} live={liveId === "B"}
           mixOut={liveId === "B" ? plan?.mix_out_s ?? null : null}
@@ -572,6 +839,15 @@ export default function App() {
           onStation={(q, g, src) => void setStation(q, g, src)}
           order={order}
           onOrder={(on, s, pin) => void setSmartOrder(on, s, pin)}
+          onReorderQueue={(ids) => void reorderOrderQueue(ids)}
+          album={album}
+          onStartLocalAlbum={(alb, m, idx, xf) => void startLocalAlbum(alb, m, idx, xf)}
+          onStartOnlineAlbum={(url, title, artist, m, xf) => void startOnlineAlbum(url, title, artist, m, xf)}
+          onSetAlbumMode={(m, xf) => void updateAlbumMode(m, xf)}
+          onStopAlbum={() => void stopAlbumMode()}
+          onToggleLike={(id) => void toggleLike(id)}
+          onPushQueue={(id, pos) => void pushQueue(id, pos)}
+          onStartSession={(id) => void startDaylistSession(id)}
         />
         <Splitter
           axis="x" cssVar="--lib-w" storageKey="nqdj.libW" target={() => bottomRef.current}
@@ -589,6 +865,16 @@ export default function App() {
           playedTick={playedTick}
           onCommand={runCommand} canTranscribe={!!health?.voice?.stt} listener={listener}
           onRename={() => setAskName(true)} onListening={setListening}
+          tuner={tuner} onTuner={(t) => void changeTuner(t)}
+          persona={persona} onPersona={(p) => void changePersona(p)}
+          chatMessages={chatMessages} onClearChat={() => void clearChat()}
+          momentum={momentum}
+          choices={choices}
+          onPickChoice={(id) => void pickChoice(id)}
+          onHypeTap={() => void triggerHypeTap()}
+          onReload={triggerReload}
+          onRoulette={() => void triggerRoulette()}
+          rouletteSpinning={rouletteSpinning}
         />
       </div>
       {help && <HelpOverlay onClose={() => setHelp(false)} />}

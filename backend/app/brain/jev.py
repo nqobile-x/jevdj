@@ -36,6 +36,8 @@ STYLE_CRITERIA = {
     "stem_mashup": "Stem Mashup (Acapella + Instrumental): 16-bar live mashup that isolates the outgoing song's vocal hook (cutting its sub-bass & highs) and rides it over the incoming song's instrumental groove and bassline.",
     "smart_fade": "Smart Fade: 16-bar beat-synced studio fade-in and fade-out. Incoming S-curves in with tucked bass, swaps bass cleanly on bar 8, then sweeps outgoing out through a 3/4-beat dub echo, reverb wash, high-pass sweep, and smooth level curve.",
     "smart_transition": "Smart Transition + Auto Pitch: 16-bar adaptive hybrid mix. Automatically locks & glides pitch across both decks to bridge BPM gaps seamlessly, carves vocal/harmonic EQ pockets when vocals or keys overlap, swaps bass with a 2-beat tension lift on bar 8, and exits through a 3/4 dub-echo + wash tail.",
+    "breakdown_bridge": "Breakdown Bridge: 16-bar melodic/electronic handoff. Sweeps outgoing into a reverb wash while incoming builds underneath with lows killed, then slams the full bass swap on bar 12 as the incoming drop hits.",
+    "loop_out": "Loop Out: 8-bar tight tail loop on the outgoing track (2-4 bars) with a rising high-pass and echo tail, buying clean rhythmic room for the incoming record to enter on the one.",
 }
 PHASE_CRITERIA = [
     "warm-up: relaxed, groovy, lower energy",
@@ -113,11 +115,12 @@ class JevBrain:
             "recent_user_overrides": context.get("overrides", []),
             "dj_taste": (
                 "World-class open-format DJ with no home genre: hip hop, r&b, afrobeats, amapiano, house, techno, "
-                "drum & bass, dancehall, latin, pop, rock, soul, jazz, gospel, country and everything between. "
+                "trance, psytrance, drum & bass, dubstep, UK garage, jersey club, phonk, disco, dancehall, latin, "
+                "pop, rock, soul & funk, jazz, lo-fi, ambient, desi, arabic, gospel, country, classical and everything between. "
                 "Play each genre the way its own best DJs do (see genre_playbook) and adapt seamlessly to ANY "
                 "music the listener plays: prioritise harmonic Camelot key flow (0-1 step), tight BPM lock (including "
-                "half/double-time bridges for hip-hop/d&b), vocal-vs-instrumental complementarity (pair vocal-led tracks "
-                "with groove/instrumental tracks for clean stem mashups), and smooth energy progression."
+                "half/double-time bridges and airlock stepping tracks across wide tempo gaps), vocal-vs-instrumental "
+                "complementarity, and rollercoaster energy waves (never fatigue the room with endless peak bangers; breathe when needed)."
             ),
             "listener_taste": context.get("taste_text") or "no listening history yet",
             "trained_crate_profile": context.get("crate_profile") or "universal library & stream station",
@@ -153,7 +156,14 @@ class JevBrain:
             log.warning("NQ DJ next-track failed: %s", exc)
             fallback_reason = f"NQ DJ unavailable: {_short(exc)}"
 
-        chosen = rules.pick_next(current, cands, phase, context.get("taste"))
+        chosen = rules.pick_next(
+            current, cands, phase, context.get("taste"),
+            recent_energies=context.get("recent_energies"),
+            target_bpm=context.get("target_bpm"),
+            tuner=context.get("tuner", "balanced"),
+            play_counts=context.get("play_counts"),
+            liked_ids=context.get("liked_ids"),
+        )
         d = self._log({
             "set_id": set_id, "kind": "next_track", "source": "rules", "question": question,
             "options": [track_card(t) for t in cands[:5]], "answer": _title(chosen),
@@ -237,10 +247,11 @@ class JevBrain:
             "flair": flair_label,
             "listener_ratings_of_moves": feedback,
             "creative_brief": (
-                f"Mix like a world-class local & international resident DJ across any genre: vary the moves (never repeat "
+                f"Mix like a world-class resident DJ across any global genre: vary the moves (never repeat "
                 f"the last 2 styles), use stem_mashup when the outgoing track has a strong vocal hook and the incoming "
                 f"track has a clean instrumental/groove intro in a compatible key, use log_drum_swap for amapiano/3-step/afro-house "
-                f"bassline handoffs, word_play when leaving a hip-hop/r&b/vocal hook, double_drop at peak energy when keys match, "
+                f"bassline handoffs, breakdown_bridge for melodic/trance/psytrance drop alignments, loop_out when an outro is short, "
+                f"word_play when leaving a hip-hop/r&b/vocal hook, double_drop at peak energy when keys match, "
                 f"follow the genre_playbook (long blends for club music, cuts and echo outs for song-based records, "
                 f"hide a genre switch instead of blending two grooves), "
                 f"and keep the energy locked for the {phase} phase. Mix style: {mix_label}."

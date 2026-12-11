@@ -79,3 +79,13 @@ words do not ("Country Grammar" is rap), and amapiano needs real log-drum eviden
 
 Sources: Pioneer DJ "mixing techniques behind every major genre", Blackout Audio "How to DJ hip-hop and open
 format sets", Digital DJ Pool transitions guide, TEMPUS amapiano guide, NaJade open format guide.
+
+## Global Open-Format Expansion & Pro Transitions
+
+NQ DJ covers 34 global genre families with zero home-genre bias:
+- **Club & Bass:** jersey club, phonk, disco / nu-disco, psytrance, UK garage, drum & bass, dubstep, house, tech house, deep house, afro house, amapiano, 3-step, gqom, kwaito, techno, big room, melodic.
+- **Song & Organic:** hip hop, r&b, afrobeats, dancehall / reggaeton, baile funk, latin, soul & funk, rock, jazz, gospel, country, pop, lo-fi, ambient, desi (bhangra/bollywood), arabic, classical.
+- **Breakdown Bridge (`breakdown_bridge`):** 16-bar melodic/electronic handoff that sweeps the outgoing track into a reverb wash while the incoming track builds underneath with lows killed, then slams the bass swap as the incoming drop hits.
+- **Loop Out (`loop_out`):** 8-bar tight tail loop (2-4 bars) on short outros with a rising high-pass and echo tail so the incoming track enters cleanly on the one.
+- **Rollercoaster Energy Wave:** After 3+ consecutive peak-energy tracks (>= 0.76), NQ DJ inserts a breather dip so the set breathes like a real club or radio journey.
+- **BPM Airlock Bridge:** When steering toward a distant tempo (>12% gap), NQ DJ rewards stepping-stone tracks that bridge the tempo cleanly.

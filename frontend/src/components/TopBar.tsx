@@ -1,5 +1,5 @@
 import { SOUND_PROFILES, type SoundProfile } from "../audio/engine";
-import type { Flair, MixStyle, Phase, Vibe } from "../types";
+import type { AlbumSessionStatus, Flair, MixStyle, Phase, Vibe } from "../types";
 
 const VIBES: Vibe[] = ["auto", "warm-up", "build", "peak", "cool-down"];
 const MIX_STYLES: [MixStyle, string, string][] = [
@@ -45,6 +45,7 @@ interface Props {
   volume: number;
   onVolume: (v: number) => void;
   onHelp: () => void;
+  album?: AlbumSessionStatus | null;
 }
 
 export function TopBar(p: Props) {
@@ -58,6 +59,11 @@ export function TopBar(p: Props) {
       <button className={`btn toggle ${p.auto ? "on" : ""}`} onClick={p.onAuto}>
         AUTO: {p.auto ? "ON" : "OFF"}
       </button>
+      {p.album?.active && (
+        <span className="tag album-pill" title={`${p.album.title ?? "Album"} (${p.album.index + 1}/${p.album.track_count})`}>
+          ALBUM: {p.album.mode.toUpperCase()}
+        </span>
+      )}
       <div className="seg" role="group" aria-label="Vibe">
         <span className="lbl">VIBE</span>
         {VIBES.map((v) => (

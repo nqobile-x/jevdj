@@ -95,6 +95,36 @@ export function Waveform({ deck, color, zoomed = false, mixOut = null, mixIn = n
     };
   }, [st.loop, zoomed, st.loadedAt, st.peaks]);
 
+  // Persistent hot cue markers (IN, DROP, PEAK, OUT) on both zoomed and overview waveforms.
+  useEffect(() => {
+    const reg = regions.current;
+    if (!reg) return;
+    for (const existing of reg.getRegions()) {
+      if (existing.id.startsWith("hotcue-")) existing.remove();
+    }
+    const labels = ["IN", "DROP", "PEAK", "OUT"];
+    const colors = ["#38bdf8", "#a855f7", "#f59e0b", "#fb7185"];
+    const added: ReturnType<InstanceType<typeof RegionsPlugin>["addRegion"]>[] = [];
+    st.hotCues.forEach((pos, idx) => {
+      if (pos === null || pos === undefined) return;
+      added.push(
+        reg.addRegion({
+          id: `hotcue-${idx}`,
+          start: pos,
+          color: colors[idx],
+          drag: false,
+          resize: false,
+          content: zoomed ? labels[idx] : undefined,
+        }),
+      );
+    });
+    return () => {
+      for (const r of added) {
+        if (!r.isRemoved) r.remove();
+      }
+    };
+  }, [st.hotCues, zoomed, st.loadedAt, st.peaks]);
+
   // Planned mix points.
   useEffect(() => {
     const reg = regions.current;

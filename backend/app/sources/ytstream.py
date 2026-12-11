@@ -301,3 +301,112 @@ def cache_size(cache_dir: Path) -> int:
     if not cache_dir.exists():
         return 0
     return sum(p.stat().st_size for p in cache_dir.iterdir() if p.is_file())
+
+
+def _is_album_playlist_url(text: str) -> bool:
+    return is_url(text) and ("list=" in text or "/playlist" in text or "/browse/MPRE" in text)
+
+
+def resolve_album(url_or_id: str) -> dict[str, Any]:
+    """Resolve a YouTube / YouTube Music album or playlist URL into an ordered tracklist."""
+    import yt_dlp
+
+    target = url_or_id.strip()
+    if not is_url(target):
+        target = f"https://music.youtube.com/playlist?list={target}"
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "noplaylist": False,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+    if not info:
+        raise RuntimeError("could not resolve album")
+    entries = info.get("entries") or []
+    tracks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, e in enumerate(entries[:40], 1):
+        if not e:
+            continue
+        raw_title = str(e.get("title") or "")
+        if _JUNK_RE.search(raw_title):
+            continue
+        s = _summary(e)
+        if s["id"] in seen_ids:
+            continue
+        if s["duration"] and not (MIN_SECONDS <= s["duration"] <= MAX_SECONDS):
+            continue
+        seen_ids.add(s["id"])
+        s["track_number"] = idx
+        tracks.append(s)
+    thumbs = info.get("thumbnails") or []
+    artwork = info.get("thumbnail") or (thumbs[-1].get("url") if thumbs else None) or (tracks[0]["artwork"] if tracks else None)
+    artist = info.get("uploader") or info.get("channel") or (tracks[0]["artist"] if tracks else "Various Artists")
+    artist = re.sub(r"\s*-\s*Topic$", "", str(artist).strip(), flags=re.I)
+    title = str(info.get("title") or "Album").strip()
+    title = re.sub(r"^Album\s*-\s*", "", title, flags=re.I).strip()
+    return {
+        "id": str(info.get("id") or hashlib.sha1(target.encode("utf-8")).hexdigest()[:12]),
+        "title": title,
+        "artist": artist,
+        "year": info.get("release_year"),
+        "artwork": artwork,
+        "url": str(info.get("webpage_url") or target),
+        "track_count": len(tracks),
+        "tracks": tracks,
+    }
+
+
+def search_albums(query: str, limit: int = 8) -> list[dict[str, Any]]:
+    """Search YouTube / YouTube Music for full albums (or resolve a pasted album/playlist URL)."""
+    query = query.strip()
+    if not query:
+        return []
+    if _is_album_playlist_url(query):
+        return [resolve_album(query)]
+
+    import yt_dlp
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "noplaylist": True,
+    }
+    albums: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        res = ydl.extract_info(f"ytsearch{min(limit * 3, 20)}:{query} full album playlist", download=False)
+    for e in (res or {}).get("entries") or []:
+        if not e:
+            continue
+        url = str(e.get("url") or e.get("webpage_url") or "")
+        if "list=" in url and url not in seen_urls:
+            seen_urls.add(url)
+            try:
+                alb = resolve_album(url)
+                if alb["track_count"] >= 3:
+                    albums.append(alb)
+            except Exception:
+                continue
+        if len(albums) >= limit:
+            break
+    if not albums:
+        # Fallback: build a virtual album from top official-audio tracks matching the album/artist query
+        tracks = search(f"{query} album", limit=12)
+        if tracks:
+            albums.append({
+                "id": f"search_{hashlib.sha1(query.encode('utf-8')).hexdigest()[:10]}",
+                "title": query.title(),
+                "artist": tracks[0].get("artist") or "Various Artists",
+                "year": None,
+                "artwork": tracks[0].get("artwork"),
+                "url": "",
+                "track_count": len(tracks),
+                "tracks": [{**t, "track_number": i} for i, t in enumerate(tracks, 1)],
+            })
+    return albums[:limit]

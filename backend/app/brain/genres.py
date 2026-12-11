@@ -68,7 +68,7 @@ PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
                  ("long_blend", "chop", "echo_out", "quick_cut"), "bassline",
                  "slowed-down house swing: 16-bar blends or a chop on the hook"),
     GenreProfile("melodic", "melodic", (120, 145), 16, 64, 0.95,
-                 ("long_blend", "filter_fade", "smart_fade", "wash_out"), "sub",
+                 ("long_blend", "breakdown_bridge", "filter_fade", "smart_fade", "wash_out"), "sub",
                  "mix on the breakdown so the incoming drop lands as one moment; never cut a breakdown short; key is essential"),
     GenreProfile("drum & bass", "bass", (160, 185), 16, 16, 0.5,
                  ("double_drop", "quick_cut", "long_blend", "echo_out"), "reese",
@@ -84,16 +84,16 @@ PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
                  "song-based: play a verse, let the hook land, then cut on the one into the next record's first vocal or hook; "
                  "echo out for tempo jumps, loop a bar to set up a drop, key barely matters on a cut"),
     GenreProfile("r&b", "song", (58, 112), 8, 8, 0.6,
-                 ("echo_out", "smart_fade", "word_play", "filter_fade"), "808",
-                 "smooth vocal records: echo out the last line, bring the next one in on its first vocal or hook, "
+                 ("echo_out", "smart_fade", "loop_out", "word_play", "filter_fade"), "808",
+                 "smooth vocal records: echo out the last line, loop a short outro if needed, bring the next one in on its first vocal or hook, "
                  "short blends only over the instrumental bits"),
     GenreProfile("afrobeats", "song", (90, 118), 8, 16, 0.5,
-                 ("smart_transition", "echo_out", "chop", "quick_cut"), "bassline",
+                 ("smart_transition", "echo_out", "loop_out", "chop", "quick_cut"), "bassline",
                  "vocal-led party records: 8-16 bar blends over the drum intro, echo out the hook, don't layer two singers, "
                  "cuts land on the next record's first vocal"),
     GenreProfile("dancehall", "song", (85, 115), 8, 8, 0.4,
                  ("quick_cut", "rewind", "echo_out", "chop"), "bassline",
-                 "sound-system culture: quick cuts, reloads and rewinds on the hook"),
+                 "sound-system and dembow culture: quick cuts, drop-mixing on the one, reloads and rewinds on the hook"),
     GenreProfile("uk garage", "club", (128, 140), 8, 16, 0.6,
                  ("quick_cut", "chop", "long_blend", "echo_out"), "sub",
                  "shuffled 2-step swing: 16-bar blends on the phrase, cut on the vocal hooks, keep the skippy hats locked"),
@@ -105,8 +105,8 @@ PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
                  "salsa, bachata, cumbia and latin pop: let the coro land, cut or echo out at the end of it, "
                  "keep the clave feel - never blend two different clave patterns for long"),
     GenreProfile("soul & funk", "song", (85, 125), 8, 8, 0.65,
-                 ("smart_fade", "echo_out", "quick_cut", "filter_fade"), "bassline",
-                 "live drummers drift: short overlaps, cut on the one at the end of the chorus, ride the groove not the grid"),
+                 ("smart_fade", "echo_out", "loop_out", "quick_cut", "filter_fade"), "bassline",
+                 "live drummers drift: short overlaps, loop a tight 2-4 bar groove if the outro is short, cut on the one at the end of the chorus"),
     GenreProfile("rock", "song", (80, 180), 8, 4, 0.7,
                  ("quick_cut", "echo_out", "smart_fade", "brake"), "bassline",
                  "live-band records with no DJ intro: cut on the one after the chorus or echo out the last chord, "
@@ -121,8 +121,35 @@ PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
                  ("quick_cut", "echo_out", "smart_fade", "filter_fade"), "bassline",
                  "story songs: play through the chorus, cut or echo out at its end, short overlaps only"),
     GenreProfile("pop", "song", (88, 132), 8, 8, 0.7,
-                 ("echo_out", "quick_cut", "smart_fade", "word_play"), "bassline",
+                 ("echo_out", "quick_cut", "loop_out", "smart_fade", "word_play"), "bassline",
                  "radio records with short intros: cut from the end of the chorus into the next verse or hook, keep overlaps short"),
+    GenreProfile("jersey club", "club", (130, 146), 8, 8, 0.35,
+                 ("chop", "quick_cut", "loop_roll", "echo_out"), "kick",
+                 "triplet kick patterns and bed-squeak phrasing: tight 4-8 bar chops, vocal stabs, fast high-energy cuts"),
+    GenreProfile("phonk", "bass", (115, 145), 8, 8, 0.35,
+                 ("quick_cut", "brake", "chop", "echo_out"), "808",
+                 "memphis and drift cowbell drops: sharp phrase cuts, vinyl brakes, heavy 808 impact on the one"),
+    GenreProfile("lo-fi", "song", (68, 96), 8, 8, 0.75,
+                 ("smart_fade", "wash_out", "echo_out", "loop_out"), "sub",
+                 "warm unhurried dusty beats: gentle fades, reverb washes, zero jarring cuts"),
+    GenreProfile("ambient", "melodic", (60, 110), 16, 16, 0.9,
+                 ("wash_out", "smart_fade", "filter_fade"), "pad",
+                 "beatless textures and drones: long harmonic reverb overlaps, never force a beat blend"),
+    GenreProfile("disco", "club", (110, 128), 8, 16, 0.7,
+                 ("long_blend", "filter_fade", "loop_out", "smart_fade"), "bassline",
+                 "live-drummer swing with lush strings: 16-bar phrase blends, watch vocal and string pockets"),
+    GenreProfile("psytrance", "melodic", (136, 152), 16, 32, 0.85,
+                 ("long_blend", "breakdown_bridge", "filter_fade"), "rolling bass",
+                 "locked 16-bar rolling bass swaps and breakdown bridges; keep one rolling bassline at a time"),
+    GenreProfile("desi", "song", (90, 132), 8, 8, 0.55,
+                 ("quick_cut", "chop", "echo_out", "word_play"), "dhol",
+                 "dhol rhythm and bollywood/bhangra hooks: cut cleanly after the chorus or chop on the dhol break"),
+    GenreProfile("arabic", "song", (95, 132), 8, 8, 0.55,
+                 ("quick_cut", "echo_out", "filter_fade", "loop_out"), "darbuka",
+                 "darbuka and maqam phrasing: respect vocal ornamentation, cut on the percussion break"),
+    GenreProfile("classical", "song", (55, 180), 8, 4, 0.9,
+                 ("smart_fade", "wash_out", "echo_out"), "strings",
+                 "orchestral dynamics and rubato tempo: fade gently at natural phrase endings, never beat-blend"),
 )}
 
 # Aliases matched as whole words against the genre tag, longest first, so "melodic techno"
@@ -136,7 +163,7 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "techno": ("techno", "hard techno", "industrial techno", "peak time techno"),
     "gqom": ("gqom", "bacardi", "sgubhu"),
     "kwaito": ("kwaito",),
-    "melodic": ("trance", "progressive house", "progressive trance", "melodic techno", "melodic house", "psytrance",
+    "melodic": ("trance", "progressive house", "progressive trance", "melodic techno", "melodic house",
                 "uplifting"),
     "drum & bass": ("drum & bass", "drum and bass", "drum n bass", "drum'n'bass", "drumnbass", "dnb", "d&b",
                     "jungle", "liquid funk", "neurofunk"),
@@ -157,7 +184,16 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "jazz": ("jazz", "swing", "bebop", "smooth jazz", "acid jazz", "big band"),
     "gospel": ("gospel", "worship", "praise", "christian"),
     "country": ("country", "bluegrass", "americana", "folk"),
-    "house": ("house", "garage house", "disco", "nu disco", "nu-disco", "funky house", "jackin"),
+    "house": ("house", "garage house", "funky house", "jackin"),
+    "jersey club": ("jersey club", "jersey", "club jersey"),
+    "phonk": ("phonk", "drift phonk", "memphis phonk", "brazilian phonk"),
+    "lo-fi": ("lo-fi", "lofi", "lo fi", "chillhop", "chill beats"),
+    "ambient": ("ambient", "drone", "new age", "soundscape", "downtempo"),
+    "disco": ("disco", "nu disco", "nu-disco", "boogie disco", "italo disco"),
+    "psytrance": ("psytrance", "psy-trance", "psy trance", "goa", "full-on"),
+    "desi": ("bhangra", "bollywood", "desi", "punjabi", "hindi pop"),
+    "arabic": ("arabic", "shaabi", "mahraganat", "khaleeji", "dabke"),
+    "classical": ("classical", "orchestral", "soundtrack", "cinematic", "score"),
 }
 _PATTERNS: list[tuple[re.Pattern[str], str]] = sorted(
     ((re.compile(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])"), fam)
@@ -186,6 +222,7 @@ TITLE_UNSAFE = frozenset({
     "soul", "funk", "praise", "christian", "worship", "country", "folk", "swing", "indie", "alternative", "emo",
     "latin", "banda", "rock", "metal", "punk", "pop", "house", "rap", "trap", "drill", "minimal", "jungle", "disco",
     "uplifting", "boogie", "tango", "samba", "edm", "reggae", "alte", "2 step", "2-step", "grime", "garage",
+    "score", "arabic", "classical", "ambient", "disco", "jersey", "downtempo", "soundtrack", "cinematic",
 })
 _TITLE_PATTERNS = [(p, f) for p, f in _PATTERNS
                    if p.pattern.replace("(?<![a-z0-9])", "").replace("(?![a-z0-9])", "").replace("\\", "")

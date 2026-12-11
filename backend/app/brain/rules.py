@@ -22,6 +22,7 @@ TRANSITION_BARS = {
     "chop": 8, "tease": 8, "rewind": 2,
     "log_drum_swap": 16, "word_play": 8, "double_drop": 16, "siren_spin": 2,
     "stem_mashup": 16, "smart_fade": 16, "smart_transition": 16,
+    "breakdown_bridge": 16, "loop_out": 8,
 }
 # Styles that drop the new track in on its drop (the energy lands on the one).
 DROP_STYLES = ("quick_cut", "loop_roll", "brake", "echo_out", "tease", "rewind", "siren_spin", "word_play")
@@ -32,8 +33,8 @@ TRANSITION_STYLES = list(TRANSITION_BARS)
 
 SYNC_LIMIT = 0.08    # pitch range for a straight tempo sync
 BRIDGE_LIMIT = 0.20  # gaps up to this are bridged: outgoing ramps up/down, incoming starts halfway
-LOOPABLE = ("long_blend", "filter_fade", "log_drum_swap", "double_drop", "stem_mashup", "smart_fade", "smart_transition")
-SYNCED = LOOPABLE + ("chop", "tease", "word_play")  # both tracks sound together (or trade bars): tempos must match
+LOOPABLE = ("long_blend", "filter_fade", "log_drum_swap", "double_drop", "stem_mashup", "smart_fade", "smart_transition", "breakdown_bridge")
+SYNCED = LOOPABLE + ("chop", "tease", "word_play", "loop_out")  # both tracks sound together (or trade bars): tempos must match
 # The outgoing stops dead (or echoes away) instead of overlapping: its vocals after the cut never clash.
 CUT_OUT = ("quick_cut", "echo_out", "brake", "rewind", "siren_spin", "loop_roll")
 VOCAL_ENTRY_MAX_BAR = 32  # a first vocal later than this is a long intro: use the usual entry
@@ -263,13 +264,17 @@ def _fam_in(t: Track, *families: str) -> bool:
     return genres.family(t) in families
 
 
-def target_energy(current: Track | None, phase: str) -> float:
+def target_energy(current: Track | None, phase: str, recent_energies: list[float] | None = None) -> float:
     base = PHASE_ENERGY.get(phase, 0.6)
     if current is None:
         return base
     cur = current.get("energy") or 0.5
     step = {"warm-up": 0.02, "build": 0.07, "peak": 0.03, "cool-down": -0.07}.get(phase, 0.0)
-    return 0.5 * base + 0.5 * (cur + step)
+    target = 0.5 * base + 0.5 * (cur + step)
+    # Rollercoaster wave: after 3+ consecutive high-energy peak tracks (>= 0.76), insert a breather dip.
+    if phase == "peak" and recent_energies and len(recent_energies) >= 3 and all(e >= 0.76 for e in recent_energies[-3:]):
+        target = max(0.50, target - 0.14)
+    return target
 
 
 def key_relation(a: Track, b: Track) -> str:
@@ -328,11 +333,71 @@ def candidates(
     return chosen[:limit]
 
 
-def rule_score(current: Track | None, t: Track, phase: str) -> float:
+def bpm_airlock_bonus(current: Track | None, t: Track, target_bpm: float | None = None) -> float:
+    """Reward stepping-stone tracks when bridging a wide BPM gap (>12%) toward a target tempo."""
+    if not current or not target_bpm or not current.get("bpm") or not t.get("bpm"):
+        return 0.0
+    cur_bpm = float(current["bpm"])
+    cand_bpm = float(t["bpm"])
+    gap_to_target = abs(bpm_ratio(cur_bpm, target_bpm) - 1)
+    if gap_to_target <= 0.12:
+        return 0.0
+    step_from_cur = abs(bpm_ratio(cur_bpm, cand_bpm) - 1)
+    if step_from_cur > 0.10:
+        return 0.0
+    rem_to_target = abs(bpm_ratio(cand_bpm, target_bpm) - 1)
+    progress = gap_to_target - rem_to_target
+    if progress >= 0.25 * gap_to_target:
+        return 0.14
+    return 0.0
+
+
+def tuner_bonus(
+    t: Track,
+    tuner: str = "balanced",
+    play_counts: dict[int, int] | None = None,
+    liked_ids: set[int] | None = None,
+    top_genre: str | None = None,
+) -> float:
+    """Spotify/YTM-style Queue Tuner: bias picks toward familiar, discovery, or deep_cuts."""
+    if tuner == "balanced" or not tuner:
+        return 0.0
+    tid = t.get("id")
+    plays = (play_counts or {}).get(tid, 0) if tid is not None else 0
+    liked = tid in (liked_ids or set()) if tid is not None else False
+    if tuner == "familiar":
+        return (0.18 if liked else 0.0) + 0.04 * min(plays, 3)
+    if tuner == "discovery":
+        if plays == 0:
+            return 0.18
+        return -0.08 if plays >= 3 else 0.0
+    if tuner == "deep_cuts":
+        bonus = 0.0
+        if plays <= 1 and float(t.get("energy") or 0.5) <= 0.68:
+            bonus += 0.15
+        g = (t.get("genre") or "").strip().lower()
+        if top_genre and g and g != top_genre.lower():
+            bonus += 0.08
+        return bonus
+    return 0.0
+
+
+def rule_score(
+    current: Track | None,
+    t: Track,
+    phase: str,
+    recent_energies: list[float] | None = None,
+    target_bpm: float | None = None,
+    tuner: str = "balanced",
+    play_counts: dict[int, int] | None = None,
+    liked_ids: set[int] | None = None,
+    top_genre: str | None = None,
+) -> float:
     """Higher is better: best Camelot match, closest BPM, energy step toward the phase target."""
-    energy_gap = abs((t.get("energy") or 0.5) - target_energy(current, phase))
+    energy_gap = abs((t.get("energy") or 0.5) - target_energy(current, phase, recent_energies))
+    tb = tuner_bonus(t, tuner, play_counts, liked_ids, top_genre)
     if current is None:
-        return 1.0 - energy_gap
+        return 1.0 - energy_gap + tb
     kd = key_distance(current, t)
     key_score = {0: 1.0, 1: 0.85, 2: 0.45}.get(kd, 0.1)
     bpm_gap = abs(bpm_ratio(current["bpm"], t["bpm"]) - 1)
@@ -341,7 +406,8 @@ def rule_score(current: Track | None, t: Track, phase: str) -> float:
     # Key matters more in melodic styles (trance, deep house) than in percussive ones (gqom, hip hop).
     key_w = 0.25 + 0.25 * genres.pair_harmonic(current, t)
     return (key_w * key_score + 0.3 * bpm_score + 0.3 * (1 - min(energy_gap / 0.4, 1)) + genre
-            + tempo_ride(current, t, phase) - artist_repeat(current, t))
+            + tempo_ride(current, t, phase) - artist_repeat(current, t)
+            + bpm_airlock_bonus(current, t, target_bpm) + tb)
 
 
 def tempo_ride(current: Track, t: Track, phase: str) -> float:
@@ -378,10 +444,28 @@ def taste_bonus(t: Track, taste: dict | None) -> float:
     return bonus
 
 
-def pick_next(current: Track | None, cands: list[Track], phase: str, taste: dict | None = None) -> Track | None:
+def pick_next(
+    current: Track | None,
+    cands: list[Track],
+    phase: str,
+    taste: dict | None = None,
+    recent_energies: list[float] | None = None,
+    target_bpm: float | None = None,
+    tuner: str = "balanced",
+    play_counts: dict[int, int] | None = None,
+    liked_ids: set[int] | None = None,
+) -> Track | None:
     if not cands:
         return None
-    return max(cands, key=lambda t: rule_score(current, t, phase) + taste_bonus(t, taste))
+    top_genre = (taste or {}).get("genres", [[None]])[0][0] if (taste or {}).get("genres") else None
+    return max(
+        cands,
+        key=lambda t: rule_score(
+            current, t, phase,
+            recent_energies=recent_energies, target_bpm=target_bpm,
+            tuner=tuner, play_counts=play_counts, liked_ids=liked_ids, top_genre=top_genre,
+        ) + taste_bonus(t, taste),
+    )
 
 
 def switch_candidates(current: Track, library: list[Track], recent_ids: list[int], exclude_ids: list[int] | None = None,
@@ -495,6 +579,10 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
         routines.append("log_drum_swap")  # signature SA amapiano / afro house sub-bass & log-drum swap
     if synced_ok and kd <= 2 and has_vocals:
         routines.append("stem_mashup")  # live vocal acapella over incoming instrumental groove
+    if synced_ok and kd <= 2 and (genres.pair_harmonic(a, b) >= 0.7 or _fam_in(a, "melodic", "psytrance", "deep house")):
+        routines.append("breakdown_bridge")  # align breakdown/build into the incoming drop
+    if synced_ok and kd <= 2 and (mix_style == "quick" or len(_downbeats(a)) < 48 or _fam_in(a, "r&b", "soul & funk", "pop", "disco", "lo-fi")):
+        routines.append("loop_out")  # lock a tight 4-bar tail loop on short outros
     if synced_ok and (has_vocals or _hip(a) or _fam_in(a, "r&b") or "r&b" in (a.get("genre") or "")):
         routines.append("word_play")  # isolate vocal hook, echo-loop the phrase, slam incoming drop
     if flair == "turnt":
@@ -521,7 +609,7 @@ def _hip(t: Track) -> bool:
 
 
 ROUTINES = ("chop", "tease", "rewind", "siren_spin", "word_play", "stem_mashup", "double_drop", "loop_roll", "brake",
-            "log_drum_swap")
+            "log_drum_swap", "breakdown_bridge", "loop_out")
 HIDE_MOVES = (("echo_out", 1.6), ("wash_out", 1.2), ("quick_cut", 0.9), ("filter_fade", 0.4))
 _LONG_STYLES = ("long_blend", "smart_fade", "filter_fade", "log_drum_swap", "stem_mashup")
 
@@ -916,9 +1004,20 @@ def plan_transition(
             bars = max(4, room - room % 4)
             notes.append(f"outro only {room} bars, blend shortened to {bars}")
 
+    if style == "loop_out" and not loop and dbs_a:
+        loop_bars = 4 if room >= 4 else max(2, room)
+        if loop_bars >= 2 and out_bar + loop_bars < len(dbs_a):
+            loop = {"start_s": round(dbs_a[out_bar], 4), "end_s": round(dbs_a[out_bar + loop_bars], 4), "bars": loop_bars}
+            notes.append(f"loop out: locking {loop_bars}-bar tail loop while incoming drops in")
+
     # Where the incoming track enters. Always on a downbeat so the grids line up bar for bar.
     in_bar = 0
-    if style == "chop":
+    if style == "breakdown_bridge":
+        drop = first_drop_bar(b) or _bar_at(dbs_b, b.get("intro_end") or 0)
+        in_bar = max(drop - 12, 0)
+        in_bar -= in_bar % 4
+        notes.append(f"breakdown bridge: aligning build into incoming drop at bar {in_bar + 12}")
+    elif style == "chop":
         # Trade bars, landing on the new track's drop when the chop ends.
         drop = first_drop_bar(b) or _bar_at(dbs_b, b.get("intro_end") or 0)
         in_bar = max(drop - bars, 0)
@@ -1023,3 +1122,70 @@ def next_phase(current: str, tracks_played: int) -> str:
     """Rule fallback for the set arc: warm-up -> build -> peak -> peak -> cool-down -> build..."""
     arc = ["warm-up", "build", "peak", "peak", "cool-down", "build", "peak"]
     return arc[min(tracks_played // 5, len(arc) - 1)] if tracks_played < 35 else arc[(tracks_played // 5) % 3 + 1]
+
+
+def _card_summary(t: Track) -> dict[str, Any]:
+    return {k: v for k, v in t.items() if k not in ("energy_bars", "vocal_bars", "downbeats")}
+
+
+def pick_three_choices(
+    current: Track | None,
+    library: list[Track],
+    recent_ids: list[int],
+    phase: str = "build",
+    exclude_ids: list[int] | None = None,
+    taste: dict | None = None,
+    tuner: str = "balanced",
+    play_counts: dict[int, int] | None = None,
+    liked_ids: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Return up to 3 distinct curated 'Next Up' option cards: SMOOTH FLOW, ENERGY LIFT, WILD CARD."""
+    cands = candidates(current, library, recent_ids, exclude_ids, limit=20, phase=phase)
+    if not cands:
+        return []
+    top_genre = (taste or {}).get("genres", [[None]])[0][0] if (taste or {}).get("genres") else None
+
+    def _score(t: Track) -> float:
+        return rule_score(current, t, phase, tuner=tuner, play_counts=play_counts, liked_ids=liked_ids, top_genre=top_genre) + taste_bonus(t, taste)
+
+    used: set[int] = set()
+    out: list[dict[str, Any]] = []
+
+    # 1. SMOOTH FLOW: highest rule + taste score
+    smooth_pick = max(cands, key=_score)
+    used.add(smooth_pick["id"])
+    kd_s = key_distance(current, smooth_pick) if current else 0
+    smooth_pitch = (
+        f"Locked {smooth_pick.get('camelot') or '--'} key, silky flow"
+        if current and kd_s <= 1
+        else f"Smooth {round(smooth_pick.get('bpm') or 120)} BPM pocket"
+    )
+    out.append({"tag": "smooth", "label": "SMOOTH FLOW", "accent": "cyan", "pitch": smooth_pitch, "track": _card_summary(smooth_pick)})
+
+    # 2. ENERGY LIFT: highest energy boost among remaining candidates
+    rem = [t for t in cands if t["id"] not in used]
+    if rem:
+        cur_e = float((current or {}).get("energy") or 0.5)
+        lift_pick = max(rem, key=lambda t: (float(t.get("energy") or 0.5) - cur_e, _score(t)))
+        used.add(lift_pick["id"])
+        de = round((float(lift_pick.get("energy") or 0.5) - cur_e) * 100)
+        lift_pitch = f"+{de}% energy lift" if de > 0 else "High-energy peak driver"
+        out.append({"tag": "lift", "label": "ENERGY LIFT", "accent": "amber", "pitch": lift_pitch, "track": _card_summary(lift_pick)})
+
+    # 3. WILD CARD: prefer different genre family or unplayed discovery track
+    rem2 = [t for t in cands if t["id"] not in used]
+    if rem2:
+        cur_fam = genres.family(current) if current else ""
+        wild_pick = max(
+            rem2,
+            key=lambda t: (
+                1.0 if (cur_fam and genres.family(t) and genres.family(t) != cur_fam) else 0.0,
+                1.0 if (play_counts or {}).get(t["id"], 0) == 0 else 0.0,
+                _score(t),
+            ),
+        )
+        wfam = genres.family(wild_pick) or (wild_pick.get("genre") or "fresh lane")
+        wild_pitch = f"Genre flip into {wfam}" if (cur_fam and wfam != cur_fam) else "Fresh crate wildcard"
+        out.append({"tag": "wildcard", "label": "WILD CARD", "accent": "hot", "pitch": wild_pitch, "track": _card_summary(wild_pick)})
+
+    return out

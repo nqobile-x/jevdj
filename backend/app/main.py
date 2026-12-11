@@ -34,12 +34,14 @@ from app.brain import rules
 from app.brain.cards import track_card
 from app.brain.jev import JevBrain
 from app.brain import genres, recap
+from app.brain.proactive import ProactiveEngine
 from app.brain.steer import Steer
 from app.config import AUDIO_EXTENSIONS, Settings, settings as default_settings
 from app.db import Database
 from app.events import bus
 from app.voice import commands as voice_commands
 from app.voice.dj_voice import DJVoice, clean_name
+from app.voice.mc_chat import MCChat
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("nqdj")
@@ -57,6 +59,12 @@ class SetState:
         self.phase_checked_at = 0
         self.mix_style = "auto"
         self.flair = "auto"
+        self.tuner = "balanced"  # balanced | familiar | discovery | deep_cuts
+        self.persona = "auto"   # auto | mc | host | crate_digger | chill
+        self.hype = 55
+        self.streak = 0
+        self.last_grade: dict[str, Any] | None = None
+        self.last_roulette: str | None = None
         self.started_at = time.time()
         self.steer = Steer()  # listener requests: "more amapiano", "darker", "faster"
 
@@ -192,9 +200,68 @@ class OrderBody(BaseModel):
     pin_next_id: int | None = None
 
 
+class OrderQueueBody(BaseModel):
+    ids: list[int]
+
+
 class GridBody(BaseModel):
     shift_s: float = Field(ge=-2.0, le=2.0)
     source: str = "user"  # user | beatlock
+
+
+class HotCuesBody(BaseModel):
+    hot_cues: list[float | None] = Field(min_length=4, max_length=4)
+
+
+class AlbumStartBody(BaseModel):
+    track_ids: list[int] = Field(default_factory=list)
+    album_url: str | None = None
+    title: str | None = None
+    artist: str | None = None
+    mode: str = "purist"  # purist | party
+    crossfade_s: float = Field(default=0.0, ge=0.0, le=8.0)
+    start_index: int = Field(default=0, ge=0)
+
+
+class AlbumModeBody(BaseModel):
+    mode: str | None = None
+    crossfade_s: float | None = Field(default=None, ge=0.0, le=8.0)
+
+
+class TunerBody(BaseModel):
+    tuner: str
+
+
+class PersonaBody(BaseModel):
+    persona: str
+
+
+class SessionStartBody(BaseModel):
+    preset_id: str
+
+
+class QueuePushBody(BaseModel):
+    track_id: int
+    position: str = "end"  # next | end
+
+
+class ProactiveBody(BaseModel):
+    current_id: int | None = None
+    previous_id: int | None = None
+    speak: bool = True
+
+
+class ChoicesBody(BaseModel):
+    current_id: int | None = None
+    history: list[int] = Field(default_factory=list)
+    exclude: list[int] = Field(default_factory=list)
+
+
+class BoothEventBody(BaseModel):
+    kind: str  # mix_landed | reload | hype_tap | genre_bridge | album_complete | skip
+    score: float | None = None
+    style: str | None = None
+    detail: str | None = None
 
 
 # ---------------------------------------------------------------- app factory
@@ -212,6 +279,12 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     voice = DJVoice(settings.groq_api_key, settings.groq_model, settings.voice_dir,
                     settings.groq_tts_model, settings.groq_tts_voice,
                     db.get_setting("listener_name") or settings.listener_name)
+    mc_chat = MCChat(settings.groq_api_key, settings.groq_model)
+    proactive = ProactiveEngine()
+    album_session: dict[str, Any] = {
+        "active": False, "title": None, "artist": None, "mode": "purist", "crossfade_s": 0.0,
+        "track_ids": [], "pending": [], "index": 0, "artwork": None, "year": None,
+    }
     scan_lock = threading.Lock()
     closing = threading.Event()  # set on shutdown: background workers stop quietly
     rng = random.Random()
@@ -332,6 +405,217 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             raise HTTPException(404, f"track {track_id} not found")
         return t
 
+    def album_status() -> dict[str, Any]:
+        return {
+            "active": bool(album_session["active"]),
+            "title": album_session["title"],
+            "artist": album_session["artist"],
+            "mode": album_session["mode"],
+            "crossfade_s": album_session["crossfade_s"],
+            "track_ids": list(album_session["track_ids"]),
+            "pending_count": len(album_session["pending"]),
+            "index": album_session["index"],
+            "track_count": len(album_session["track_ids"]) + len(album_session["pending"]),
+            "artwork": album_session["artwork"],
+            "year": album_session["year"],
+        }
+
+    MILESTONE_LABELS = {
+        "streak_3": "3-Mix Flow Streak",
+        "streak_5": "5-Mix Untouchable Run",
+        "streak_10": "10-Mix God Mode",
+        "first_reload": "Pull It Up! First Reload",
+        "bridge_master": "3 Cross-Genre Bridges",
+        "album_purist": "Front-to-Back Album Listener",
+        "crowd_peak": "100% Room Hype",
+    }
+
+    def momentum_status() -> dict[str, Any]:
+        stats = db.get_booth_stats()
+        return {
+            "hype": state.hype,
+            "streak": state.streak,
+            "rank": db.booth_rank(stats),
+            "last_grade": state.last_grade,
+            "stats": stats,
+        }
+
+    def record_booth_event(kind: str, score: float | None = None, style: str | None = None, detail: str | None = None) -> dict[str, Any]:
+        newly: list[dict[str, str]] = []
+        if kind == "mix_landed":
+            sc = float(score if score is not None else 8.2)
+            label = "SEAMLESS" if sc >= 9.0 else "FIRE BLEND" if sc >= 8.0 else "CLEAN MIX" if sc >= 6.8 else "RAW CUT"
+            state.last_grade = {"label": label, "score": round(sc, 1), "style": style or "mix", "detail": detail or ""}
+            if sc >= 7.2:
+                state.streak += 1
+                state.hype = min(100, state.hype + 9)
+            else:
+                state.streak = 0
+                state.hype = max(15, state.hype - 4)
+        elif kind == "reload":
+            state.hype = min(100, state.hype + 12)
+        elif kind == "hype_tap":
+            state.hype = min(100, state.hype + 8)
+        elif kind == "genre_bridge":
+            state.hype = min(100, state.hype + 10)
+        elif kind == "album_complete":
+            state.hype = min(100, state.hype + 15)
+        elif kind == "skip":
+            state.streak = 0
+            state.hype = max(15, state.hype - 12)
+
+        def _patch(s: dict[str, Any]) -> None:
+            if kind == "mix_landed" and (score or 8.2) >= 7.2:
+                s["total_seamless"] = int(s.get("total_seamless", 0)) + 1
+                s["best_streak"] = max(int(s.get("best_streak", 0)), state.streak)
+            elif kind == "reload":
+                s["total_reloads"] = int(s.get("total_reloads", 0)) + 1
+            elif kind == "hype_tap":
+                s["total_hypes"] = int(s.get("total_hypes", 0)) + 1
+            elif kind == "genre_bridge":
+                s["total_bridges"] = int(s.get("total_bridges", 0)) + 1
+            elif kind == "album_complete":
+                s["total_albums"] = int(s.get("total_albums", 0)) + 1
+
+            unlocked = list(s.get("unlocked") or [])
+            checks = [
+                ("streak_3", state.streak >= 3),
+                ("streak_5", state.streak >= 5),
+                ("streak_10", state.streak >= 10),
+                ("first_reload", int(s.get("total_reloads", 0)) >= 1),
+                ("bridge_master", int(s.get("total_bridges", 0)) >= 3),
+                ("album_purist", int(s.get("total_albums", 0)) >= 1),
+                ("crowd_peak", state.hype >= 100),
+            ]
+            for mid, cond in checks:
+                if cond and mid not in unlocked:
+                    unlocked.append(mid)
+                    newly.append({"id": mid, "label": MILESTONE_LABELS[mid]})
+            s["unlocked"] = unlocked
+
+        stats = db.update_booth_stats(_patch)
+        res = {"hype": state.hype, "streak": state.streak, "rank": db.booth_rank(stats),
+               "last_grade": state.last_grade, "stats": stats, "newly_unlocked": newly}
+        bus.publish({"type": "momentum", **res})
+        return res
+
+    def start_local_album(track_ids: list[int], title: str | None = None, artist: str | None = None,
+                          mode: str = "purist", crossfade_s: float = 0.0, start_index: int = 0) -> dict[str, Any]:
+        valid = [t for tid in track_ids if (t := db.get_track(tid, full=False)) and not t.get("error")]
+        if not valid:
+            raise HTTPException(404, "no valid tracks for album")
+        radio["active"] = False
+        order["active"] = False
+        bus.publish(radio_status())
+        bus.publish(order_status())
+        album_session.update({
+            "active": True,
+            "title": title or valid[0].get("album") or "Album",
+            "artist": artist or valid[0].get("artist") or "Artist",
+            "mode": mode if mode in ("purist", "party") else "purist",
+            "crossfade_s": float(crossfade_s),
+            "track_ids": [t["id"] for t in valid],
+            "pending": [],
+            "index": min(max(0, start_index), len(valid) - 1),
+            "artwork": next((t.get("artwork") for t in valid if t.get("artwork")), None),
+            "year": next((t.get("year") for t in valid if t.get("year")), None),
+        })
+        st = album_status()
+        bus.publish({"type": "album", **st})
+        return st
+
+    def start_online_album_item(item: dict[str, Any], album_title: str, idx: int) -> int | None:
+        existing = db.source_ids("youtube").get(item["id"])
+        if existing:
+            return existing
+        stream_dir = base_data_dir / "streams"
+        path, meta = ytstream.fetch(item["id"], stream_dir, item.get("permalink"), meta_hint=item)
+        from app.analysis.analyser import analyse
+        analysis = analyse(path).to_dict()
+        analysis.update({
+            "title": item.get("title") or analysis["title"],
+            "artist": item.get("artist") or analysis["artist"],
+            "album": album_title,
+            "track_number": idx,
+            "source": "youtube",
+            "source_id": item["id"],
+            "permalink": meta.get("permalink") or item.get("permalink"),
+            "artwork": meta.get("artwork") or item.get("artwork"),
+        })
+        return db.upsert_track(analysis, path.stat().st_mtime)
+
+    def album_fill_worker() -> None:
+        while album_session["active"] and album_session["pending"] and not closing.is_set():
+            item = album_session["pending"].pop(0)
+            try:
+                tid = start_online_album_item(item, album_session["title"] or "Album", int(item.get("track_number") or 1))
+                if tid and tid not in album_session["track_ids"]:
+                    album_session["track_ids"].append(tid)
+                    bus.publish({"type": "album", **album_status()})
+            except Exception as exc:
+                log.warning("album fill failed for %s: %s", item.get("id"), exc)
+
+    def session_presets() -> list[dict[str, Any]]:
+        hour = time.localtime().tm_hour
+        day = time.strftime("%A")
+        part = "Morning" if hour < 12 else "Afternoon" if hour < 17 else "Evening" if hour < 21 else "Late Night"
+        dna = db.taste_dna()
+        top_g = dna["top_genres"][0]["genre"] if dna["top_genres"] else None
+        tracks = db.list_tracks()
+        presets = [
+            {
+                "id": "daylist",
+                "title": f"{day} {part} Flow",
+                "subtitle": f"{'Tailored around ' + top_g if top_g else 'Open-format groove'} · balanced energy",
+                "vibe": "warm-up" if hour < 12 else "cool-down" if hour >= 22 else "build",
+                "tuner": "balanced",
+                "steer_genre": top_g,
+                "steer_mood": None,
+                "track_count": len(tracks),
+            },
+            {
+                "id": "deep_cuts",
+                "title": "Deep Cut Crate Dig",
+                "subtitle": "Unplayed & low-play gems from your crate",
+                "vibe": "build",
+                "tuner": "deep_cuts",
+                "steer_genre": None,
+                "steer_mood": "dark",
+                "track_count": len(tracks),
+            },
+            {
+                "id": "heavy_rotation",
+                "title": "Heavy Rotation",
+                "subtitle": "Your hearted tracks and most-played favorites",
+                "vibe": "auto",
+                "tuner": "familiar",
+                "steer_genre": None,
+                "steer_mood": None,
+                "track_count": len(tracks),
+            },
+            {
+                "id": "discovery",
+                "title": "Fresh Discovery",
+                "subtitle": "Zero-play cuts & new genre corners",
+                "vibe": "build",
+                "tuner": "discovery",
+                "steer_genre": None,
+                "steer_mood": "bright",
+                "track_count": len(tracks),
+            },
+            {
+                "id": "peak_energy",
+                "title": "Peak Hour Club",
+                "subtitle": "High-energy rollercoaster with smart breathers",
+                "vibe": "peak",
+                "tuner": "balanced",
+                "steer_genre": None,
+                "steer_mood": None,
+                "track_count": len(tracks),
+            },
+        ]
+        return presets
+
     # ------------------------------------------------------------ status
 
     @app.get("/health")
@@ -352,6 +636,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             "vibe": state.vibe,
             "mix_style": state.mix_style,
             "flair": state.flair,
+            "tuner": state.tuner,
+            "persona": state.persona,
+            "album": album_status(),
+            "momentum": momentum_status(),
             "threshold": settings.jev_threshold,
         }
 
@@ -828,6 +1116,170 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                                 f"energy arc, {pct if pct is not None else '-'}% smooth transitions"})
         return status
 
+    @app.post("/set/order/queue")
+    def set_order_queue(body: OrderQueueBody) -> dict[str, Any]:
+        ensure_set()
+        pool, _ = order_pool()
+        valid = {t["id"] for t in pool}
+        deduped: list[int] = []
+        seen: set[int] = set()
+        for tid in body.ids:
+            if tid in valid and tid not in seen:
+                seen.add(tid)
+                deduped.append(tid)
+        order["active"] = True
+        order["ids"] = deduped
+        by_id = {t["id"]: t for t in pool}
+        ordered_tracks = [by_id[tid] for tid in deduped if tid in by_id]
+        order["duration_s"] = sum(float(t.get("duration") or 0) for t in ordered_tracks)
+        status = order_status()
+        bus.publish(status)
+        return status
+
+    @app.post("/set/queue/push")
+    def set_queue_push(body: QueuePushBody) -> dict[str, Any]:
+        ensure_set()
+        get_or_404(body.track_id)
+        if not order["active"]:
+            pool, scope = order_pool()
+            order["active"] = True
+            order["scope"] = scope
+            order["ids"] = [t["id"] for t in pool if t["id"] != body.track_id]
+        else:
+            order["ids"] = [tid for tid in order["ids"] if tid != body.track_id]
+        if body.position == "next":
+            order["ids"].insert(0, body.track_id)
+        else:
+            order["ids"].append(body.track_id)
+        status = order_status()
+        bus.publish(status)
+        return status
+
+    @app.get("/set/tuner")
+    def get_tuner() -> dict[str, Any]:
+        return {"tuner": state.tuner}
+
+    @app.post("/set/tuner")
+    def set_tuner(body: TunerBody) -> dict[str, Any]:
+        if body.tuner not in ("balanced", "familiar", "discovery", "deep_cuts"):
+            raise HTTPException(400, "tuner must be balanced, familiar, discovery, or deep_cuts")
+        state.tuner = body.tuner
+        bus.publish({"type": "tuner", "tuner": state.tuner})
+        return {"tuner": state.tuner}
+
+    @app.post("/set/persona")
+    def set_persona(body: PersonaBody) -> dict[str, Any]:
+        if body.persona not in ("auto", "mc", "host", "crate_digger", "chill"):
+            raise HTTPException(400, "persona must be auto, mc, host, crate_digger, or chill")
+        state.persona = body.persona
+        bus.publish({"type": "persona", "persona": state.persona})
+        return {"persona": state.persona}
+
+    @app.get("/sessions/presets")
+    def get_session_presets() -> list[dict[str, Any]]:
+        return session_presets()
+
+    @app.post("/sessions/start")
+    async def start_session(body: SessionStartBody) -> dict[str, Any]:
+        ensure_set()
+        preset = next((p for p in session_presets() if p["id"] == body.preset_id), None)
+        if not preset:
+            raise HTTPException(404, "session preset not found")
+        album_session["active"] = False
+        bus.publish({"type": "album", **album_status()})
+        state.vibe = preset["vibe"]
+        state.phase = "build" if preset["vibe"] == "auto" else preset["vibe"]
+        state.tuner = preset["tuner"]
+        state.steer.clear()
+        if preset.get("steer_genre"):
+            state.steer.update(genre=preset["steer_genre"], mode="more")
+        if preset.get("steer_mood"):
+            state.steer.update(mood=preset["steer_mood"])
+        bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
+        bus.publish({"type": "tuner", "tuner": state.tuner})
+        bus.publish({"type": "steer", **state.steer.to_dict()})
+        msg = f"Starting {preset['title']}: {preset['subtitle']}."
+        db.add_chat(state.set_id, "dj", msg, action="start_session", chips=["Mix now", "Switch it up"])
+        return {"preset": preset, "vibe": state.vibe, "tuner": state.tuner, "steer": state.steer.to_dict(), "message": msg}
+
+    # ------------------------------------------------------------ Album Listening Mode
+
+    @app.get("/albums")
+    def list_albums() -> list[dict[str, Any]]:
+        return db.list_albums()
+
+    @app.get("/sources/albums/search")
+    def search_online_albums(q: str = Query(..., min_length=1, max_length=200), limit: int = Query(8, ge=1, le=15)) -> list[dict[str, Any]]:
+        try:
+            return ytstream.search_albums(q, limit=limit)
+        except Exception as exc:
+            log.warning("online album search failed: %s", exc)
+            return []
+
+    @app.get("/album")
+    def get_album() -> dict[str, Any]:
+        return album_status()
+
+    @app.post("/album/start")
+    def album_start(body: AlbumStartBody) -> dict[str, Any]:
+        ensure_set()
+        if body.track_ids:
+            return start_local_album(body.track_ids, body.title, body.artist, body.mode, body.crossfade_s, body.start_index)
+        if body.album_url:
+            try:
+                alb = ytstream.resolve_album(body.album_url)
+            except Exception as exc:
+                raise HTTPException(502, f"could not resolve online album: {exc}") from exc
+            if not alb.get("tracks"):
+                raise HTTPException(404, "no tracks found in album")
+            first_item = alb["tracks"][0]
+            first_tid = start_online_album_item(first_item, alb["title"], 1)
+            if not first_tid:
+                raise HTTPException(502, "could not download opening album track")
+            radio["active"] = False
+            order["active"] = False
+            bus.publish(radio_status())
+            bus.publish(order_status())
+            album_session.update({
+                "active": True,
+                "title": body.title or alb["title"],
+                "artist": body.artist or alb["artist"],
+                "mode": body.mode if body.mode in ("purist", "party") else "purist",
+                "crossfade_s": float(body.crossfade_s),
+                "track_ids": [first_tid],
+                "pending": list(alb["tracks"][1:]),
+                "index": 0,
+                "artwork": alb.get("artwork"),
+                "year": alb.get("year"),
+            })
+            threading.Thread(target=album_fill_worker, daemon=True, name="album-fill").start()
+            st = album_status()
+            bus.publish({"type": "album", **st})
+            return st
+        raise HTTPException(400, "provide track_ids or album_url")
+
+    @app.post("/album/mode")
+    def album_mode(body: AlbumModeBody) -> dict[str, Any]:
+        if body.mode is not None:
+            if body.mode not in ("purist", "party"):
+                raise HTTPException(400, "mode must be purist or party")
+            album_session["mode"] = body.mode
+        if body.crossfade_s is not None:
+            album_session["crossfade_s"] = float(body.crossfade_s)
+        st = album_status()
+        bus.publish({"type": "album", **st})
+        return st
+
+    @app.post("/album/stop")
+    def album_stop() -> dict[str, Any]:
+        album_session.update({
+            "active": False, "title": None, "artist": None, "track_ids": [], "pending": [], "index": 0,
+            "artwork": None, "year": None,
+        })
+        st = album_status()
+        bus.publish({"type": "album", **st})
+        return st
+
     # ------------------------------------------------------------ Online station (auto mix from Audius or YouTube/TikTok)
 
     radio: dict[str, Any] = {"active": False, "source": "audius", "query": None, "genre": None, "ids": [], "failed": set(),
@@ -1025,6 +1477,25 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                       "reason": f"grid moved {body.shift_s * 1000:+.0f} ms ({body.source})"})
         return t
 
+    @app.post("/library/{track_id}/cues")
+    def library_cues(track_id: int, body: HotCuesBody) -> dict[str, Any]:
+        t = db.save_hot_cues(track_id, body.hot_cues)
+        if not t:
+            raise HTTPException(404, "track not found")
+        return t
+
+    @app.post("/library/{track_id}/like")
+    def library_like(track_id: int) -> dict[str, Any]:
+        t = db.toggle_like(track_id)
+        if not t:
+            raise HTTPException(404, "track not found")
+        bus.publish({"type": "like", "track_id": track_id, "liked": bool(t.get("liked"))})
+        return t
+
+    @app.get("/taste/dna")
+    def taste_dna() -> dict[str, Any]:
+        return db.taste_dna()
+
     @app.get("/library")
     def library(errors: bool = False) -> list[dict[str, Any]]:
         return db.list_tracks(include_errors=errors)
@@ -1131,6 +1602,41 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         if not library:
             raise HTTPException(409, "library is empty - scan your music folder first")
         current = db.get_track(body.current_id) if body.current_id else None
+        if album_session["active"]:
+            tids = album_session["track_ids"]
+            if body.current_id is None:
+                pos = min(album_session["index"], max(len(tids) - 1, 0))
+            elif body.current_id in tids:
+                pos = tids.index(body.current_id) + 1
+            else:
+                pos = album_session["index"]
+            if pos >= len(tids) and album_session["pending"]:
+                for _ in range(20):
+                    await asyncio.sleep(0.4)
+                    tids = album_session["track_ids"]
+                    if pos < len(tids) or not album_session["pending"]:
+                        break
+            if pos >= len(tids):
+                album_session["active"] = False
+                bus.publish({"type": "album", **album_status()})
+                raise HTTPException(409, "album complete")
+            album_session["index"] = pos
+            nxt = get_or_404(tids[pos])
+            total = len(tids) + len(album_session["pending"])
+            bus.publish({"type": "album", **album_status()})
+            return {
+                "track": {k: v for k, v in nxt.items() if k not in ("energy_bars", "vocal_bars", "downbeats")},
+                "source": "album",
+                "confidence": None,
+                "reason": f"album track {pos + 1}/{total}",
+                "fallback": None,
+                "decision_ids": [],
+                "phase": state.phase,
+                "candidates": 1,
+                "album_index": pos,
+                "album_total": total,
+                "album_mode": album_session["mode"],
+            }
         set_history_limit = max(settings.recent_block, 500)
         recent = list(dict.fromkeys(list(body.history) + db.recent_track_ids(set_id, set_history_limit)))
         if radio["active"]:
@@ -1241,10 +1747,22 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             for o in db.recent_overrides(set_id)
         ]
         prof = crate_profile.get("data") or refresh_crate_profile(log_it=False)
+        recent_energies = [float(h["energy"]) for h in db.history(set_id)[-4:] if h.get("energy") is not None]
+        play_counts = db.play_counts()
+        liked_ids = db.liked_ids()
+        target_bpm = None
+        if state.steer.focus and current and current.get("bpm"):
+            focus_bpms = sorted(float(x["bpm"]) for x in library if genres.family(x) == state.steer.focus and x.get("bpm"))
+            if focus_bpms:
+                med = focus_bpms[len(focus_bpms) // 2]
+                if abs(rules.bpm_ratio(current["bpm"], med) - 1) > 0.12:
+                    target_bpm = med
         result = await brain.choose_next(
             current, cands,
             {"phase": state.phase, "vibe": state.vibe, "last_cards": last_cards, "overrides": overrides,
-             "taste": taste, "taste_text": taste_text, "crate_profile": prof.get("summary"), "switch": body.switch},
+             "taste": taste, "taste_text": taste_text, "crate_profile": prof.get("summary"), "switch": body.switch,
+             "recent_energies": recent_energies, "target_bpm": target_bpm, "tuner": state.tuner,
+             "play_counts": play_counts, "liked_ids": liked_ids},
             set_id,
         )
         t = result["track"]
@@ -1265,6 +1783,29 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     async def brain_transition(body: TransitionBody) -> dict[str, Any]:
         set_id = ensure_set()
         a, b = get_or_404(body.from_id), get_or_404(body.to_id)
+        if album_session["active"] and body.from_id in album_session["track_ids"] and body.to_id in album_session["track_ids"]:
+            xf = float(album_session["crossfade_s"])
+            dur_a = float(a.get("duration") or 180.0)
+            bar_s = max(0.5, 4 * float(a.get("beat_period") or 0.5))
+            bars = max(1, round(xf / bar_s)) if xf > 0 else 1
+            return {
+                "style": "smart_fade" if xf > 0 else "quick_cut",
+                "bars": bars,
+                "mix_out_s": round(max(0.0, dur_a - xf), 4),
+                "mix_in_s": 0.0,
+                "rate": 1.0,
+                "out_bar": 0,
+                "shifted_for_vocals": False,
+                "notes": [f"album mode ({album_session['mode']}): native tempo & track order"],
+                "tempo_ramp": None,
+                "loop": None,
+                "pre": None,
+                "edit": None,
+                "source": "rules",
+                "confidence": None,
+                "fallback": None,
+                "decision_ids": [],
+            }
         recent = [h["transition"] for h in db.history(set_id) if h.get("transition")][-3:]
         return await brain.choose_transition(a, b, state.phase, set_id, body.start_s, state.mix_style, recent,
                                              state.flair, db.learned_styles(), rng)
@@ -1550,14 +2091,15 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     async def voice_line(body: VoiceBody) -> dict[str, Any]:
         nxt = get_or_404(body.next_id)
         cur = db.get_track(body.current_id, full=False) if body.current_id else None
-        mode = body.mode if body.mode in ("intro", "next", "switch", "ident") else "next"
+        mode = body.mode if body.mode in ("intro", "next", "switch", "ident", "album_intro", "album_mid", "album_outro") else "next"
         res = await voice.line({
             "next_title": nxt["title"], "next_artist": nxt["artist"], "next_genre": nxt["genre"],
+            "next_album": nxt.get("album"),
             "next_bpm": nxt["bpm"] or 0, "next_key": nxt.get("camelot"),
             "current_title": cur["title"] if cur else None,
             "current_bpm": (cur or {}).get("bpm"), "current_key": (cur or {}).get("camelot"),
             "energy_delta": (nxt.get("energy") or 0.5) - (cur.get("energy") or 0.5) if cur else None,
-            "phase": state.phase, "played": state.played, "mode": mode,
+            "phase": state.phase, "played": state.played, "mode": mode, "persona": state.persona,
         })
         log_decision({"set_id": state.set_id, "kind": "voice", "source": res["source"],
                       "question": "DJ voice line", "answer": res["text"]})
@@ -1599,46 +2141,287 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     @app.post("/voice/command")
     async def voice_command(body: CommandBody) -> dict[str, Any]:
-        """Voice mode: what did the listener ask for? Returns one action for the decks and
-        NQ DJ's spoken answer. Parsing is local (instant, free); only the answer's audio may
-        use the voice API, and repeated answers come from the cache."""
+        """Voice mode: instant command parsing + conversational MC fallback for open-ended talk."""
+        ensure_set()
         current = db.get_track(body.current_id, full=False) if body.current_id else None
-        cmd = voice_commands.parse(body.text, db.list_tracks(), current)
-        if cmd["action"] == "set_name":
-            db.set_setting("listener_name", cmd["name"])
-            voice.listener = cmd["name"]
-            bus.publish({"type": "profile", "name": cmd["name"]})
-        elif cmd["action"] == "vibe":
-            state.vibe = state.phase = cmd["vibe"]
-            bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
-            if order["active"] and order["shape"] == "auto":
-                order_rebuild(None)
-        elif cmd["action"] == "steer":
-            state.steer.update(cmd.get("genre"), cmd.get("mode"), cmd.get("mood"), cmd.get("tempo"))
-            db.add_override(state.set_id, "steer", body.current_id, state.steer.describe())
-            bus.publish({"type": "steer", **state.steer.to_dict()})
-        elif cmd["action"] == "steer_clear":
-            state.steer.clear()
-            bus.publish({"type": "steer", **state.steer.to_dict()})
-        elif cmd["action"] == "whats_next":
-            nxt = db.get_track(body.next_id, full=False) if body.next_id else None
-            if nxt:
-                cmd.update(title=nxt.get("title"), artist=nxt.get("artist"), track_id=nxt["id"])
-        elif cmd["action"] == "why_this":
-            why = next((d for d in db.list_decisions(20, state.set_id) if d["kind"] == "next_track" and d.get("reason")), None)
-            if why:
-                cmd["reason"] = str(why["reason"]).strip().rstrip(".")[:240]
-        elif cmd["action"] == "set_time":
-            cmd.update(minutes=int((time.time() - state.started_at) // 60), played=state.played)
-        elif cmd["action"] == "recap":
-            cmd.update(set_recap())
-        elif cmd["action"] == "love" and cmd.get("track_id"):
-            db.add_feedback(state.set_id, "track", 1.0, None, cmd["track_id"], "listener loved it")
-        text = voice_commands.reply(cmd, voice.listener, rng)
+        tracks_list = db.list_tracks()
+        cmd = voice_commands.parse(body.text, tracks_list, current)
+        user_msg = db.add_chat(state.set_id, "user", body.text)
+        bus.publish({"type": "chat", "message": user_msg})
+        chips: list[str] = []
+
+        def _match_album(query: str) -> dict[str, Any] | None:
+            q_low = (query or "").strip().lower()
+            if not q_low:
+                return None
+            albs = db.list_albums()
+            for a in albs:
+                if q_low in a["title"].lower() or q_low in a["artist"].lower():
+                    return a
+            q_toks = [w for w in q_low.split() if len(w) >= 2]
+            for a in albs:
+                blob = f"{a['title']} {a['artist']}".lower()
+                if q_toks and all(w in blob for w in q_toks):
+                    return a
+            return None
+
+        if cmd["action"] == "unknown":
+            dna = db.taste_dna()
+            ctx = {
+                "listener": voice.listener,
+                "persona": state.persona,
+                "now_playing": {"title": current.get("title"), "artist": current.get("artist"),
+                                "album": current.get("album"), "genre": current.get("genre")} if current else None,
+                "next_up": (db.get_track(body.next_id, full=False) or {}).get("title") if body.next_id else None,
+                "album_session": album_status() if album_session["active"] else None,
+                "set_phase": state.phase,
+                "tuner": state.tuner,
+                "steer": state.steer.to_dict(),
+                "recent_tracks": [h.get("title") for h in db.history(state.set_id)[-6:] if h.get("title")],
+                "taste_dna": {"top_genres": dna["top_genres"][:4], "top_artists": dna["top_artists"][:4]},
+                "available_albums": [{"title": a["title"], "artist": a["artist"]} for a in db.list_albums()[:10]],
+                "available_genres": sorted({t.get("genre") for t in tracks_list if t.get("genre")})[:12],
+                "history": db.list_chat(12),
+            }
+            mc = await asyncio.to_thread(mc_chat.respond, body.text, ctx)
+            mc_act = mc["action"]
+            params = mc.get("params") or {}
+            chips = mc.get("chips") or []
+            cmd = {"action": mc_act}
+            if mc_act == "steer":
+                state.steer.update(params.get("genre"), params.get("mode", "more"), params.get("mood"), params.get("tempo"))
+                db.add_override(state.set_id, "steer", body.current_id, state.steer.describe())
+                bus.publish({"type": "steer", **state.steer.to_dict()})
+            elif mc_act == "vibe" and params.get("vibe") in rules.VIBES:
+                state.vibe = params["vibe"]
+                state.phase = "build" if state.vibe == "auto" else state.vibe
+                cmd["vibe"] = state.vibe
+                bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
+            elif mc_act == "tuner" and params.get("tuner") in ("balanced", "familiar", "discovery", "deep_cuts"):
+                state.tuner = params["tuner"]
+                cmd["tuner"] = state.tuner
+                bus.publish({"type": "tuner", "tuner": state.tuner})
+            elif mc_act == "persona" and params.get("persona") in ("auto", "mc", "host", "crate_digger", "chill"):
+                state.persona = params["persona"]
+                cmd["persona"] = state.persona
+                bus.publish({"type": "persona", "persona": state.persona})
+            elif mc_act == "play_track" and params.get("query"):
+                hit = voice_commands.find_track(str(params["query"]), tracks_list, body.current_id)
+                if hit:
+                    cmd.update(track_id=hit["id"], title=hit.get("title"), artist=hit.get("artist"))
+                else:
+                    cmd["action"] = "chat"
+            elif mc_act == "play_album" and params.get("query"):
+                alb = _match_album(str(params["query"]))
+                if alb:
+                    mode_p = params.get("mode") if params.get("mode") in ("purist", "party") else "party"
+                    start_local_album([t["id"] for t in alb["tracks"]], alb["title"], alb["artist"], mode_p)
+                    cmd.update(album=alb["title"], track_id=alb["tracks"][0]["id"], mode=mode_p)
+                else:
+                    cmd["action"] = "chat"
+            elif mc_act == "love" and current:
+                db.toggle_like(current["id"])
+                bus.publish({"type": "like", "track_id": current["id"], "liked": True})
+                cmd["track_id"] = current["id"]
+            text = mc["reply"]
+        else:
+            if cmd["action"] == "set_name":
+                db.set_setting("listener_name", cmd["name"])
+                voice.listener = cmd["name"]
+                bus.publish({"type": "profile", "name": cmd["name"]})
+            elif cmd["action"] == "vibe":
+                state.vibe = state.phase = cmd["vibe"]
+                bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
+                if order["active"] and order["shape"] == "auto":
+                    order_rebuild(None)
+            elif cmd["action"] == "steer":
+                state.steer.update(cmd.get("genre"), cmd.get("mode"), cmd.get("mood"), cmd.get("tempo"))
+                db.add_override(state.set_id, "steer", body.current_id, state.steer.describe())
+                bus.publish({"type": "steer", **state.steer.to_dict()})
+            elif cmd["action"] == "steer_clear":
+                state.steer.clear()
+                bus.publish({"type": "steer", **state.steer.to_dict()})
+            elif cmd["action"] == "whats_next":
+                nxt = db.get_track(body.next_id, full=False) if body.next_id else None
+                if nxt:
+                    cmd.update(title=nxt.get("title"), artist=nxt.get("artist"), track_id=nxt["id"])
+            elif cmd["action"] == "why_this":
+                why = next((d for d in db.list_decisions(20, state.set_id) if d["kind"] == "next_track" and d.get("reason")), None)
+                if why:
+                    cmd["reason"] = str(why["reason"]).strip().rstrip(".")[:240]
+            elif cmd["action"] == "set_time":
+                cmd.update(minutes=int((time.time() - state.started_at) // 60), played=state.played)
+            elif cmd["action"] == "recap":
+                cmd.update(set_recap())
+            elif cmd["action"] == "love" and cmd.get("track_id"):
+                db.add_feedback(state.set_id, "track", 1.0, None, cmd["track_id"], "listener loved it")
+            elif cmd["action"] == "play_album":
+                alb = _match_album(cmd.get("query") or "")
+                if alb:
+                    start_local_album([t["id"] for t in alb["tracks"]], alb["title"], alb["artist"], cmd.get("mode", "purist"))
+                    cmd.update(album=alb["title"], track_id=alb["tracks"][0]["id"])
+                else:
+                    cmd["action"] = "album_not_found"
+            elif cmd["action"] == "album_mode" and album_session["active"]:
+                album_session["mode"] = cmd.get("mode", "purist")
+                bus.publish({"type": "album", **album_status()})
+            elif cmd["action"] == "album_stop" and album_session["active"]:
+                album_session.update({"active": False, "title": None, "artist": None, "track_ids": [], "pending": [], "index": 0})
+                bus.publish({"type": "album", **album_status()})
+            elif cmd["action"] == "tuner":
+                state.tuner = cmd["tuner"]
+                bus.publish({"type": "tuner", "tuner": state.tuner})
+            elif cmd["action"] == "persona":
+                state.persona = cmd["persona"]
+                bus.publish({"type": "persona", "persona": state.persona})
+            elif cmd["action"] == "reload":
+                record_booth_event("reload")
+            elif cmd["action"] == "roulette":
+                r_res = spin_roulette()
+                cmd["roulette"] = r_res
+            text = voice_commands.reply(cmd, voice.listener, rng)
+
+        dj_msg = db.add_chat(state.set_id, "dj", text, action=cmd["action"], chips=chips)
+        bus.publish({"type": "chat", "message": dj_msg})
         res = await voice.say(text) if body.speak else {"text": text, "source": "template", "audio_url": None}
         log_decision({"set_id": state.set_id, "kind": "voice_cmd", "source": "user", "question": body.text[:200],
                       "answer": cmd["action"], "reason": text})
-        return {**cmd, "heard": body.text, "reply": res, "steer": state.steer.to_dict()}
+        return {
+            **cmd, "heard": body.text, "reply": res, "steer": state.steer.to_dict(),
+            "chips": chips, "tuner": state.tuner, "persona": state.persona, "album": album_status(),
+        }
+
+    @app.get("/voice/chat")
+    def voice_chat_history(limit: int = Query(40, ge=1, le=100)) -> list[dict[str, Any]]:
+        return db.list_chat(limit)
+
+    @app.delete("/voice/chat")
+    def voice_chat_clear() -> dict[str, Any]:
+        db.clear_chat()
+        return {"ok": True}
+
+    @app.post("/brain/proactive")
+    async def brain_proactive(body: ProactiveBody) -> dict[str, Any]:
+        ensure_set()
+        cur = db.get_track(body.current_id, full=False) if body.current_id else None
+        prev = db.get_track(body.previous_id, full=False) if body.previous_id else None
+        hist = db.history(state.set_id)
+        recent_energies = [float(h["energy"]) for h in hist[-5:-1] if h.get("energy") is not None]
+        res = proactive.evaluate({
+            "played": state.played,
+            "listener": voice.listener,
+            "current": cur,
+            "previous": prev,
+            "album": album_status(),
+            "phase": state.phase,
+            "recent_energies": recent_energies,
+            "loved_in_set": len(db.loved_track_ids(state.set_id)),
+        })
+        audio_res = None
+        if res["should_speak"] and res["text"]:
+            dj_msg = db.add_chat(state.set_id, "dj", res["text"], action=res["trigger"], chips=res["chips"])
+            bus.publish({"type": "chat", "message": dj_msg})
+            log_decision({"set_id": state.set_id, "kind": "proactive", "source": "jev" if brain.online else "rules",
+                          "question": res["trigger"], "answer": res["text"]})
+            if body.speak:
+                audio_res = await voice.say(res["text"])
+        return {**res, "audio": audio_res}
+
+    def spin_roulette() -> dict[str, Any]:
+        ensure_set()
+        lib = db.get_tracks_full()
+        fams = sorted({genres.family(t) for t in lib if genres.family(t)})
+        options: list[dict[str, Any]] = [
+            {"id": "peak_surge", "label": "PEAK DOUBLE-DROP SURGE", "detail": "High-energy peak mode with turnt transitions",
+             "vibe": "peak", "tuner": "balanced", "mix_style": "quick", "steer_genre": None, "steer_mood": None},
+            {"id": "dark_tunnel", "label": "DARK MINOR TUNNEL", "detail": "Moody minor-key groove locked for the next 3",
+             "vibe": "build", "tuner": "balanced", "mix_style": "club", "steer_genre": None, "steer_mood": "dark"},
+            {"id": "discovery_dig", "label": "FRESH DISCOVERY DIG", "detail": "Zero-play cuts and hidden crate corners",
+             "vibe": "build", "tuner": "discovery", "mix_style": "auto", "steer_genre": None, "steer_mood": "bright"},
+            {"id": "sample_blitz", "label": "HOOK-TO-HOOK SAMPLE BLITZ", "detail": "Fast hook-only jumps across the crate",
+             "vibe": "peak", "tuner": "balanced", "mix_style": "sample", "steer_genre": None, "steer_mood": None},
+            {"id": "deep_afterhours", "label": "DEEP CUTS AFTERHOURS", "detail": "Unrushed deep cuts with smooth studio blends",
+             "vibe": "cool-down", "tuner": "deep_cuts", "mix_style": "club", "steer_genre": None, "steer_mood": "dark"},
+        ]
+        if fams:
+            pick_fam = rng.choice(fams)
+            options.append({
+                "id": f"genre_flip_{pick_fam}", "label": f"GENRE FLIP: {pick_fam.upper()}",
+                "detail": f"Locking the booth onto {pick_fam} right now",
+                "vibe": "build", "tuner": "balanced", "mix_style": "auto", "steer_genre": pick_fam, "steer_mood": None,
+            })
+        pool = [o for o in options if o["id"] != state.last_roulette] or options
+        chosen = rng.choice(pool)
+        state.last_roulette = chosen["id"]
+        album_session["active"] = False
+        bus.publish({"type": "album", **album_status()})
+        state.vibe = chosen["vibe"]
+        state.phase = "build" if chosen["vibe"] == "auto" else chosen["vibe"]
+        state.tuner = chosen["tuner"]
+        state.mix_style = chosen["mix_style"]
+        state.steer.clear()
+        if chosen.get("steer_genre"):
+            state.steer.update(genre=chosen["steer_genre"], mode="more")
+        if chosen.get("steer_mood"):
+            state.steer.update(mood=chosen["steer_mood"])
+        bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
+        bus.publish({"type": "tuner", "tuner": state.tuner})
+        bus.publish({"type": "mix_style", "mix_style": state.mix_style})
+        bus.publish({"type": "steer", **state.steer.to_dict()})
+
+        def _bump(s: dict[str, Any]) -> None:
+            s["total_roulettes"] = int(s.get("total_roulettes", 0)) + 1
+
+        db.update_booth_stats(_bump)
+        mom = record_booth_event("hype_tap")
+        mc_line = f"Vibe Roulette landed on {chosen['label']}: {chosen['detail']}."
+        dj_msg = db.add_chat(state.set_id, "dj", mc_line, action="roulette", chips=["Mix now", "Spin again"])
+        bus.publish({"type": "chat", "message": dj_msg})
+        return {**chosen, "steer": state.steer.to_dict(), "mc_line": mc_line, "momentum": mom}
+
+    @app.post("/brain/choices")
+    def brain_choices(body: ChoicesBody) -> list[dict[str, Any]]:
+        if album_session["active"]:
+            return []
+        set_id = ensure_set()
+        library = db.get_tracks_full()
+        if not library:
+            return []
+        current = db.get_track(body.current_id) if body.current_id else None
+        if radio["active"]:
+            pool_ids = radio_pool()
+            station = [t for t in library if t["id"] in pool_ids]
+            if station:
+                library = station
+        else:
+            library = _library_pool(library, current)
+        if state.steer.active:
+            library = state.steer.apply(library, current)
+        recent = list(dict.fromkeys(list(body.history) + db.recent_track_ids(set_id, max(settings.recent_block, 500))))
+        return rules.pick_three_choices(
+            current, library, recent, phase=state.phase, exclude_ids=body.exclude,
+            taste=db.taste(), tuner=state.tuner, play_counts=db.play_counts(), liked_ids=db.liked_ids(),
+        )
+
+    @app.get("/booth/momentum")
+    def booth_momentum() -> dict[str, Any]:
+        return momentum_status()
+
+    @app.post("/booth/event")
+    def booth_event(body: BoothEventBody) -> dict[str, Any]:
+        ensure_set()
+        res = record_booth_event(body.kind, body.score, body.style, body.detail)
+        if body.kind == "reload":
+            msg = db.add_chat(state.set_id, "dj", "PULL IT UP! Running that drop back right now.", action="reload", chips=["Hype!", "Mix now"])
+            bus.publish({"type": "chat", "message": msg})
+        for m in res.get("newly_unlocked") or []:
+            msg = db.add_chat(state.set_id, "dj", f"Unlocked: {m['label']}! Rank: {res['rank']}.", action="milestone", chips=["Keep going"])
+            bus.publish({"type": "chat", "message": msg})
+        return res
+
+    @app.post("/booth/roulette")
+    def booth_roulette() -> dict[str, Any]:
+        return spin_roulette()
 
     @app.post("/voice/say")
     async def voice_say(body: SayBody) -> dict[str, Any]:

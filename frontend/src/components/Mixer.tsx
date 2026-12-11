@@ -74,7 +74,9 @@ function Channel({ deck, color, auto, automating }: { deck: Deck; color: string;
       </div>
       <div className="fx-pads">
         <button className={`pad ${st.fx.echo || auto.echo ? "on" : ""}`} {...hold((on) => deck.fxEcho(on))} title="Hold: echo">ECHO</button>
+        <button className={`pad ${st.fx.freeze ? "on" : ""}`} onClick={() => deck.fxEchoFreeze(!st.fx.freeze)} title="Toggle beat-synced echo freeze">FREEZE</button>
         <button className={`pad ${st.fx.wash || auto.wash ? "on" : ""}`} {...hold((on) => deck.fxWash(on))} title="Hold: reverb wash">WASH</button>
+        <button className={`pad ${st.fx.sweep ? "on" : ""}`} {...hold((on) => deck.fxSweep(on))} title="Hold: 2-bar LP to HP filter riser">SWEEP</button>
         <button className={`pad ${st.fx.roll ? "on" : ""}`} {...hold((on) => deck.fxRoll(on))} title="Hold: 1/4-beat roll">ROLL</button>
         <button className="pad" onClick={() => deck.brake()} title="Vinyl brake">BRAKE</button>
       </div>
@@ -122,7 +124,7 @@ const MANUAL_STYLES: [ManualMixStyle, string][] = [
   ["wash_out", "WASH"], ["loop_roll", "ROLL"], ["brake", "BRAKE"],
   ["chop", "CHOP"], ["tease", "TEASE"], ["rewind", "REWIND"],
   ["log_drum_swap", "LOG SWAP"], ["word_play", "WORDPLAY"], ["double_drop", "DBL DROP"], ["siren_spin", "SIREN"],
-  ["stem_mashup", "MASHUP"],
+  ["stem_mashup", "MASHUP"], ["breakdown_bridge", "BRK BRIDGE"], ["loop_out", "LOOP OUT"],
 ];
 
 interface Props {

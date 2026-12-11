@@ -148,6 +148,40 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
           <button key={n} className={`btn tiny ${st.loop && Math.abs((st.loop.end - st.loop.start) / (4 * deck.beatPeriod) - n) < 0.01 ? "on" : ""}`}
             disabled={!t} onClick={() => deck.loopBars(n)} title={`Loop ${n} bar${n > 1 ? "s" : ""} (press again to exit)`}>{n}</button>
         ))}
+        <button
+          type="button"
+          className={`btn tiny ${st.slip ? "on" : ""}`}
+          disabled={!t}
+          onClick={() => deck.toggleSlip()}
+          title="SLIP MODE: track keeps running underneath loops and snaps back on release"
+        >
+          SLIP
+        </button>
+        <span className="sep" />
+        <div className="loop-group">
+          <span className="lbl">ROLL</span>
+          {([
+            [0.5, "1/2"],
+            [0.25, "1/4"],
+            [0.125, "1/8"],
+            [0.0625, "1/16"],
+          ] as const).map(([beats, lbl]) => (
+            <button
+              key={lbl}
+              type="button"
+              className={`btn tiny ${st.fx.roll && st.rollBeats === beats ? "on" : ""}`}
+              disabled={!t || !st.playing}
+              onPointerDown={() => deck.fxRoll(true, beats)}
+              onPointerUp={() => deck.fxRoll(false)}
+              onPointerLeave={(e) => {
+                if (e.buttons) deck.fxRoll(false);
+              }}
+              title={`Hold: ${lbl}-beat stutter roll (slip mode)`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
         <span className="sep" />
         <div className="loop-group">
           <span className="lbl">JUMP</span>
@@ -186,16 +220,28 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
           title="Grid is on the offbeat: shift half a beat">½</button>
         <span className="sep" />
         <span className="lbl">STEM</span>
-        {(["auto", "full", "vocal", "inst"] as const).map((m) => {
+        {(["auto", "full", "drums", "bass", "vocal", "inst"] as const).map((m) => {
           const cur = st.stem ?? "auto";
           const isOn = cur === m;
           const label =
             m === "auto"
               ? cur === "auto" && st.stemEffective && st.stemEffective !== "full"
-                ? `AUTO·${st.stemEffective === "vocal" ? "VOX" : "INST"}`
+                ? `AUTO·${
+                    st.stemEffective === "drums"
+                      ? "DRUMS"
+                      : st.stemEffective === "bass"
+                      ? "BASS"
+                      : st.stemEffective === "vocal"
+                      ? "VOX"
+                      : "INST"
+                  }`
                 : "AUTO"
               : m === "full"
               ? "FULL"
+              : m === "drums"
+              ? "DRUMS"
+              : m === "bass"
+              ? "BASS"
               : m === "vocal"
               ? "VOX"
               : "INST";
@@ -208,6 +254,10 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
               title={
                 m === "auto"
                   ? "AUTO STEM: automatically isolates vocals or carves an instrumental pocket when both decks play together"
+                  : m === "drums"
+                  ? "DRUMS STEM: punchy kick, snare & hats (mids scooped)"
+                  : m === "bass"
+                  ? "BASS STEM: isolate sub & bassline (highs cut)"
                   : m === "vocal"
                   ? "VOCAL / ACAPELLA STEM: isolate the vocal hook (-40 dB sub-bass, 320 Hz HPF) to ride over the other deck's instrumental"
                   : m === "inst"
