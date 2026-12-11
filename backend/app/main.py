@@ -33,7 +33,7 @@ from app.brain import order as smart
 from app.brain import rules
 from app.brain.cards import track_card
 from app.brain.jev import JevBrain
-from app.brain import evolve, genres, recap
+from app.brain import evolve, genres, moods, recap
 from app.brain.proactive import ProactiveEngine
 from app.brain.steer import Steer
 from app.config import AUDIO_EXTENSIONS, Settings, settings as default_settings
@@ -234,6 +234,16 @@ class AlbumModeBody(BaseModel):
     crossfade_s: float | None = Field(default=None, ge=0.0, le=8.0)
 
 
+class CollectionMixBody(BaseModel):
+    url: str = Field(min_length=1, max_length=500)
+    title: str | None = None
+    artist: str | None = None
+    kind: str = "playlist"  # album | playlist
+    auto_order: bool = True
+    shape: str = "auto"
+    start_index: int = Field(default=0, ge=0)
+
+
 class TunerBody(BaseModel):
     tuner: str
 
@@ -244,6 +254,16 @@ class PersonaBody(BaseModel):
 
 class SessionStartBody(BaseModel):
     preset_id: str
+
+
+MOOD_TALK = re.compile(r"\b(?:i'?m feeling|im feeling|i am feeling|feeling|feel like|in the mood for|mood for|24 ?(?:hr|hour)s?)\b")
+
+
+class MoodBody(BaseModel):
+    mood: str | None = None  # a mood id from /mood/options
+    text: str | None = Field(default=None, max_length=200)  # or say it: "feeling lit", "something for the gym"
+    source: str = "auto"  # auto (YouTube station, library if offline) | stream | library
+    genre: str | None = Field(default=None, max_length=60)  # optional: "party, but amapiano"
 
 
 class QueuePushBody(BaseModel):
@@ -551,15 +571,28 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         return db.upsert_track(analysis, path.stat().st_mtime)
 
     def album_fill_worker() -> None:
-        while album_session["active"] and album_session["pending"] and not closing.is_set():
-            item = album_session["pending"].pop(0)
-            try:
-                tid = start_online_album_item(item, album_session["title"] or "Album", int(item.get("track_number") or 1))
-                if tid and tid not in album_session["track_ids"]:
-                    album_session["track_ids"].append(tid)
-                    bus.publish({"type": "album", **album_status()})
-            except Exception as exc:
-                log.warning("album fill failed for %s: %s", item.get("id"), exc)
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _pull_one(item: dict[str, Any]) -> int | None:
+            if not album_session["active"] or closing.is_set():
+                return None
+            return start_online_album_item(item, album_session["title"] or "Album", int(item.get("track_number") or 1))
+
+        with ThreadPoolExecutor(max_workers=2) as pool_exec:
+            while album_session["active"] and album_session["pending"] and not closing.is_set():
+                batch = [album_session["pending"].pop(0) for _ in range(min(2, len(album_session["pending"])))]
+                futures = [(item, pool_exec.submit(_pull_one, item)) for item in batch]
+                for item, fut in futures:
+                    if not album_session["active"] or closing.is_set():
+                        break
+                    try:
+                        tid = fut.result()
+                        if tid and tid not in album_session["track_ids"]:
+                            album_session["track_ids"].append(tid)
+                            bus.publish({"type": "album", **album_status()})
+                            bus.publish({"type": "scan_finished", "analysed": 1, "failed": 0, "quiet": True})
+                    except Exception as exc:
+                        log.warning("album fill failed for %s: %s", item.get("id"), exc)
 
     def session_presets() -> list[dict[str, Any]]:
         hour = time.localtime().tm_hour
@@ -720,6 +753,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     @app.get("/sources/audius/search")
     async def audius_search(q: str = Query(min_length=1, max_length=100), limit: int = 30, min_seconds: int = 90):
         try:
+            try:
+                db.record_search("audius", "track", q, weight=1.0)
+            except Exception:
+                pass
             return _mark_added(await asyncio.to_thread(audius.search, q, limit, min_seconds))
         except Exception as exc:
             raise HTTPException(502, f"Audius search failed: {exc}") from exc
@@ -766,6 +803,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             a.update(source="audius", source_id=tid, permalink=meta["permalink"], artwork=meta["artwork"])
             a["path"] = f"audius:{tid}"  # no file on disk
             track_id = db.upsert_track(a, 0.0)
+            try:
+                db.record_search("audius", "pull", f"{a.get('artist') or ''} {a.get('title') or ''}", artist=a.get("artist"), genre=a.get("genre"), weight=2.0)
+            except Exception:
+                pass
             refresh_crate_profile(log_it=False)
             emit("done", title=meta["title"], track_id=track_id)
             bus.publish({"type": "scan_finished", "analysed": 1, "failed": 0, "quiet": True})
@@ -802,12 +843,45 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             out.append(row)
         return out
 
+    def _search_stream(q: str, limit: int, min_seconds: int, prof: dict[str, Any] | None) -> list[dict[str, Any]]:
+        try:
+            return ytstream.search(q, limit, min_seconds, taste=prof)
+        except TypeError:
+            return ytstream.search(q, limit, min_seconds)
+
     @app.get("/sources/stream/search")
     async def stream_search(q: str = Query(min_length=1, max_length=250), limit: int = 20, min_seconds: int = 30):
         try:
-            return _mark_stream_added(await asyncio.to_thread(ytstream.search, q, limit, min_seconds))
+            try:
+                db.record_search("youtube", "track", q, weight=1.0)
+            except Exception:
+                pass
+            prof = db.taste_profile()
+            return _mark_stream_added(await asyncio.to_thread(_search_stream, q, limit, min_seconds, prof))
         except Exception as exc:
             raise HTTPException(502, f"Stream search failed: {exc}") from exc
+
+    @app.get("/sources/playlists/search")
+    async def search_online_playlists(q: str = Query(..., min_length=1, max_length=200), limit: int = Query(12, ge=1, le=20)) -> list[dict[str, Any]]:
+        try:
+            try:
+                db.record_search("youtube", "playlist", q, weight=1.2)
+            except Exception:
+                pass
+            prof = db.taste_profile()
+            return await asyncio.to_thread(ytstream.search_playlists, q, limit, prof)
+        except Exception as exc:
+            log.warning("online playlist search failed: %s", exc)
+            return []
+
+    @app.get("/sources/stream/collection")
+    async def resolve_stream_collection(url: str = Query(..., min_length=1, max_length=500)) -> dict[str, Any]:
+        try:
+            col = await asyncio.to_thread(ytstream.resolve_album, url)
+        except Exception as exc:
+            raise HTTPException(502, f"Could not resolve album/playlist: {exc}") from exc
+        col["tracks"] = _mark_stream_added(col.get("tracks") or [])
+        return col
 
     @app.post("/sources/stream/add")
     async def stream_add(body: SourceAddBody) -> dict[str, Any]:
@@ -860,6 +934,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             a.update(source=plat, source_id=tid, permalink=meta.get("permalink"), artwork=meta.get("artwork"))
             a["path"] = str(path.resolve())
             track_id = db.upsert_track(a, path.stat().st_mtime)
+            try:
+                db.record_search(plat, "pull", f"{a.get('artist') or ''} {a.get('title') or ''}", artist=a.get("artist"), genre=a.get("genre"), weight=2.0)
+            except Exception:
+                pass
             refresh_crate_profile(log_it=False)
             emit("done", title=meta["title"], track_id=track_id)
             bus.publish({"type": "scan_finished", "analysed": 1, "failed": 0, "quiet": True})
@@ -1191,6 +1269,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         preset = next((p for p in session_presets() if p["id"] == body.preset_id), None)
         if not preset:
             raise HTTPException(404, "session preset not found")
+        mood_off()
         album_session["active"] = False
         bus.publish({"type": "album", **album_status()})
         state.vibe = preset["vibe"]
@@ -1215,9 +1294,14 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         return db.list_albums()
 
     @app.get("/sources/albums/search")
-    def search_online_albums(q: str = Query(..., min_length=1, max_length=200), limit: int = Query(8, ge=1, le=15)) -> list[dict[str, Any]]:
+    def search_online_albums(q: str = Query(..., min_length=1, max_length=200), limit: int = Query(10, ge=1, le=15)) -> list[dict[str, Any]]:
         try:
-            return ytstream.search_albums(q, limit=limit)
+            try:
+                db.record_search("youtube", "album", q, weight=1.2)
+            except Exception:
+                pass
+            prof = db.taste_profile()
+            return ytstream.search_albums(q, limit=limit, taste=prof)
         except Exception as exc:
             log.warning("online album search failed: %s", exc)
             return []
@@ -1229,6 +1313,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     @app.post("/album/start")
     def album_start(body: AlbumStartBody) -> dict[str, Any]:
         ensure_set()
+        mood_off()
         if body.track_ids:
             return start_local_album(body.track_ids, body.title, body.artist, body.mode, body.crossfade_s, body.start_index)
         if body.album_url:
@@ -1258,6 +1343,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 "artwork": alb.get("artwork"),
                 "year": alb.get("year"),
             })
+            try:
+                db.record_search("youtube", "album", album_session["title"] or "", artist=album_session["artist"], weight=2.5)
+            except Exception:
+                pass
             threading.Thread(target=album_fill_worker, daemon=True, name="album-fill").start()
             st = album_status()
             bus.publish({"type": "album", **st})
@@ -1288,6 +1377,18 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     # ------------------------------------------------------------ Online station (auto mix from Audius or YouTube/TikTok)
 
+    mood_state: dict[str, Any] = {"active": False, "id": None, "started_at": None, "source": None, "genre": None}
+
+    def mood_off() -> None:
+        if mood_state["active"]:
+            mood_state.update(active=False)
+            bus.publish({"type": "mood", **mood_status()})
+
+    def mood_status() -> dict[str, Any]:
+        m = moods.get(mood_state["id"]) if mood_state["active"] else None
+        return {"active": bool(m), "mood": moods.public(m) if m else None, "source": mood_state["source"],
+                "genre": mood_state["genre"], "started_at": mood_state["started_at"]}
+
     radio: dict[str, Any] = {"active": False, "source": "audius", "query": None, "genre": None, "ids": [], "failed": set(),
                              "seeds": set(), "extends": 0}
     radio_lock = threading.Lock()
@@ -1301,6 +1402,13 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         listener asked for, the artists that have been playing, then the station's own theme."""
         base = (radio.get("query") or radio.get("genre") or "").strip()
         out: list[str] = []
+        mood = moods.get(mood_state["id"]) if mood_state["active"] and mood_state["source"] == "stream" else None
+        if mood:  # 24HR mood mode: every refill stays on the mood the listener picked
+            try:
+                prof_m = db.taste_profile()
+            except Exception:
+                prof_m = None
+            return moods.extend_queries(mood, prof_m, mood_state["genre"])
         if state.steer.focus:
             out.append(state.steer.focus)
         pool = radio_pool()
@@ -1311,6 +1419,14 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                     out.append(artist)
         if base:
             out += [f"{base} new", f"best {base}", f"{base} remix", f"{base} deep", f"{base} vocal"]
+        try:
+            prof = db.taste_profile()
+            for sq in (prof.get("recent_queries") or [])[:4]:
+                out.append(sq)
+            for sa in (prof.get("search_artists") or [])[:3]:
+                out.append(sa)
+        except Exception:
+            pass
         if radio.get("source") != "stream" and not radio.get("query"):
             out += ["__trending__:month", "__trending__:allTime"]
         if not base:
@@ -1432,6 +1548,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     async def radio_start(body: RadioBody) -> dict[str, Any]:
         """Auto-mix from Audius or YouTube/TikTok: a station built from a search (or trending)."""
         src = "stream" if body.source == "stream" else "audius"
+        mood_off()
         try:
             if src == "stream":
                 q = (body.query or body.genre or "amapiano").strip()
@@ -1466,6 +1583,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     @app.post("/radio/stop")
     def radio_stop() -> dict[str, Any]:
         radio.update(active=False)
+        mood_off()
         if order["active"]:
             order_rebuild(None)
         status = radio_status()
@@ -1475,6 +1593,290 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     @app.get("/radio")
     def radio_get() -> dict[str, Any]:
         return radio_status()
+
+    @app.post("/radio/collection")
+    async def radio_collection(body: CollectionMixBody) -> dict[str, Any]:
+        mood_off()
+        """Pull & auto-mix any YouTube / YouTube Music album or playlist as a live DJ set."""
+        ensure_set()
+        try:
+            col = await asyncio.to_thread(ytstream.resolve_album, body.url)
+        except Exception as exc:
+            raise HTTPException(502, f"Could not resolve collection: {exc}") from exc
+        tracks = col.get("tracks") or []
+        if not tracks:
+            raise HTTPException(404, "No playable tracks found in this album/playlist")
+
+        title = (body.title or col.get("title") or "Collection").strip()
+        artist = (body.artist or col.get("artist") or "Various Artists").strip()
+        kind = "album" if body.kind == "album" else "playlist"
+        try:
+            db.record_search("youtube", kind, title, artist=artist, weight=2.5)
+        except Exception:
+            pass
+
+        if album_session["active"]:
+            album_session.update({
+                "active": False, "title": None, "artist": None, "track_ids": [], "pending": [], "index": 0,
+                "artwork": None, "year": None,
+            })
+            bus.publish({"type": "album", **album_status()})
+
+        for t in tracks:
+            if t.get("permalink"):
+                stream_urls[t["id"]] = t["permalink"]
+            stream_meta[t["id"]] = t
+
+        have_now = {**db.source_ids("youtube"), **db.source_ids("tiktok")}
+        idx0 = min(max(0, body.start_index), len(tracks) - 1)
+        first_tid: int | None = None
+        for offset in range(min(4, len(tracks))):
+            cand = tracks[(idx0 + offset) % len(tracks)]
+            sid = cand["id"]
+            if sid in have_now:
+                first_tid = have_now[sid]
+                break
+            first_tid = await asyncio.to_thread(add_stream, sid, stream_urls.get(sid))
+            if first_tid:
+                break
+        if not first_tid:
+            raise HTTPException(502, "Could not download opening track from collection")
+
+        raw_ids = [t["id"] for t in tracks]
+        have_after = {**db.source_ids("youtube"), **db.source_ids("tiktok")}
+        ordered_ids = [i for i in raw_ids if i in have_after] + [i for i in raw_ids if i not in have_after]
+        from app.brain import taste as taste_engine
+
+        inferred_genre = taste_engine.infer_genre_from_text(f"{title} {artist}")
+        radio.update(
+            active=True,
+            source="stream",
+            query=title,
+            genre=inferred_genre,
+            ids=ordered_ids,
+            failed=set(),
+            seeds={title.lower()},
+            extends=0,
+        )
+        if body.auto_order:
+            shape = body.shape if body.shape in smart.SHAPES else "auto"
+            order.update(active=True, shape=shape, since=order_start_mark(first_tid), fallback_crate=False)
+            order_rebuild(db.get_track(first_tid))
+
+        log_decision({
+            "set_id": state.set_id,
+            "kind": "source",
+            "source": "user",
+            "question": f"auto-mix {kind}",
+            "answer": f"YouTube Music: {title}",
+            "reason": f"{len(tracks)} tracks queued for harmonic auto-mixing",
+        })
+        threading.Thread(target=radio_fill, daemon=True, name="radio-fill").start()
+        st = radio_status()
+        bus.publish(st)
+        return {
+            "radio": st,
+            "first_track_id": first_tid,
+            "title": title,
+            "artist": artist,
+            "kind": kind,
+            "track_count": len(tracks),
+            "order": order_status(),
+        }
+
+    def _end_album_session() -> None:
+        if album_session["active"]:
+            album_session.update({
+                "active": False, "title": None, "artist": None, "track_ids": [], "pending": [], "index": 0,
+                "artwork": None, "year": None,
+            })
+            bus.publish({"type": "album", **album_status()})
+
+    async def _launch_stream_station(seeds: list[str], label: str, genre: str | None,
+                                     prof: dict[str, Any] | None) -> tuple[int, int | None]:
+        """Search each seed, start a self-refilling YouTube station, line up the first track.
+        Returns (tracks found, first track id). Found 0 means nothing changed."""
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for sq in seeds[:3]:
+            try:
+                found = await asyncio.to_thread(_search_stream, sq, 12, ytstream.MIN_SECONDS, prof)
+            except Exception as exc:
+                log.warning("station seed %r failed: %s", sq, exc)
+                continue
+            for t in found:
+                tid = t.get("id")
+                if tid and tid not in seen_ids:
+                    seen_ids.add(tid)
+                    merged.append(t)
+                    if t.get("permalink"):
+                        stream_urls[tid] = t["permalink"]
+                    stream_meta[tid] = t
+
+        if not merged:
+            return 0, None
+
+        have_now = {**db.source_ids("youtube"), **db.source_ids("tiktok")}
+        raw_ids = [t["id"] for t in merged]
+        ordered_ids = [i for i in raw_ids if i in have_now] + [i for i in raw_ids if i not in have_now]
+        first_tid: int | None = have_now.get(ordered_ids[0]) if ordered_ids else None
+        if not first_tid:
+            for sid in ordered_ids[:3]:
+                first_tid = await asyncio.to_thread(add_stream, sid, stream_urls.get(sid))
+                if first_tid:
+                    break
+
+        radio.update(
+            active=True,
+            source="stream",
+            query=label,
+            genre=genre,
+            ids=ordered_ids,
+            failed=set(),
+            seeds={s.lower() for s in seeds},
+            extends=0,
+        )
+        if first_tid:
+            order.update(active=True, shape="auto", since=order_start_mark(first_tid), fallback_crate=False)
+            order_rebuild(db.get_track(first_tid))
+        threading.Thread(target=radio_fill, daemon=True, name="radio-fill").start()
+        return len(merged), first_tid
+
+    @app.post("/radio/for-you")
+    async def radio_for_you() -> dict[str, Any]:
+        """Launch a personalized YouTube Music Auto-Mix built from learned searches, likes, and plays."""
+        ensure_set()
+        from app.brain import taste as taste_engine
+
+        prof = db.taste_profile()
+        seeds = taste_engine.for_you_seed_queries(prof)
+        _end_album_session()
+        mood_off()
+        label = f"For You: {seeds[0]}"
+        found, first_tid = await _launch_stream_station(
+            seeds, label, taste_engine.infer_genre_from_text(" ".join(seeds)), prof)
+        if not found:
+            raise HTTPException(502, "Could not find tracks for For You mix")
+
+        log_decision({
+            "set_id": state.set_id,
+            "kind": "source",
+            "source": "user",
+            "question": "for you auto-mix",
+            "answer": label,
+            "reason": f"{found} tracks from seeds: {', '.join(seeds[:3])}",
+        })
+        st = radio_status()
+        bus.publish(st)
+        return {
+            "radio": st,
+            "first_track_id": first_tid,
+            "seeds": seeds,
+            "label": label,
+            "order": order_status(),
+        }
+
+    # ------------------------------------------------------------ 24HR mood mode
+
+    @app.get("/mood")
+    def mood_get() -> dict[str, Any]:
+        return mood_status()
+
+    @app.get("/mood/options")
+    def mood_options() -> dict[str, Any]:
+        """The DJ's "how you feeling?" question: mood chips, a guess for this hour, and the greeting."""
+        now = time.localtime()
+        return {
+            "greeting": moods.greeting(voice.listener or None, now.tm_hour),
+            "suggested": moods.suggest_for_hour(now.tm_hour, now.tm_wday),
+            "moods": [moods.public(m) for m in moods.MOODS],
+            "current": mood_status(),
+        }
+
+    @app.post("/mood/start")
+    async def mood_start(body: MoodBody) -> dict[str, Any]:
+        """Start a 24-hour set for a mood: a YouTube station of the best tracks for it that keeps
+        refilling on-mood, or the listener's own crate filtered to the mood's energy when offline."""
+        if body.source not in ("auto", "stream", "library"):
+            raise HTTPException(400, "source must be auto, stream or library")
+        mood, confidence, heard = moods.get(body.mood), 1.0, None
+        if not mood and body.text and body.text.strip():
+            mid, confidence = moods.match_text(body.text)
+            mood, heard = moods.get(mid), body.text.strip()
+        if not mood:
+            raise HTTPException(400, "pick a mood or tell me how you're feeling")
+        ensure_set()
+        _end_album_session()
+        state.vibe = mood["vibe"]
+        state.phase = "build" if mood["vibe"] == "auto" else mood["vibe"]
+        state.tuner = mood["tuner"]
+        state.steer.clear()
+        if body.genre:
+            state.steer.update(genre=body.genre, mode="more")
+        if mood["steer_mood"]:
+            state.steer.update(mood=mood["steer_mood"])
+        bus.publish({"type": "phase", "phase": state.phase, "vibe": state.vibe, "source": "user"})
+        bus.publish({"type": "tuner", "tuner": state.tuner})
+        bus.publish({"type": "steer", **state.steer.to_dict()})
+
+        prof = db.taste_profile()
+        seeds: list[str] = []
+        found, first_tid, used = 0, None, "library"
+        if body.source != "library":
+            seeds = moods.seed_queries(mood, prof, body.genre)
+            try:
+                found, first_tid = await _launch_stream_station(
+                    seeds, f"24HR {mood['label']}", body.genre or (moods.listener_genres(prof, 1) or [None])[0], prof)
+            except Exception as exc:  # offline or search down: the library still plays
+                log.warning("mood station %s failed: %s", mood["id"], exc)
+                found = 0
+            if found:
+                used = "stream"
+            elif body.source == "stream":
+                raise HTTPException(502, f"Could not build a {mood['label']} station right now")
+        if used == "library":
+            if not db.list_tracks():
+                raise HTTPException(409, "no music to play offline - add tracks or try again online")
+            radio.update(active=False)
+            bus.publish(radio_status())
+            if order["active"]:
+                order_rebuild(None)
+
+        mood_state.update(active=True, id=mood["id"], started_at=time.time(), source=used, genre=body.genre)
+        where = "the best of YouTube Music" if used == "stream" else "your crate"
+        msg = f"{mood['label']} it is - {mood['line'].lower()}. Pulling from {where}, I'll keep it going all day."
+        if heard and confidence < 0.5:
+            msg = f"Not sure I caught that, so I'm going {mood['label']} - tell me if you want something else."
+        db.add_chat(state.set_id, "dj", msg, action="mood", chips=["Switch it up", "Change mood"])
+        log_decision({
+            "set_id": state.set_id, "kind": "source", "source": "user", "question": "how are you feeling?",
+            "answer": f"24HR {mood['label']}" + (f" ({body.genre})" if body.genre else ""),
+            "confidence": confidence,
+            "reason": (f'heard "{heard}" - ' if heard else "") + (
+                f"{found} tracks from: {', '.join(seeds[:3])}" if used == "stream" else "library, filtered to the mood's energy"),
+        })
+        status = mood_status()
+        bus.publish({"type": "mood", **status})
+        return {**status, "confidence": confidence, "seeds": seeds, "first_track_id": first_tid,
+                "radio": radio_status(), "order": order_status(), "message": msg}
+
+    @app.post("/mood/stop")
+    def mood_stop() -> dict[str, Any]:
+        mood_off()
+        return mood_status()
+
+    @app.get("/taste/suggestions")
+    def taste_suggestions() -> dict[str, Any]:
+        from app.brain import taste as taste_engine
+
+        prof = db.taste_profile()
+        return {
+            "queries": taste_engine.suggested_queries(prof, limit=8),
+            "recent_searches": prof.get("recent_queries", [])[:8],
+            "bpm_zones": prof.get("bpm_zones", []),
+            "top_artists": list((prof.get("artist_weights") or {}).keys())[:5],
+            "top_genres": list((prof.get("genre_weights") or {}).keys())[:5],
+        }
 
     @app.post("/library/{track_id}/grid")
     def library_grid(track_id: int, body: GridBody) -> dict[str, Any]:
@@ -1572,6 +1974,101 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             return FileResponse(dst, media_type="audio/flac")
         return FileResponse(path, media_type=MEDIA_TYPES[{"mp3": ".mp3", "wav": ".wav", "flac": ".flac", "ogg": ".ogg"}[kind]])
 
+    # ------------------------------------------------------------ Music Video Mode (audio-locked VJ)
+
+    video_dir = base_data_dir / "videos"
+    video_busy: set[tuple[int, int]] = set()  # (track id, height) downloads in flight
+    video_errors: dict[int, str] = {}
+    _VIDEO_EXTS = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mkv": "video/x-matroska"}
+
+    def _local_video_path(t: dict[str, Any]) -> Path | None:
+        raw = str(t.get("path") or "")
+        if not raw or raw.startswith("audius:"):
+            return None
+        p = Path(raw)
+        if p.suffix.lower() in _VIDEO_EXTS and p.exists() and ytstream.has_video_stream(p):
+            return p
+        return None
+
+    def _video_pick(t: dict[str, Any], quality: int) -> tuple[Path, int | None] | None:
+        """The file to show now: the listener's own video file, else the best cached copy for `quality`."""
+        local_p = _local_video_path(t)
+        if local_p is not None:
+            return local_p, None
+        return ytstream.best_cached_video(t, video_dir, quality)
+
+    def _video_state(track_id: int, t: dict[str, Any], quality: int) -> dict[str, Any]:
+        q = ytstream.normalize_quality(quality)
+        pick = _video_pick(t, q)
+        have_q = pick[1] if pick else None
+        upgrading = (track_id, q) in video_busy and pick is not None
+        return {
+            "track_id": track_id,
+            "ready": pick is not None,
+            "preparing": (track_id, q) in video_busy and pick is None,
+            "upgrading": upgrading,  # an HD copy is downloading; the current one keeps playing
+            "has_local_video": pick is not None and pick[1] is None,
+            "quality": have_q,  # height actually being served (None = your own file)
+            "requested_quality": q,
+            "video_url": f"/api/video/{track_id}?q={have_q or q}" if pick is not None else None,
+            "error": video_errors.get(track_id),
+        }
+
+    @app.get("/video/qualities")
+    def video_qualities() -> dict[str, Any]:
+        return {"qualities": list(ytstream.VIDEO_QUALITIES), "default": ytstream.DEFAULT_VIDEO_QUALITY}
+
+    @app.get("/video/{track_id}/status")
+    def video_status(track_id: int, quality: int = Query(ytstream.DEFAULT_VIDEO_QUALITY)) -> dict[str, Any]:
+        return _video_state(track_id, get_or_404(track_id), quality)
+
+    @app.post("/video/{track_id}/prepare")
+    def video_prepare(track_id: int, quality: int = Query(ytstream.DEFAULT_VIDEO_QUALITY)) -> dict[str, Any]:
+        t = get_or_404(track_id)
+        q = ytstream.normalize_quality(quality)
+        pick = _video_pick(t, q)
+        # Done if it is the listener's own file or we already have this exact height.
+        if pick is not None and (pick[1] is None or pick[1] == q):
+            return _video_state(track_id, t, q)
+        if (track_id, q) in video_busy:
+            return _video_state(track_id, t, q)
+        video_errors.pop(track_id, None)
+        video_busy.add((track_id, q))
+
+        def _worker() -> None:
+            try:
+                p = ytstream.fetch_video(t, video_dir, q)
+                if p and p.exists():
+                    bus.publish({"type": "video_ready", "track_id": track_id, "quality": q,
+                                 "video_url": f"/api/video/{track_id}?q={q}"})
+                elif pick is None:  # no copy at all: tell the stage to keep the visualizer
+                    msg = "No music video found for this track"
+                    video_errors[track_id] = msg
+                    bus.publish({"type": "video_error", "track_id": track_id, "error": msg})
+            except Exception as exc:
+                if pick is None:
+                    msg = str(exc)[:180]
+                    video_errors[track_id] = msg
+                    bus.publish({"type": "video_error", "track_id": track_id, "error": msg})
+                else:  # the HD upgrade failed: the copy we have keeps playing
+                    log.warning("HD video upgrade %s@%sp failed: %s", track_id, q, exc)
+            finally:
+                video_busy.discard((track_id, q))
+
+        threading.Thread(target=_worker, daemon=True, name=f"video-{track_id}-{q}").start()
+        return _video_state(track_id, t, q)
+
+    @app.get("/video/{track_id}")
+    def video_stream(track_id: int, q: int = Query(ytstream.DEFAULT_VIDEO_QUALITY)):
+        t = get_or_404(track_id)
+        pick = _video_pick(t, q)
+        if pick is None or not pick[0].exists():
+            raise HTTPException(404, "video not ready for this track")
+        path = pick[0]
+        media = _VIDEO_EXTS.get(path.suffix.lower(), "video/mp4")
+        # Each height has its own URL, so the browser may cache a copy for good.
+        return FileResponse(path, media_type=media, headers={"Cache-Control": "private, max-age=86400"})
+
     # ------------------------------------------------------------ set
 
     @app.post("/set/start")
@@ -1647,7 +2144,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 "album_mode": album_session["mode"],
             }
         set_history_limit = max(settings.recent_block, 500)
-        recent = list(dict.fromkeys(list(body.history) + db.recent_track_ids(set_id, set_history_limit)))
+        # Newest first: the frontend sends oldest-first, the database returns newest-first.
+        recent = list(dict.fromkeys(list(reversed(body.history)) + db.recent_track_ids(set_id, set_history_limit)))
         if radio["active"]:
             pool = radio_pool()
             recent_ids = set(recent)
@@ -1716,6 +2214,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                     raise HTTPException(409, f"{label} station warming up - preparing the next track")
         else:
             library = _library_pool(library, current)
+            if mood_state["active"]:
+                mood = moods.get(mood_state["id"])
+                if mood:
+                    library = moods.narrow(library, mood)
         # Listener requests narrow the crate first; never down to nothing.
         steering = state.steer.active and not body.switch
         steer_rules: list = []
@@ -1740,21 +2242,27 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                     state.steer.picked()
                 return picked
 
+        taste = db.taste()
         if body.switch and current:
             cands = rules.switch_candidates(current, library, recent, body.exclude)
             db.add_override(set_id, "switch_it_up", current["id"], "listener asked for a new direction")
         else:
-            cands = rules.candidates(current, library, recent, body.exclude, limit=20, phase=state.phase)
-        taste = db.taste()
+            cands = rules.candidates(current, library, recent, body.exclude, limit=20, phase=state.phase, taste=taste)
+        from app.brain import taste as taste_engine
+
+        prof_summary = taste_engine.summarize_profile(taste.get("profile") or {})
         taste_text = "; ".join(filter(None, [
             ("favourite genres: " + ", ".join(f"{g} ({n} plays)" for g, n in taste["genres"])) if taste["genres"] else "",
             ("most played artists: " + ", ".join(f"{a} ({n})" for a, n in taste["artists"])) if taste["artists"] else "",
+            prof_summary,
             ("often skips: " + ", ".join(str((db.get_track(i, full=False) or {}).get("title")) for i in list(taste["skipped"])[:5]))
             if taste["skipped"] else "",
         ]))
         if not cands:
             raise HTTPException(409, "no candidate tracks left")
-        last_cards = [track_card(t) for t in (db.get_track(i) for i in recent[:3]) if t]
+        recent_rows = [db.get_track(i, full=False) for i in recent[:3]]
+        last_cards = [track_card(t) for t in recent_rows if t]
+        recent_artists = [str(t.get("artist") or "") for t in recent_rows if t and t.get("artist")]
         overrides = [
             f"{o['action']}: {o.get('artist') or ''} {o.get('title') or ''} {o.get('note') or ''}".strip()
             for o in db.recent_overrides(set_id)
@@ -1775,7 +2283,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             {"phase": state.phase, "vibe": state.vibe, "last_cards": last_cards, "overrides": overrides,
              "taste": taste, "taste_text": taste_text, "crate_profile": prof.get("summary"), "switch": body.switch,
              "recent_energies": recent_energies, "target_bpm": target_bpm, "tuner": state.tuner,
-             "play_counts": play_counts, "liked_ids": liked_ids},
+             "play_counts": play_counts, "liked_ids": liked_ids, "recent_artists": recent_artists},
             set_id,
         )
         t = result["track"]
@@ -1902,6 +2410,34 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         ensure_set()
         prof = refresh_crate_profile(log_it=True)
         return {"ok": True, "profile": prof, "styles": db.learned_styles(), "sampler": db.learned_sampler()}
+
+    mastery_cache: dict[str, Any] = {}
+
+    @app.get("/brain/mastery")
+    def brain_mastery() -> dict[str, Any]:
+        """Unbiased 37-genre craft scorecard + cross-genre bridge evaluation."""
+        from app.brain import trainer
+
+        if not mastery_cache.get("report"):
+            mastery_cache["report"] = trainer.evaluate_all_genres(db)
+        return mastery_cache["report"]
+
+    @app.post("/brain/train-all-genres")
+    def brain_train_all_genres() -> dict[str, Any]:
+        """Run unbiased self-training loop across all 37 genres until target perfection."""
+        from app.brain import trainer
+
+        ensure_set()
+        report = trainer.run_training_loop(db, max_rounds=3, target_score=95.0)
+        mastery_cache["report"] = report
+        log_decision({
+            "set_id": state.set_id, "kind": "training", "source": "rules",
+            "question": "unbiased 37-genre training loop",
+            "answer": f"{report['perfect_genres']}/{report['total_genres']} genres >= 95% ({report['overall_score']}% avg)",
+            "reason": f"Cross-genre bridge: {report['cross_genre_score']}%; rounds={report['rounds']}",
+        })
+        bus.publish({"type": "evolution", **evolve.status(db)})
+        return report
 
     @app.post("/sampler/train")
     def sampler_train() -> dict[str, Any]:
@@ -2242,6 +2778,20 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         bus.publish({"type": "chat", "message": user_msg})
         chips: list[str] = []
 
+        # "I'm feeling lit" / "in the mood for something chill" / "24hr mode": start 24HR mood mode.
+        if cmd["action"] in ("unknown", "set_name") and MOOD_TALK.search(body.text.lower()):
+            _mid, mconf = moods.match_text(body.text)
+            if mconf > 0 or "24" in body.text:
+                started = await mood_start(MoodBody(text=body.text))
+                res = await voice.say(started["message"]) if body.speak else {
+                    "text": started["message"], "source": "template", "audio_url": None}
+                return {
+                    "action": "mood", "mood": started["mood"], "mood_source": started["source"],
+                    "first_track_id": started["first_track_id"], "radio": started["radio"], "order": started["order"],
+                    "heard": body.text, "reply": res, "steer": state.steer.to_dict(), "chips": ["Switch it up", "Change mood"],
+                    "tuner": state.tuner, "persona": state.persona, "album": album_status(),
+                }
+
         def _match_album(query: str) -> dict[str, Any] | None:
             q_low = (query or "").strip().lower()
             if not q_low:
@@ -2491,7 +3041,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             library = _library_pool(library, current)
         if state.steer.active:
             library = state.steer.apply(library, current)
-        recent = list(dict.fromkeys(list(body.history) + db.recent_track_ids(set_id, max(settings.recent_block, 500))))
+        recent = list(dict.fromkeys(list(reversed(body.history)) + db.recent_track_ids(set_id, max(settings.recent_block, 500))))
         return rules.pick_three_choices(
             current, library, recent, phase=state.phase, exclude_ids=body.exclude,
             taste=db.taste(), tuner=state.tuner, play_counts=db.play_counts(), liked_ids=db.liked_ids(),

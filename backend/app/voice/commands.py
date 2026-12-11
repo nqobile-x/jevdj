@@ -10,7 +10,7 @@ import random
 import re
 from typing import Any
 
-from app.brain import genres, rules
+from app.brain import genres, moods, rules
 from app.voice.dj_voice import clean_name, spoken_artist, spoken_title
 
 Track = dict[str, Any]
@@ -180,7 +180,9 @@ def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[
         return {"action": "unknown"}
 
     m = re.search(r"(?:my name is|my name's|call me|i am called|this is|i'm|i am)\s+([\w' -]{2,40})$", t)
-    if m and not _has(t, "play", "mix", "skip") and not _PRAISE.search(t):
+    said = m.group(1) if m else ""
+    is_feeling = said.startswith(("feeling", "in the mood", "so ", "not ", "very ", "really ", "kinda ", "just "))
+    if m and not is_feeling and not moods.match_text(said)[1] and not _has(t, "play", "mix", "skip") and not _PRAISE.search(t):
         name = clean_name(" ".join(w.capitalize() for w in m.group(1).split()[:3]))
         if name:
             return {"action": "set_name", "name": name}

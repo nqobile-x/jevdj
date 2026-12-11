@@ -1,34 +1,24 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { AlbumGroup, AlbumSessionStatus } from "../types";
+import type { AlbumGroup, AlbumSessionStatus, OnlineCollection } from "../types";
 import { fmtTime } from "./DeckView";
 
 interface Props {
   album: AlbumSessionStatus | null;
   onStartLocal: (alb: AlbumGroup, mode: "purist" | "party", startIndex?: number, crossfadeS?: number) => void;
   onStartOnline: (url: string, title: string, artist: string, mode: "purist" | "party", crossfadeS?: number) => void;
+  onAutoMixCollection?: (url: string, title: string, artist: string, kind: "album" | "playlist") => void;
   onSetMode: (mode?: "purist" | "party", crossfadeS?: number) => void;
   onStop: () => void;
   onError: (msg: string) => void;
 }
 
-interface OnlineAlbum {
-  id: string;
-  title: string;
-  artist: string;
-  year?: number | null;
-  artwork?: string | null;
-  url: string;
-  track_count: number;
-  tracks?: { id: string; title: string; artist: string; duration: number; track_number?: number }[];
-}
-
-export function AlbumsPanel({ album, onStartLocal, onStartOnline, onSetMode, onStop, onError }: Props) {
+export function AlbumsPanel({ album, onStartLocal, onStartOnline, onAutoMixCollection, onSetMode, onStop, onError }: Props) {
   const [localAlbums, setLocalAlbums] = useState<AlbumGroup[]>([]);
   const [selected, setSelected] = useState<AlbumGroup | null>(null);
   const [q, setQ] = useState("");
   const [onlineMode, setOnlineMode] = useState(false);
-  const [onlineResults, setOnlineResults] = useState<OnlineAlbum[]>([]);
+  const [onlineResults, setOnlineResults] = useState<OnlineCollection[]>([]);
   const [searching, setSearching] = useState(false);
 
   useEffect(() => {
@@ -41,7 +31,7 @@ export function AlbumsPanel({ album, onStartLocal, onStartOnline, onSetMode, onS
     setSearching(true);
     try {
       const res = await api.searchOnlineAlbums(query);
-      setOnlineResults(res as unknown as OnlineAlbum[]);
+      setOnlineResults(res);
     } catch (e) {
       onError((e as Error).message);
     } finally {
@@ -183,11 +173,21 @@ export function AlbumsPanel({ album, onStartLocal, onStartOnline, onSetMode, onS
               <div className="album-meta">
                 <div className="album-title ellipsis">{a.title}</div>
                 <div className="album-artist dim ellipsis">{a.artist}</div>
-                <div className="mono small dim">{a.track_count} tracks</div>
+                <div className="mono small dim">{a.year ? `${a.year}` : "ALBUM"}{a.track_count ? ` · ${a.track_count} tracks` : ""}</div>
               </div>
               <div className="album-actions">
+                {onAutoMixCollection && (
+                  <button
+                    className="btn tiny go"
+                    disabled={!a.url}
+                    onClick={() => onAutoMixCollection(a.url, a.title, a.artist, "album")}
+                    title="Auto-mix this album with NQ DJ's harmonic transition brain"
+                  >
+                    AUTO MIX
+                  </button>
+                )}
                 <button
-                  className="btn tiny go"
+                  className="btn tiny"
                   disabled={!a.url}
                   onClick={() => onStartOnline(a.url, a.title, a.artist, "purist", 0)}
                 >

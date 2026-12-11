@@ -295,6 +295,25 @@ def reason_line(current: Track | None, nxt: Track) -> str:
 
 # ---------------------------------------------------------------- candidates
 
+def repeat_pool(current: Track | None, library: list[Track], recent_ids: list[int],
+                exclude_ids: list[int] | None = None) -> list[Track]:
+    """Every track has played: allow repeats, but keep the most recent ones blocked.
+
+    recent_ids is newest first. Blocks the newest half of the crate, then fewer, so the set
+    rotates through the tracks heard longest ago instead of bouncing between two.
+    """
+    hard = set(exclude_ids or []) | ({current["id"]} if current else set())
+    usable = [t for t in library if t.get("bpm") and (t.get("duration") or 0) <= MAX_TRACK_SECONDS]
+    n = len(usable) // 2
+    while True:
+        blocked = hard | set(recent_ids[:n])
+        blocked_tracks = ([current] if current is not None else []) + [t for t in usable if t["id"] in blocked]
+        pool = dedupe_tracks([t for t in usable if t["id"] not in blocked], blocked_tracks)
+        if pool or n == 0:
+            return pool
+        n //= 2
+
+
 def candidates(
     current: Track | None,
     library: list[Track],
@@ -302,6 +321,7 @@ def candidates(
     exclude_ids: list[int] | None = None,
     limit: int = 20,
     phase: str = "build",
+    taste: dict | None = None,
 ) -> list[Track]:
     """Pre-filter to <= limit tracks. Relaxes constraints step by step so auto mode never starves."""
     blocked = set(recent_ids) | set(exclude_ids or [])
@@ -310,12 +330,10 @@ def candidates(
     library = [t for t in library if (t.get("duration") or 0) <= MAX_TRACK_SECONDS]
     blocked_tracks = ([current] if current is not None else []) + [t for t in library if t["id"] in blocked]
     pool = dedupe_tracks([t for t in library if t["id"] not in blocked and t.get("bpm")], blocked_tracks)
-    if not pool:  # tiny library: allow repeats, but never the current or excluded track
-        hard = set(exclude_ids or []) | ({current["id"]} if current else set())
-        hard_tracks = ([current] if current is not None else []) + [t for t in library if t["id"] in hard]
-        pool = dedupe_tracks([t for t in library if t["id"] not in hard and t.get("bpm")], hard_tracks)
+    if not pool:  # whole crate played: bring back the tracks heard longest ago
+        pool = repeat_pool(current, library, recent_ids, exclude_ids)
     if current is None:
-        return sorted(pool, key=lambda t: rule_score(None, t, phase), reverse=True)[:limit]
+        return sorted(pool, key=lambda t: rule_score(None, t, phase) + 0.5 * taste_bonus(t, taste), reverse=True)[:limit]
 
     steps = [
         lambda t: bpm_compatible(current["bpm"], t["bpm"], 0.08) and key_distance(current, t) <= 1,
@@ -329,7 +347,7 @@ def candidates(
         chosen = [t for t in pool if rule(t)]
         if len(chosen) >= min(2, len(pool)):
             break
-    chosen.sort(key=lambda t: rule_score(current, t, phase), reverse=True)
+    chosen.sort(key=lambda t: rule_score(current, t, phase) + 0.5 * taste_bonus(t, taste), reverse=True)
     return chosen[:limit]
 
 
@@ -433,10 +451,14 @@ def artist_repeat(current: Track | None, t: Track) -> float:
     return 0.06 if a and a == b else 0.0
 
 
-def taste_bonus(t: Track, taste: dict | None) -> float:
-    """Small nudge from listening memory: favourite genres up, skipped tracks down."""
+def taste_bonus(t: Track, taste: dict | None, recent_artists: list[str] | None = None) -> float:
+    """Nudge from listening & search memory: favourite artists/genres/searches up, skipped tracks down."""
     if not taste:
         return 0.0
+    if "profile" in taste and isinstance(taste["profile"], dict):
+        from app.brain import taste as taste_engine
+
+        return taste_engine.score_track(t, taste["profile"], recent_artists=recent_artists)
     bonus = -0.25 * min(taste.get("skipped", {}).get(t["id"], 0), 2)
     fav = [g for g, _n in taste.get("genres", [])]
     if t.get("genre") and t["genre"] in fav:
@@ -454,6 +476,7 @@ def pick_next(
     tuner: str = "balanced",
     play_counts: dict[int, int] | None = None,
     liked_ids: set[int] | None = None,
+    recent_artists: list[str] | None = None,
 ) -> Track | None:
     if not cands:
         return None
@@ -464,7 +487,7 @@ def pick_next(
             current, t, phase,
             recent_energies=recent_energies, target_bpm=target_bpm,
             tuner=tuner, play_counts=play_counts, liked_ids=liked_ids, top_genre=top_genre,
-        ) + taste_bonus(t, taste),
+        ) + taste_bonus(t, taste, recent_artists=recent_artists),
     )
 
 
@@ -478,6 +501,9 @@ def switch_candidates(current: Track, library: list[Track], recent_ids: list[int
          and (t.get("duration") or 0) <= MAX_TRACK_SECONDS],
         blocked_tracks,
     )
+    if not pool:  # whole crate played: a switch still has to land somewhere
+        pool = [t for t in repeat_pool(current, library, recent_ids, exclude_ids)
+                if bpm_compatible(current["bpm"], t["bpm"], 0.15)] or repeat_pool(current, library, recent_ids, exclude_ids)
     fresh = [t for t in pool if not same_genre(current, t)
              or abs((t.get("energy") or 0.5) - (current.get("energy") or 0.5)) > 0.15]
     chosen = fresh or pool
@@ -555,13 +581,23 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
             return pri + [s for s in opts if s not in pri]
         return opts
 
-    if flair == "smooth":
-        if is_auto and synced_ok and kd <= 2:
-            return _finish(["smart_transition"] + [s for s in base if s != "smart_transition"])
-        return _finish(base)
+    pa, pb = genres.profile(a), genres.profile(b)
+    same_fam = bool(pa and pb and pa.family == pb.family)
+    sig_allowed = [
+        s for s in (pa.signature if pa else ())
+        if _style_allowed(s, kd, bpm_gap) and (flair != "smooth" or s not in ROUTINES)
+    ] if same_fam and synced_ok and kd <= 2 else []
+
     delta = (b.get("energy") or 0.5) - (a.get("energy") or 0.5)
     has_vocals = _vocal_mean(a) > 0.35
     vocal_overlap = has_vocals and _vocal_mean(b) > 0.35
+
+    if flair == "smooth":
+        if is_auto and synced_ok and kd <= 2:
+            if same_fam and sig_allowed and bpm_gap <= 0.03 and not vocal_overlap:
+                return _finish(sig_allowed + [s for s in base if s not in sig_allowed])
+            return _finish(["smart_transition"] + [s for s in base if s != "smart_transition"])
+        return _finish(base)
     cross_genre = bool(a.get("genre") and b.get("genre") and not same_genre(a, b))
     groove = _is_groove_genre(a) or _is_groove_genre(b)
     routines: list[str] = []
@@ -596,11 +632,27 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
             routines.append("word_play")
         routines.append("siren_spin")
         routines.append("rewind")
-        return _finish(routines + [s for s in base if s not in routines])
-    # creative: routines lead when they clearly suit, otherwise they sit behind the classic moves
+        sig_routines = [s for s in sig_allowed if s in routines or s in (pa.signature[:2] if pa else ())]
+        merged = sig_routines + [s for s in routines if s not in sig_routines]
+        return _finish(merged + [s for s in base if s not in merged])
+    # creative: same-genre signature craft leads, then context-matched routines, then classic moves
     extra = [s for s in ("stem_mashup", "log_drum_swap", "word_play", "double_drop", "tease", "chop")
              if s not in routines and synced_ok and (s not in ("tease", "log_drum_swap", "double_drop", "stem_mashup") or kd <= 2)]
-    out_opts = routines + [s for s in base if s not in routines]
+    if sig_allowed:
+        if is_auto or bpm_gap > 0.03 or vocal_overlap:
+            lead_sig = (["smart_transition"] if "smart_transition" in routines else []) + sig_allowed
+        elif mix_style == "radio" or delta < -0.1:
+            lead_sig = (["smart_fade"] if "smart_fade" in routines else []) + sig_allowed
+        elif delta >= 0.15 and "tease" in routines:
+            lead_sig = ["tease"] + sig_allowed
+        else:
+            sig_contextual = [s for s in sig_allowed if s in routines or s in base]
+            sig_rest = [s for s in sig_allowed if s not in sig_contextual]
+            lead_sig = sig_contextual + sig_rest
+        lead_sig = list(dict.fromkeys(lead_sig))
+        out_opts = lead_sig + [s for s in routines if s not in lead_sig] + [s for s in base if s not in lead_sig and s not in routines]
+    else:
+        out_opts = routines + [s for s in base if s not in routines]
     return _finish(out_opts + [s for s in extra if s not in out_opts])
 
 

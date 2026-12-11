@@ -111,7 +111,7 @@ const SPLASH = "data:text/html;charset=utf-8," + encodeURIComponent(`<!doctype h
 .s{margin-top:14px;color:#7f8c9b;letter-spacing:.18em;font-size:11px}
 .r{width:54px;height:54px;margin:26px auto 0;border-radius:50%;border:3px solid #212934;border-top-color:#ffb000;border-right-color:#00e5ff;animation:t 1s linear infinite}
 @keyframes t{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.r{animation:none}}</style></head>
-<body><div class="b"><div class="l">NQ<span>DJ</span></div><div class="s">OPEN-FORMAT AI DJ &middot; ALBUMS &middot; LIVE MC BOOTH</div><div class="r"></div></div></body></html>`);
+<body><div class="b"><div class="l">NQ<span>DJ</span></div><div class="s">OPEN-FORMAT AI DJ &middot; VIDEO MIX &middot; 37-GENRE BRAIN</div><div class="r"></div></div></body></html>`);
 
 function createWindow() {
   win = new BrowserWindow({

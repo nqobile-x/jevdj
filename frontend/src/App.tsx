@@ -12,13 +12,15 @@ import { HelpOverlay } from "./components/HelpOverlay";
 import { Library, type LibraryTab } from "./components/Library";
 import { Mascot, type MascotMood } from "./components/Mascot";
 import { Mixer } from "./components/Mixer";
+import { MoodPicker, type MoodChoice } from "./components/MoodPicker";
 import { NameModal } from "./components/NameModal";
 import { Splitter } from "./components/Splitter";
 import { TopBar } from "./components/TopBar";
+import { VideoStage } from "./components/VideoStage";
 import { useMediaSession, useWakeLock } from "./audio/nowplaying";
 import { loadPrefs, savePrefs } from "./prefs";
 import { useStore } from "./store";
-import type { AlbumGroup, AlbumSessionStatus, EvolutionStatus, BoothMomentum, ChatMessage, Decision, DeckId, DJPersona, Health, NextChoiceCard, OrderShape, OrderStatus, Phase, QueueTuner, RadioStatus, SamplerMode, ServerEvent, TrackSummary } from "./types";
+import type { AlbumGroup, AlbumSessionStatus, BoothMode, MoodStatus, EvolutionStatus, BoothMomentum, ChatMessage, Decision, DeckId, DJPersona, Health, NextChoiceCard, OrderShape, OrderStatus, Phase, QueueTuner, RadioStatus, SamplerMode, ServerEvent, TrackSummary } from "./types";
 
 const AMBER = "#ffb000";
 const CYAN = "#00e5ff";
@@ -74,6 +76,9 @@ export default function App() {
   const [playedTick, setPlayedTick] = useState(0);
   const [listener, setListener] = useState("");
   const [askName, setAskName] = useState(false);
+  const [moodMode, setMoodMode] = useState<MoodStatus | null>(null);
+  const [moodPicker, setMoodPicker] = useState<"closed" | "ask" | "check-in">("closed");
+  const moodCheckedAt = useRef(0);
   const [listening, setListening] = useState(false);
   const [talking, setTalking] = useState(false);
   const toggleAutoRef = useRef<() => void>(() => undefined);
@@ -90,6 +95,8 @@ export default function App() {
   const [choices, setChoices] = useState<NextChoiceCard[]>([]);
   const [hypeFlash, setHypeFlash] = useState(false);
   const [rouletteSpinning, setRouletteSpinning] = useState(false);
+  const [boothMode, setBoothMode] = useState<BoothMode>("dj");
+  const [videoReadyTick, setVideoReadyTick] = useState(0);
   const stationKey = useRef<string>("");
   const toastTimer = useRef<number | null>(null);
   const appRef = useRef<HTMLDivElement>(null);
@@ -215,6 +222,12 @@ export default function App() {
         case "tuner":
           setTuner(e.tuner);
           break;
+        case "mood": {
+          const { type: _t, ...st } = e;
+          void _t;
+          setMoodMode(st);
+          break;
+        }
         case "persona":
           setPersona(e.persona);
           break;
@@ -235,6 +248,12 @@ export default function App() {
           }
           break;
         }
+        case "video_ready":
+          setVideoReadyTick((n) => n + 1);
+          break;
+        case "video_error":
+          setVideoReadyTick((n) => n + 1);
+          break;
       }
     }, setWsUp);
   }, [loadLibrary, notify, auto, soundboard]);
@@ -507,6 +526,7 @@ export default function App() {
       case "voice_off": auto.setVoice(false); break;
       case "volume": setVolume((v) => Math.min(1, Math.max(0, r.level ?? v + (r.delta ?? 0)))); break;
       case "vibe": if (r.vibe) void auto.setVibe(r.vibe); break;
+      case "mood": void afterMoodStart(r); break;
       case "adlib": soundboard.trigger("song_adlib", "user", "voice command ad-lib"); break;
       case "auto_sampler":
         soundboard.setSamplerMode((r.mode as SamplerMode) ?? "auto");
@@ -622,6 +642,97 @@ export default function App() {
       notify((e as Error).message);
     }
   };
+
+  const startCollectionMix = async (
+    url: string,
+    title: string,
+    artist: string,
+    kind: "album" | "playlist",
+    startIndex = 0,
+  ) => {
+    try {
+      notify(`Pulling ${kind}: ${title || "YouTube Music"}...`);
+      const res = await api.startCollectionMix({ url, title, artist, kind, auto_order: true, shape: "auto", start_index: startIndex });
+      setAlbum(null);
+      auto.setAlbum(null);
+      setRadio(res.radio);
+      setOrder(res.order);
+      stationKey.current = `stream|${res.title}|`;
+      if (res.first_track_id) await auto.mixInTrack(res.first_track_id);
+      notify(`AUTO MIXING ${res.kind.toUpperCase()}: ${res.title} (${res.track_count} tracks)`);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const startForYouMix = async () => {
+    try {
+      notify("Building For You Auto-Mix from your searches & taste...");
+      const res = await api.startForYouMix();
+      setAlbum(null);
+      auto.setAlbum(null);
+      setRadio(res.radio);
+      setOrder(res.order);
+      stationKey.current = `stream|${res.label}|`;
+      if (res.first_track_id) await auto.mixInTrack(res.first_track_id);
+      notify(`FOR YOU AUTO-MIX: ${res.seeds.slice(0, 2).join(" · ")}`);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  /** 24HR mood mode is on: line up its first track, or let the DJ pick from the mood-filtered crate. */
+  const afterMoodStart = async (res: { radio?: RadioStatus; order?: OrderStatus; first_track_id?: number | null;
+    mood?: { label: string; tuner: QueueTuner } | null; mood_source?: string | null }) => {
+    setAlbum(null);
+    auto.setAlbum(null);
+    if (res.radio) setRadio(res.radio);
+    if (res.order) setOrder(res.order);
+    if (res.mood) setTuner(res.mood.tuner);
+    if (res.mood_source === "stream" && res.mood) stationKey.current = `stream|24HR ${res.mood.label}|`;
+    moodCheckedAt.current = Date.now();
+    if (res.first_track_id) await auto.mixInTrack(res.first_track_id);
+    else if (auto.store.get().enabled) void auto.replan();
+    else await auto.enable();
+  };
+
+  const startMood = async (choice: MoodChoice) => {
+    notify("Digging for the best tracks for your mood...");
+    const res = await api.startMood(choice);
+    setMoodMode(res);
+    setMoodPicker("closed");
+    await afterMoodStart({ ...res, mood_source: res.source });
+    notify(`24HR ${res.mood?.label.toUpperCase() ?? ""}: ${res.source === "stream" ? "best of YouTube Music" : "your crate"}`);
+  };
+
+  const stopMood = async () => {
+    try {
+      setMoodMode(await api.stopMood());
+      setMoodPicker("closed");
+      notify("24HR mode off - the set carries on");
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    api.moodOptions().then((o) => {
+      moodCheckedAt.current = Date.now(); // a reload starts the 2-hour check-in clock fresh
+      setMoodMode(o.current);
+    }).catch(() => {});
+  }, []);
+
+  // 24HR check-in: every 2 hours the DJ asks if you're still feeling it, like a friend on the decks.
+  useEffect(() => {
+    if (!moodMode?.active) return;
+    const id = window.setInterval(() => {
+      if (Date.now() - moodCheckedAt.current >= 2 * 60 * 60 * 1000) {
+        moodCheckedAt.current = Date.now();
+        setMoodPicker((p) => (p === "closed" ? "check-in" : p));
+      }
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [moodMode?.active]);
 
   const updateAlbumMode = async (mode?: "purist" | "party", crossfadeS?: number) => {
     try {
@@ -793,8 +904,26 @@ export default function App() {
         fm={autoState.fm} onFm={() => auto.setFm(!autoState.fm)}
         sound={sound} onSound={setSound}
         album={album}
+        boothMode={boothMode} onBoothMode={setBoothMode}
+        moodMode={moodMode} onMood={() => setMoodPicker("ask")}
       />
 
+      {boothMode === "video" && (
+        <VideoStage
+          decks={decks}
+          engine={engine}
+          auto={autoState}
+          crossfader={crossfader}
+          videoReadyTick={videoReadyTick}
+          dj={
+            <Mascot mood={mood} bpm={masterBpm} line={null} crossfader={autoState.live === "B" ? 1 : autoState.live === "A" ? 0 : crossfader}
+              analyser={engine.analyser} onAir={autoState.fm} name={listener} momentum={momentum} barsToMix={autoState.barsToMix} />
+          }
+          onError={notify}
+        />
+      )}
+
+      {boothMode === "dj" && (
       <div className="decks">
         <DeckView
           deck={decks.A} other={decks.B} color={AMBER} live={liveId === "A"}
@@ -813,6 +942,7 @@ export default function App() {
           autoMatch={autoMatch}
         />
       </div>
+      )}
 
       <Mixer
         a={decks.A} b={decks.B} crossfader={crossfader} onCrossfader={setCrossfader}
@@ -868,6 +998,8 @@ export default function App() {
           album={album}
           onStartLocalAlbum={(alb, m, idx, xf) => void startLocalAlbum(alb, m, idx, xf)}
           onStartOnlineAlbum={(url, title, artist, m, xf) => void startOnlineAlbum(url, title, artist, m, xf)}
+          onAutoMixCollection={(url, title, artist, kind, idx) => void startCollectionMix(url, title, artist, kind, idx)}
+          onStartForYouMix={() => void startForYouMix()}
           onSetAlbumMode={(m, xf) => void updateAlbumMode(m, xf)}
           onStopAlbum={() => void stopAlbumMode()}
           onToggleLike={(id) => void toggleLike(id)}
@@ -903,6 +1035,13 @@ export default function App() {
         />
       </div>
       {help && <HelpOverlay onClose={() => setHelp(false)} />}
+      {moodPicker !== "closed" && (
+        <MoodPicker
+          current={moodMode} checkIn={moodPicker === "check-in"}
+          onStart={startMood} onStop={() => void stopMood()}
+          onClose={() => { moodCheckedAt.current = Date.now(); setMoodPicker("closed"); }}
+        />
+      )}
       {askName && <NameModal current={listener} onSave={saveName} onClose={() => setAskName(false)} />}
       <div className="toast-live" role="status" aria-live="polite">{toast && <div className="toast">{toast}</div>}</div>
     </div>

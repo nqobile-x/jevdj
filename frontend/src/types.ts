@@ -8,6 +8,8 @@ export type MixStyle = "auto" | "radio" | "club" | "quick" | "sample";
 export type Flair = "auto" | "smooth" | "creative" | "turnt";
 export type QueueTuner = "balanced" | "familiar" | "discovery" | "deep_cuts";
 export type DJPersona = "auto" | "mc" | "host" | "crate_digger" | "chill";
+export type BoothMode = "dj" | "video";
+export type VideoFxMode = "auto" | "fade" | "wipe" | "flash" | "zoom" | "split" | "glitch";
 export type DeckId = "A" | "B";
 
 export type TrackSource = "audius" | "youtube" | "tiktok";
@@ -286,6 +288,31 @@ export interface TasteDNA {
   top_moves: ({ style: string; up: number; down: number; n: number; bonus: number })[];
   liked_count: number;
   album_count: number;
+  recent_searches?: string[];
+  bpm_zones?: number[];
+  suggested_queries?: string[];
+}
+
+export interface OnlineCollection {
+  id: string;
+  browse_id?: string | null;
+  title: string;
+  artist: string;
+  kind: "album" | "playlist";
+  year?: number | null;
+  subtitle?: string | null;
+  artwork?: string | null;
+  url: string;
+  track_count: number;
+  tracks?: import("./api").AudiusTrack[];
+}
+
+export interface TasteSuggestions {
+  queries: string[];
+  recent_searches: string[];
+  bpm_zones: number[];
+  top_artists: string[];
+  top_genres: string[];
 }
 
 export interface ChatMessage {
@@ -336,6 +363,7 @@ export type ServerEvent =
   | { type: "flair"; flair: Flair }
   | { type: "source_progress"; source: string; id: string; stage: string; title?: string; track_id?: number; error?: string }
   | ({ type: "radio" } & RadioStatus)
+  | ({ type: "mood" } & MoodStatus)
   | ({ type: "order" } & OrderStatus)
   | ({ type: "album" } & AlbumSessionStatus)
   | { type: "tuner"; tuner: QueueTuner }
@@ -343,7 +371,43 @@ export type ServerEvent =
   | { type: "like"; track_id: number; liked: boolean }
   | ({ type: "evolution" } & EvolutionStatus)
   | { type: "chat"; message: ChatMessage }
-  | ({ type: "momentum" } & BoothMomentum);
+  | ({ type: "momentum" } & BoothMomentum)
+  | { type: "video_ready"; track_id: number; video_url: string }
+  | { type: "video_error"; track_id: number; error: string };
+
+export interface VideoStatus {
+  track_id: number;
+  ready: boolean;
+  preparing: boolean;
+  has_local_video: boolean;
+  video_url: string | null;
+  error: string | null;
+  upgrading?: boolean; // an HD copy is downloading while the current one plays
+  quality?: number | null; // height being served (null = your own video file)
+  requested_quality?: number;
+}
+
+/** Music video heights the stage can ask for. */
+export type VideoQuality = 480 | 720 | 1080 | 1440 | 2160;
+
+export interface GenreMasteryItem {
+  score: number;
+  signature_pct: number;
+  clash_safe: boolean;
+  variety: number;
+  best_move: string;
+}
+
+export interface GenreMasteryReport {
+  rounds?: number;
+  overall_score: number;
+  perfect_genres: number;
+  total_genres: number;
+  target_score: number;
+  cross_genre_score: number;
+  lowest_genre: { genre: string; score: number };
+  genres: Record<string, GenreMasteryItem>;
+}
 
 export type OrderShape = "auto" | "journey" | "build" | "peak" | "wave" | "chill";
 
@@ -387,4 +451,37 @@ export interface VoiceLine {
   audio_url: string | null;
   /** No natural voice available right now: show the line, do not read it in a robot voice. */
   silent?: boolean;
+}
+
+export interface MoodOption {
+  id: string;
+  label: string;
+  line: string;
+  vibe: Vibe;
+  tuner: QueueTuner;
+}
+
+/** 24HR mood mode: a station of the best music for how the listener feels, all day. */
+export interface MoodStatus {
+  active: boolean;
+  mood: MoodOption | null;
+  source: "stream" | "library" | null;
+  genre: string | null;
+  started_at: number | null;
+}
+
+export interface MoodOptions {
+  greeting: string;
+  suggested: string;
+  moods: MoodOption[];
+  current: MoodStatus;
+}
+
+export interface MoodStartResult extends MoodStatus {
+  confidence: number;
+  seeds: string[];
+  first_track_id: number | null;
+  radio: RadioStatus;
+  order: OrderStatus;
+  message: string;
 }

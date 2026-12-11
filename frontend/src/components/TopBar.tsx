@@ -1,5 +1,5 @@
 import { SOUND_PROFILES, type SoundProfile } from "../audio/engine";
-import type { AlbumSessionStatus, Flair, MixStyle, Phase, Vibe } from "../types";
+import type { AlbumSessionStatus, BoothMode, Flair, MixStyle, MoodStatus, Phase, Vibe } from "../types";
 
 const VIBES: Vibe[] = ["auto", "warm-up", "build", "peak", "cool-down"];
 const MIX_STYLES: [MixStyle, string, string][] = [
@@ -46,6 +46,10 @@ interface Props {
   onVolume: (v: number) => void;
   onHelp: () => void;
   album?: AlbumSessionStatus | null;
+  boothMode: BoothMode;
+  onBoothMode: (m: BoothMode) => void;
+  moodMode?: MoodStatus | null;
+  onMood: () => void;
 }
 
 export function TopBar(p: Props) {
@@ -58,6 +62,37 @@ export function TopBar(p: Props) {
       </div>
       <button className={`btn toggle ${p.auto ? "on" : ""}`} onClick={p.onAuto} aria-pressed={p.auto}>
         AUTO: {p.auto ? "ON" : "OFF"}
+      </button>
+      <div className="booth-mode-seg" role="group" aria-label="Booth mode">
+        <button
+          type="button"
+          className={`seg-btn ${p.boothMode === "dj" ? "on" : ""}`}
+          aria-pressed={p.boothMode === "dj"}
+          onClick={() => p.onBoothMode("dj")}
+          title="Audio DJ Booth mode: full dual-deck waveforms & tactile mixer"
+        >
+          DJ
+        </button>
+        <button
+          type="button"
+          className={`seg-btn video-tab-btn ${p.boothMode === "video" ? "on" : ""}`}
+          aria-pressed={p.boothMode === "video"}
+          onClick={() => p.onBoothMode("video")}
+          title="Music Video Mix mode: audio-locked music videos, beat-synced VJ transitions & visualizer"
+        >
+          VIDEO
+        </button>
+      </div>
+      <button
+        type="button"
+        className={`btn toggle mood-btn ${p.moodMode?.active ? "on" : ""}`}
+        aria-pressed={!!p.moodMode?.active}
+        onClick={p.onMood}
+        title={p.moodMode?.active && p.moodMode.mood
+          ? `24HR mode: ${p.moodMode.mood.line} (${p.moodMode.source === "stream" ? "best of YouTube Music" : "your crate"}). Click to change mood.`
+          : "24HR mode: tell NQ DJ how you're feeling and it mixes the best music for it, all day"}
+      >
+        24HR{p.moodMode?.active && p.moodMode.mood ? ` · ${p.moodMode.mood.label.toUpperCase()}` : ""}
       </button>
       {p.album?.active && (
         <span className="tag album-pill" title={`${p.album.title ?? "Album"} (${p.album.index + 1}/${p.album.track_count})`}>

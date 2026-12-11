@@ -163,6 +163,7 @@ class JevBrain:
             tuner=context.get("tuner", "balanced"),
             play_counts=context.get("play_counts"),
             liked_ids=context.get("liked_ids"),
+            recent_artists=context.get("recent_artists"),
         )
         d = self._log({
             "set_id": set_id, "kind": "next_track", "source": "rules", "question": question,

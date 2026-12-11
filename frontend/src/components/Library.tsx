@@ -34,6 +34,8 @@ interface Props {
   album?: AlbumSessionStatus | null;
   onStartLocalAlbum?: (alb: AlbumGroup, mode: "purist" | "party", startIndex?: number, crossfadeS?: number) => void;
   onStartOnlineAlbum?: (url: string, title: string, artist: string, mode: "purist" | "party", crossfadeS?: number) => void;
+  onAutoMixCollection?: (url: string, title: string, artist: string, kind: "album" | "playlist", startIndex?: number) => void;
+  onStartForYouMix?: () => void;
   onSetAlbumMode?: (mode?: "purist" | "party", crossfadeS?: number) => void;
   onStopAlbum?: () => void;
   onToggleLike?: (trackId: number) => void;
@@ -214,7 +216,7 @@ export function Library(p: Props) {
         </button>
         {tab === "albums" ? <span className="dim">Full album listening - Purist gapless or Listening Party with NQ DJ</span>
           : tab === "audius" ? <span className="dim">AUTO mixes from Audius - pick a genre or search an artist</span>
-          : tab === "stream" ? <span className="dim">Search YouTube Music or paste a YouTube / TikTok URL to mix</span>
+          : tab === "stream" ? <span className="dim">Search YouTube Music tracks, albums &amp; playlists - paste any link to auto-mix</span>
           : <>
         <div className="lib-filter-pills" role="group" aria-label="Library source filter">
           <button
@@ -309,13 +311,27 @@ export function Library(p: Props) {
           album={p.album ?? null}
           onStartLocal={(alb, mode, idx, xf) => p.onStartLocalAlbum?.(alb, mode, idx, xf)}
           onStartOnline={(url, title, artist, mode, xf) => p.onStartOnlineAlbum?.(url, title, artist, mode, xf)}
+          onAutoMixCollection={(url, title, artist, kind) => p.onAutoMixCollection?.(url, title, artist, kind)}
           onSetMode={(m, xf) => p.onSetAlbumMode?.(m, xf)}
           onStop={() => p.onStopAlbum?.()}
           onError={p.onError}
         />
       )}
       {tab === "audius" && <AudiusPanel status={p.sourceStatus} onLoad={onLoad} onMixIn={p.onMixIn} onError={p.onError} onStation={(q, g) => p.onStation(q, g, "audius")} refCamelot={refCamelot} refBpm={refBpm} />}
-      {tab === "stream" && <StreamPanel status={p.sourceStatus} onLoad={onLoad} onMixIn={p.onMixIn} onError={p.onError} onStation={(q, g, src) => p.onStation(q, g, src)} refCamelot={refCamelot} refBpm={refBpm} />}
+      {tab === "stream" && (
+        <StreamPanel
+          status={p.sourceStatus}
+          onLoad={onLoad}
+          onMixIn={p.onMixIn}
+          onError={p.onError}
+          onStation={(q, g, src) => p.onStation(q, g, src)}
+          onAutoMixCollection={p.onAutoMixCollection}
+          onStartOnlineAlbum={p.onStartOnlineAlbum}
+          onStartForYou={p.onStartForYouMix}
+          refCamelot={refCamelot}
+          refBpm={refBpm}
+        />
+      )}
       {tab === "mine" && scan?.running && (
         <div className="scanbar"><div style={{ width: `${scan.total ? (scan.done / scan.total) * 100 : 0}%` }} /><span>{scan.current}</span></div>
       )}

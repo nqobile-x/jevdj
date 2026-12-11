@@ -1,5 +1,5 @@
 import type {
-  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, Health, HistoryRow, LearnedStyle, MixStyle, NextChoiceCard, NextResponse, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TrackDetail, TrackSummary, TransitionPlan, Vibe, VoiceLine,
+  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, GenreMasteryReport, Health, HistoryRow, LearnedStyle, MixStyle, MoodOption, MoodOptions, MoodStartResult, MoodStatus, NextChoiceCard, NextResponse, OnlineCollection, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TasteSuggestions, TrackDetail, TrackSummary, TransitionPlan, Vibe, VideoStatus, VoiceLine,
 } from "./types";
 
 export const API = "/api";
@@ -25,6 +25,11 @@ export interface CommandResult {
   tuner?: QueueTuner;
   persona?: DJPersona;
   album?: AlbumSessionStatus;
+  mood?: MoodOption;
+  mood_source?: "stream" | "library";
+  first_track_id?: number | null;
+  radio?: RadioStatus;
+  order?: OrderStatus;
 }
 
 /** The DJ may answer a skip on its own: two skips of one genre and it moves on, and says so. */
@@ -198,7 +203,18 @@ export const api = {
     slice_s: number | null = null,
   ) => post<{ decision_id: number }>("/brain/soundboard", { pad, label, source, reason, mode, track_id, slice_s }),
   albums: () => req<AlbumGroup[]>("/albums"),
-  searchOnlineAlbums: (q: string) => req<Record<string, unknown>[]>(`/sources/albums/search?q=${encodeURIComponent(q)}&limit=8`),
+  searchOnlineAlbums: (q: string) => req<OnlineCollection[]>(`/sources/albums/search?q=${encodeURIComponent(q)}&limit=10`),
+  searchOnlinePlaylists: (q: string) => req<OnlineCollection[]>(`/sources/playlists/search?q=${encodeURIComponent(q)}&limit=12`),
+  resolveStreamCollection: (url: string) => req<OnlineCollection>(`/sources/stream/collection?url=${encodeURIComponent(url)}`),
+  startCollectionMix: (body: { url: string; title?: string; artist?: string; kind?: "album" | "playlist"; auto_order?: boolean; shape?: OrderShape; start_index?: number }) =>
+    post<{ radio: RadioStatus; first_track_id: number | null; title: string; artist: string; kind: string; track_count: number; order: OrderStatus }>("/radio/collection", body),
+  startForYouMix: () =>
+    post<{ radio: RadioStatus; first_track_id: number | null; seeds: string[]; label: string; order: OrderStatus }>("/radio/for-you"),
+  moodOptions: () => req<MoodOptions>("/mood/options"),
+  startMood: (body: { mood?: string; text?: string; source?: "auto" | "stream" | "library"; genre?: string }) =>
+    post<MoodStartResult>("/mood/start", body),
+  stopMood: () => post<MoodStatus>("/mood/stop"),
+  tasteSuggestions: () => req<TasteSuggestions>("/taste/suggestions"),
   albumStatus: () => req<AlbumSessionStatus>("/album"),
   startAlbum: (body: { track_ids?: number[]; album_url?: string; title?: string; artist?: string; mode?: "purist" | "party"; crossfade_s?: number; start_index?: number }) =>
     post<AlbumSessionStatus>("/album/start", body),
@@ -221,6 +237,11 @@ export const api = {
   boothEvent: (body: { kind: string; score?: number; style?: string; detail?: string }) =>
     post<BoothMomentum>("/booth/event", body),
   spinRoulette: () => post<RouletteResult>("/booth/roulette"),
+  videoStatus: (id: number, quality = 720) => req<VideoStatus>(`/video/${id}/status?quality=${quality}`),
+  prepareVideo: (id: number, quality = 720) => post<VideoStatus>(`/video/${id}/prepare?quality=${quality}`),
+  videoUrl: (id: number) => `${API}/video/${id}`,
+  brainMastery: () => req<GenreMasteryReport>("/brain/mastery"),
+  trainAllGenres: () => post<GenreMasteryReport>("/brain/train-all-genres"),
 };
 
 /** Reconnecting WebSocket for /events. */

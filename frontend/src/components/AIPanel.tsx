@@ -2,7 +2,7 @@ import type { AutoState } from "../audio/autodj";
 import type { Soundboard } from "../audio/soundboard";
 import { useEffect, useState } from "react";
 import { api, type CommandResult } from "../api";
-import type { BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, LearnedStyle, NextChoiceCard, QueueTuner, RadioStatus, SamplerBankItem, TasteDNA } from "../types";
+import type { BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, GenreMasteryReport, LearnedStyle, NextChoiceCard, QueueTuner, RadioStatus, SamplerBankItem, TasteDNA } from "../types";
 import { AskDJ } from "./AskDJ";
 import { SetList } from "./SetList";
 
@@ -88,6 +88,8 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
   const [training, setTraining] = useState(false);
   const [trainingSampler, setTrainingSampler] = useState(false);
   const [evolution, setEvolution] = useState<EvolutionStatus | null>(null);
+  const [mastery, setMastery] = useState<GenreMasteryReport | null>(null);
+  const [trainingAll, setTrainingAll] = useState(false);
   const [armReset, setArmReset] = useState(false);
 
   const refreshStyles = () =>
@@ -99,6 +101,7 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
     void api.evolution().then((evo) => {
       if (!live && !gone) setEvolution(evo);
     }).catch(() => undefined);
+    void api.brainMastery().then(setMastery).catch(() => undefined);
     const onEvo = (ev: Event) => {
       live = true;
       const next = (ev as CustomEvent<EvolutionStatus>).detail;
@@ -176,6 +179,17 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
     }
   };
 
+  const runTrainAll = async () => {
+    setTrainingAll(true);
+    try {
+      const rep = await api.trainAllGenres();
+      setMastery(rep);
+      void refreshStyles();
+    } finally {
+      setTrainingAll(false);
+    }
+  };
+
   const rows = Object.entries(styles ?? {}).sort((a, b) => b[1].bonus - a[1].bonus);
   const samplerRows = Object.entries(samplerWeights).sort((a, b) => b[1].bonus - a[1].bonus);
   return (
@@ -238,6 +252,24 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
         </>
       )}
       {evolution && <SelfImprovement evo={evolution} armed={armReset} onReset={resetSelfLearning} />}
+      {mastery && (
+        <div className="mastery-card">
+          <div className="mastery-head">
+            <span className="lbl">UNBIASED 37-GENRE MASTERY</span>
+            <span className="mono small ok">
+              {mastery.perfect_genres}/{mastery.total_genres} PERFECT · {mastery.overall_score}% AVG · {mastery.cross_genre_score}% BRIDGE
+            </span>
+            <button
+              className="btn tiny go"
+              disabled={trainingAll}
+              onClick={() => void runTrainAll()}
+              title="Run unbiased training & evaluation loop across all 37 global genres"
+            >
+              {trainingAll ? "TRAINING..." : "TRAIN ALL 37 GENRES"}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="dim small">Preferences and crate training guide NQ DJ's choice. Musical safety rules (keys, tempo) always win.</div>
     </div>
   );

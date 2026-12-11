@@ -14,6 +14,8 @@
   --yellow: #ffe14d;
   --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
   --label: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   color-scheme: dark;
 }
 
@@ -38,9 +40,9 @@ button, input, select { font: inherit; color: inherit; }
   height: 100vh;
   display: grid;
   /* top bar | decks (shrink/grow) | mixer | drag bar | library + AI (user-sized) */
-  grid-template-rows: 42px minmax(200px, 1fr) auto 6px var(--bottom-h, clamp(150px, 31vh, 520px));
-  gap: 5px;
-  padding: 5px;
+  grid-template-rows: 40px minmax(190px, 1fr) auto 6px var(--bottom-h, clamp(235px, 34vh, 520px));
+  gap: 4px;
+  padding: 4px;
 }
 
 /* ------------------------------------------------------------ hardware buttons */
@@ -421,9 +423,9 @@ td.key.k2 { color: var(--yellow); }
 .status-choosing, .status-loading, .status-starting { color: var(--cyan); border-color: #00e5ff66; background: rgba(0, 229, 255, 0.08); }
 .status-error { color: var(--red); border-color: #ff3b6b66; background: rgba(255, 59, 107, 0.1); }
 .ai-now {
-  padding: 8px 10px;
-  display: flex; flex-direction: column; gap: 6px;
-  min-height: 0; max-height: 74%; overflow-y: auto;
+  padding: 6px 9px;
+  display: flex; flex-direction: column; gap: 4px;
+  min-height: 0; max-height: 76%; overflow-y: auto;
   border-bottom: 1px solid var(--line);
   background: linear-gradient(180deg, rgba(18, 24, 32, 0.6) 0%, rgba(10, 14, 19, 0.6) 100%);
 }
@@ -1003,24 +1005,28 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
 }
 .seg-compact select:focus-visible { outline: 1px solid var(--amber); outline-offset: 1px; }
 @media (max-width: 1640px) {
-  .topbar { gap: 6px; }
+  .topbar { gap: 5px; padding: 0 8px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .topbar::-webkit-scrollbar { display: none; }
   .topbar > .seg { display: none; }
   .topbar .seg-compact { display: flex; }
-  .topbar .btn { padding-left: 7px; padding-right: 7px; }
+  .topbar .seg-compact select { max-width: 108px; padding: 3px; font-size: 9.5px; }
+  .topbar .btn { padding: 4px 6px; font-size: 9.5px; }
   .topbar .status-dots .mono { display: none; }
-  .topbar .vol input[type="range"] { width: 58px; }
-  .topbar .master-bpm { padding: 3px 7px; }
+  .topbar .vol input[type="range"] { width: 46px; }
+  .topbar .master-bpm { padding: 2px 6px; }
 }
 /* Short screens (laptops): the soundboard becomes one strip under the mixer - 70px less height. */
 @media (max-height: 900px) and (min-width: 761px), (max-width: 1100px) and (min-width: 761px) {
+  .deck { padding: 5px 8px; gap: 3px; }
+  .deck-subrow .btn.tiny { padding: 2px 5px; font-size: 9px; }
   .mixer { grid-template-rows: auto auto; }
-  .mixer > .channel:first-child, .mixer > .channel:last-child { grid-row: 1; }
-  .mixer > .soundboard-rack { grid-column: 1 / -1; grid-row: 2; flex-direction: column; align-items: stretch; gap: 4px; padding: 5px 8px; }
+  .mixer > .channel:first-child, .mixer > .channel:last-child { grid-row: 1; padding: 4px 7px; }
+  .mixer > .soundboard-rack { grid-column: 1 / -1; grid-row: 2; flex-direction: column; align-items: stretch; gap: 3px; padding: 4px 8px; }
   .soundboard-rack .sb-head { flex-wrap: wrap; gap: 4px 6px; }
   .soundboard-rack .sb-modes { order: 0; flex: 0 1 auto; display: inline-flex; width: auto; gap: 2px; }
   .soundboard-rack .sb-mode-btn { padding: 3px 6px; }
   .soundboard-rack .sb-grid { grid-template-columns: repeat(10, minmax(0, 1fr)); }
-  .soundboard-rack .sb-pad { padding: 5px 3px; font-size: 9px; }
+  .soundboard-rack .sb-pad { padding: 4px 3px; font-size: 9px; }
 }
 
 /* ------------------------------------------------------------ Nqobo, the cheetah DJ (mascot v3) */
@@ -1139,8 +1145,8 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
 .daylist-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
+  gap: 5px;
+  padding: 3px 8px;
   border-bottom: 1px solid var(--line);
   overflow-x: auto;
   background: rgba(11, 15, 22, 0.85);
@@ -1431,3 +1437,201 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
 .evo-window span { position: relative; display: block; padding: 0 6px; line-height: 16px; }
 .evo b.ok { color: var(--green); }
 @media (prefers-reduced-motion: reduce) { .evo-window i { transition: none; } }
+
+/* ---------------- YouTube Albums, Playlists & Taste Chips ---------------- */
+.stream-subtabs {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 5px 10px; background: rgba(9, 13, 18, 0.85); border-bottom: 1px solid #161d26;
+}
+.stream-mode-pills { display: flex; gap: 4px; }
+.stream-mode-pills .btn.on { border-color: var(--amber); color: var(--amber); background: rgba(255, 176, 0, 0.12); }
+.for-you-btn {
+  border-color: var(--cyan); color: var(--cyan); background: rgba(0, 229, 255, 0.1);
+  font-weight: 600; letter-spacing: 0.04em;
+}
+.for-you-btn:hover { background: rgba(0, 229, 255, 0.2); box-shadow: 0 0 10px rgba(0, 229, 255, 0.2); }
+.chip.learned { border-color: rgba(0, 229, 255, 0.45); color: #bdf6ff; }
+.collection-grid { overflow-y: auto; flex: 1; min-height: 0; align-content: start; }
+.collection-card { cursor: pointer; }
+.collection-detail { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+.collection-detail-head {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  background: rgba(10, 14, 19, 0.7); border-bottom: 1px solid #161d26; flex-shrink: 0;
+}
+.collection-thumb { width: 34px; height: 34px; object-fit: cover; border-radius: 3px; border: 1px solid var(--line); }
+
+/* ---------------- Game-Feel Micro-Interactions (Emil Kowalski Craft) ---------------- */
+.btn, .seg-btn, .pad, .chip, .daylist-pill, .crate-pill {
+  transition: transform 140ms var(--ease-out), border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.btn:active:not(:disabled), .seg-btn:active:not(:disabled), .pad:active:not(:disabled), .chip:active {
+  transform: scale(0.97);
+}
+@keyframes popIn {
+  from { opacity: 0; transform: scale(0.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+.grade-pill, .momentum-streak, .toast {
+  animation: popIn 180ms var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn, .seg-btn, .pad, .chip, .daylist-pill, .crate-pill { transition: none; }
+  .grade-pill, .momentum-streak, .toast { animation: none; }
+}
+
+/* ---------------- Music Video Mode Stage & 37-Genre Mastery ---------------- */
+.booth-mode-seg {
+  display: inline-flex; align-items: center; background: var(--bg1);
+  border: 1px solid var(--line2); border-radius: 3px; overflow: hidden; flex-shrink: 0;
+}
+.video-tab-btn.on {
+  border-color: var(--cyan); color: var(--cyan); background: rgba(0, 229, 255, 0.14);
+}
+.video-stage {
+  display: flex; flex-direction: column; min-height: 220px; height: 320px;
+  background: #070a0e; border: 1px solid var(--line); overflow: hidden;
+}
+.video-stage.cinema {
+  position: fixed; inset: 0; z-index: 60; height: 100vh; width: 100vw; border: none;
+}
+.video-viewport {
+  position: relative; flex: 1; min-height: 0; background: #050709; overflow: hidden;
+}
+.video-layer, .video-fallback-canvas {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+}
+.video-fallback-canvas { z-index: 0; display: block; }
+/* Opacity, clip and transform are driven every frame from VideoStage: no CSS transitions here, they would lag the beat. */
+.video-layer { opacity: 0; will-change: opacity, transform, clip-path; transform-origin: 50% 50%; }
+.video-el { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: transparent; }
+.video-pending { opacity: 0; pointer-events: none; }
+.video-blackout {
+  position: absolute; inset: 0; z-index: 4; background: #030406;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+}
+.video-hud {
+  position: absolute; top: 8px; left: 10px; right: 10px; z-index: 5;
+  display: flex; align-items: center; gap: 10px; padding: 5px 10px;
+  background: rgba(7, 10, 14, 0.72); border: 1px solid rgba(45, 56, 71, 0.65);
+  backdrop-filter: blur(8px);
+}
+.video-hud-left, .video-hud-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.video-hud-center { flex: 1; text-align: center; font-weight: 600; font-size: 12px; }
+.video-controls {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 10px; background: rgba(11, 14, 18, 0.94); border-top: 1px solid var(--line);
+}
+.video-monitors { display: flex; align-items: center; gap: 6px; margin-right: 4px; }
+.v-badge {
+  font: 600 10px/1 var(--mono); padding: 4px 7px; border: 1px solid var(--line);
+  color: var(--dim); background: rgba(255, 255, 255, 0.02);
+}
+.v-badge.ok { border-color: var(--green); color: var(--green); background: rgba(57, 255, 136, 0.08); }
+.v-badge.busy { border-color: var(--amber); color: var(--amber); background: rgba(255, 176, 0, 0.08); }
+.v-xfade { display: flex; align-items: center; gap: 5px; }
+.v-xfade input[type="range"] { width: 64px; accent-color: var(--cyan); }
+
+.mastery-card {
+  margin-top: 8px; padding: 7px 9px; border: 1px solid var(--line);
+  background: rgba(0, 229, 255, 0.04);
+}
+.mastery-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mastery-head .btn { margin-left: auto; }
+
+
+
+/* ------------------------------------------------------------ 24HR mood mode */
+.btn.toggle.mood-btn.on {
+  border-color: var(--yellow);
+  color: var(--yellow);
+  background: linear-gradient(180deg, rgba(255, 225, 77, 0.16) 0%, rgba(255, 225, 77, 0.04) 100%);
+  box-shadow: 0 0 12px rgba(255, 225, 77, 0.25), inset 0 0 8px rgba(255, 225, 77, 0.18);
+}
+.mood-modal { width: min(640px, 100%); }
+.mood-badge {
+  display: inline-block; padding: 1px 5px; margin-right: 4px; border: 1px solid var(--yellow); border-radius: 2px;
+  color: var(--yellow); font: 700 10px var(--mono); letter-spacing: 0.08em; vertical-align: 1px;
+}
+.mood-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 5px; }
+.mood-chip {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-height: 52px; padding: 7px 8px;
+  background: var(--bg2); border: 1px solid var(--line2); border-radius: 3px; color: var(--text);
+  text-align: left; cursor: pointer; transition: border-color 0.12s ease, background 0.12s ease;
+}
+.mood-chip:hover { border-color: var(--dim); background: var(--bg3); }
+.mood-chip:focus-visible { outline: 1px solid var(--amber); outline-offset: 1px; }
+.mood-chip.suggested { border-style: dashed; border-color: rgba(255, 225, 77, 0.55); }
+.mood-chip.on {
+  border-style: solid; border-color: var(--yellow); background: rgba(255, 225, 77, 0.08);
+  box-shadow: 0 0 10px rgba(255, 225, 77, 0.18), inset 0 0 6px rgba(255, 225, 77, 0.12);
+}
+.mood-label { font: 700 12px var(--label); letter-spacing: 0.06em; text-transform: uppercase; }
+.mood-chip.on .mood-label { color: var(--yellow); }
+.mood-line { font: 400 11px var(--label); color: var(--dim); line-height: 1.3; }
+.mood-offline { display: flex; align-items: center; gap: 6px; color: var(--dim); cursor: pointer; letter-spacing: 0.04em; }
+@media (max-width: 520px) { .mood-grid { grid-template-columns: repeat(2, 1fr); } }
+@media (prefers-reduced-motion: reduce) { .mood-chip { transition: none; } }
+.name-modal .name-input { flex: none; height: auto; } /* .search is flex: 1, which stretches it in a column */
+
+/* ------------------------------------------------------------ video mode: transitions + DJ CAM */
+.video-edge {
+  position: absolute; top: 0; bottom: 0; z-index: 3; width: 3px; margin-left: -1px; opacity: 0; pointer-events: none;
+  background: var(--cyan); box-shadow: 0 0 14px 3px rgba(0, 229, 255, 0.7);
+}
+.video-flash { position: absolute; inset: 0; z-index: 3; background: #fff; opacity: 0; pointer-events: none; mix-blend-mode: screen; }
+.video-bug {
+  position: absolute; top: 52px; right: 14px; z-index: 5; font: 700 15px var(--label); letter-spacing: 0.04em;
+  color: rgba(237, 242, 247, 0.82); text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8); pointer-events: none;
+}
+.video-bug span { color: var(--amber); }
+.video-bug em {
+  margin-left: 6px; padding: 1px 4px; font: 700 9px var(--mono); font-style: normal; color: #fff; background: var(--red);
+  border-radius: 2px; vertical-align: 2px;
+}
+.video-title-card {
+  position: absolute; left: 18px; bottom: 22px; z-index: 5; display: flex; flex-direction: column; gap: 2px; max-width: min(60%, 560px);
+  padding: 10px 16px 10px 14px; border-left: 3px solid var(--amber);
+  background: linear-gradient(90deg, rgba(5, 7, 9, 0.88) 0%, rgba(5, 7, 9, 0.6) 80%, rgba(5, 7, 9, 0) 100%);
+  animation: vt-in 8s ease forwards; pointer-events: none;
+}
+.vt-tag { font: 700 9px var(--mono); letter-spacing: 0.18em; color: var(--amber); }
+.vt-artist { font: 700 clamp(15px, 2.2vw, 28px)/1.1 var(--label); color: #fff; text-transform: uppercase; letter-spacing: 0.02em; }
+.vt-title { font: 500 clamp(12px, 1.4vw, 18px)/1.2 var(--label); color: rgba(237, 242, 247, 0.88); }
+.vt-meta { font-size: 10px; color: var(--dim); letter-spacing: 0.08em; text-transform: uppercase; }
+@keyframes vt-in {
+  0% { opacity: 0; transform: translateX(-24px); }
+  6% { opacity: 1; transform: translateX(0); }
+  90% { opacity: 1; transform: translateX(0); }
+  100% { opacity: 0; transform: translateX(-12px); }
+}
+.video-up-next {
+  position: absolute; right: 14px; bottom: 22px; z-index: 5; display: flex; align-items: center; gap: 8px; max-width: 46%;
+  padding: 6px 10px; font: 600 12px var(--label); color: var(--text);
+  background: rgba(5, 7, 9, 0.8); border: 1px solid rgba(0, 229, 255, 0.5); box-shadow: 0 0 10px rgba(0, 229, 255, 0.18);
+  pointer-events: none;
+}
+.video-up-next .vt-tag { color: var(--cyan); }
+.video-up-next .mono { color: var(--cyan); font-size: 11px; }
+.video-dj { position: absolute; left: 10px; top: 50px; z-index: 5; width: clamp(80px, 11vw, 150px); pointer-events: none; opacity: 0.95; }
+.video-dj svg { width: 100%; height: auto; filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.7)); }
+.video-dj .bubble { display: none; }
+.video-caption {
+  position: absolute; left: 50%; bottom: 84px; z-index: 6; transform: translateX(-50%); max-width: min(76%, 720px);
+  padding: 7px 14px; text-align: center; font: 600 clamp(13px, 1.5vw, 19px)/1.35 var(--label); color: #fff;
+  background: rgba(5, 7, 9, 0.82); border: 1px solid rgba(255, 176, 0, 0.45); border-radius: 3px;
+  animation: vc-in 0.25s ease-out; pointer-events: none;
+}
+.vc-who { display: block; font: 700 9px var(--mono); letter-spacing: 0.18em; color: var(--amber); margin-bottom: 2px; }
+@keyframes vc-in { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translate(-50%, 0); } }
+.v-deck { display: inline-flex; align-items: center; gap: 4px; }
+.v-sync { display: inline-flex; align-items: center; gap: 2px; }
+.v-sync .btn.tiny { padding: 2px 6px; min-width: 20px; }
+.v-sync .mono { min-width: 46px; text-align: center; color: var(--dim); }
+.video-stage.cinema .video-title-card { left: 40px; bottom: 60px; }
+.video-stage.cinema .video-caption { bottom: 140px; }
+@media (prefers-reduced-motion: reduce) {
+  .video-title-card { animation: none; }
+  .video-caption { animation: none; }
+}
+.video-stage { --deck: var(--cyan); } /* tiny "on" buttons take their colour from --deck, which only decks set */
+.video-el.portrait { object-fit: contain; background: radial-gradient(ellipse at center, #10151c 0%, #050709 75%); }

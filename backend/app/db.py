@@ -106,6 +106,16 @@ CREATE TABLE IF NOT EXISTS overrides (
     track_id INTEGER,
     note TEXT
 );
+CREATE TABLE IF NOT EXISTS search_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    query TEXT NOT NULL,
+    artist TEXT,
+    genre TEXT,
+    weight REAL NOT NULL DEFAULT 1.0
+);
 """
 
 TRACK_SUMMARY_COLS = (
@@ -401,10 +411,75 @@ class Database:
         )
         return [dict(r) for r in rows]
 
-    # ------------------------------------------------------------ taste memory (all sets)
+    # ------------------------------------------------------------ taste memory (all sets & searches)
+
+    def record_search(
+        self,
+        source: str,
+        kind: str,
+        query: str,
+        artist: str | None = None,
+        genre: str | None = None,
+        weight: float = 1.0,
+    ) -> int | None:
+        """Record a search or stream-pull signal so NQ DJ learns the listener's taste."""
+        clean_q = " ".join((query or "").strip().split())
+        if not clean_q:
+            return None
+        if clean_q.lower().startswith(("http://", "https://")) and not (artist or "").strip():
+            return None
+        now = time.time()
+        last = self._query(
+            "SELECT id, ts, query FROM search_events WHERE source = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+            (source, kind),
+        )
+        if last and last[0]["query"].lower() == clean_q.lower() and (now - float(last[0]["ts"])) < 10.0:
+            return None
+        if not genre:
+            from app.brain import taste as taste_engine
+
+            genre = taste_engine.infer_genre_from_text(f"{clean_q} {artist or ''}")
+        cur = self._exec(
+            "INSERT INTO search_events (ts, source, kind, query, artist, genre, weight) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (now, source, kind, clean_q, (artist or "").strip() or None, genre, float(weight)),
+        )
+        return cur.lastrowid
+
+    def recent_searches(self, limit: int = 60) -> list[dict[str, Any]]:
+        rows = self._query(
+            "SELECT id, ts, source, kind, query, artist, genre, weight FROM search_events ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        return [dict(r) for r in rows]
+
+    def taste_profile(self) -> dict[str, Any]:
+        """Build the recency-decayed taste profile from history, likes, skips, and searches."""
+        from app.brain import taste as taste_engine
+
+        hist_rows = [
+            dict(r)
+            for r in self._query(
+                "SELECT h.started_at AS ts, t.title, t.artist, t.genre, t.bpm, t.energy "
+                "FROM history h JOIN tracks t ON t.id = h.track_id WHERE t.error IS NULL ORDER BY h.id DESC LIMIT 250"
+            )
+        ]
+        liked_rows = [
+            dict(r)
+            for r in self._query(
+                "SELECT id, title, artist, genre, bpm, energy, album "
+                "FROM tracks WHERE liked = 1 AND error IS NULL AND hidden = 0"
+            )
+        ]
+        skipped_rows = self._query(
+            "SELECT track_id, COUNT(*) AS n FROM overrides WHERE action IN ('veto', 'pick_another', 'quick_skip') "
+            "AND track_id IS NOT NULL GROUP BY track_id"
+        )
+        skip_counts = {int(r["track_id"]): int(r["n"]) for r in skipped_rows}
+        searches = self.recent_searches(limit=80)
+        return taste_engine.build_profile(hist_rows, liked_rows, skip_counts, searches)
 
     def taste(self, top: int = 4) -> dict[str, Any]:
-        """What the listener lets play vs. skips, across every set."""
+        """What the listener lets play vs. skips, across every set (plus search-learned profile)."""
         genres = self._query(
             "SELECT t.genre AS name, COUNT(*) AS n FROM history h JOIN tracks t ON t.id = h.track_id "
             "WHERE t.genre IS NOT NULL AND t.genre != '' GROUP BY t.genre ORDER BY n DESC LIMIT ?", (top,))
@@ -414,10 +489,13 @@ class Database:
         skipped = self._query(
             "SELECT track_id, COUNT(*) AS n FROM overrides WHERE action IN ('veto', 'pick_another', 'quick_skip') "
             "AND track_id IS NOT NULL GROUP BY track_id")
+        prof = self.taste_profile()
         return {
             "genres": [(r["name"], r["n"]) for r in genres],
             "artists": [(r["name"], r["n"]) for r in artists],
             "skipped": {r["track_id"]: r["n"] for r in skipped},
+            "profile": prof,
+            "recent_searches": prof.get("recent_queries", [])[:12],
         }
 
     def toggle_like(self, track_id: int) -> dict[str, Any] | None:
@@ -476,8 +554,11 @@ class Database:
         return out
 
     def taste_dna(self) -> dict[str, Any]:
-        """Wrapped-on-demand listener profile across all history, likes, and learned styles."""
+        """Wrapped-on-demand listener profile across all history, likes, searches, and learned styles."""
+        from app.brain import taste as taste_engine
+
         base = self.taste(top=6)
+        prof = base.get("profile") or {}
         hist_rows = self._query(
             "SELECT t.duration, t.bpm, t.camelot, t.genre FROM history h "
             "JOIN tracks t ON t.id = h.track_id WHERE t.error IS NULL"
@@ -520,6 +601,10 @@ class Database:
             "top_moves": top_moves,
             "liked_count": len(self.liked_ids()),
             "album_count": len(self.list_albums()),
+            "recent_searches": prof.get("recent_queries", [])[:10],
+            "bpm_zones": prof.get("bpm_zones", []),
+            "search_artists": prof.get("search_artists", [])[:6],
+            "suggested_queries": taste_engine.suggested_queries(prof, limit=8),
         }
 
     def add_chat(self, set_id: int | None, role: str, text: str, action: str | None = None,

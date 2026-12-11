@@ -1,7 +1,7 @@
 {
   "name": "nqdj-desktop",
   "productName": "NQ DJ",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "NQ DJ desktop app: starts the local backend and opens the booth in its own window",
   "private": true,
   "main": "main.js",

@@ -222,6 +222,8 @@ def profile_for_genre(genre: str | None) -> GenreProfile | None:
     g = (genre or "").strip().lower()
     if not g:
         return None
+    if g in PROFILES:
+        return PROFILES[g]
     for pat, fam in _PATTERNS:
         if pat.search(g):
             return PROFILES[fam]
