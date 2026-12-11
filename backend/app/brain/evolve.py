@@ -18,6 +18,8 @@ from __future__ import annotations
 import threading
 from typing import Any, Iterable
 
+from app.db import PRIOR_NOTES
+
 from app.brain import genres
 
 WINDOW = 12            # scored mixes per self-check
@@ -79,7 +81,7 @@ def learned_for(db: Any, incoming: dict[str, Any] | None) -> tuple[dict[str, dic
     learned = blend(overall, bonus_table((r["style"], r["value"]) for r in fam_rows))
     if mode(db) == "cautious":
         return learned, EXPLORE["cautious"]
-    scored = [r for r in fam_rows if r.get("note") != "crate training prior"]
+    scored = [r for r in fam_rows if r.get("note") not in PRIOR_NOTES]
     return learned, EXPLORE["learning" if len(scored) < STEADY_AFTER else "steady"]
 
 
@@ -118,7 +120,7 @@ def status(db: Any) -> dict[str, Any]:
     rows = db.transition_signals()
     by_fam: dict[str, list[tuple[str, float]]] = {}
     for r in rows:
-        if r.get("note") == "crate training prior":
+        if r.get("note") in PRIOR_NOTES:
             continue
         fam = family_of(r)
         if fam:

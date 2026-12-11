@@ -153,3 +153,16 @@ def test_a_rating_after_the_window_closes_goes_to_the_next_window(tmp_path):
         evolve.self_check(db)
         _rate(db, "echo_out", 0.2)
         assert evolve.status(db)["window"]["scored"] == 1
+
+
+def test_training_priors_never_count_as_a_real_mix(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        db.add_feedback(None, "transition", 0.5, "long_blend", None, "EARS prelisten quality prior")
+        db.add_feedback(None, "transition", 0.5, "long_blend", None, "crate training prior")
+        for _ in range(evolve.WINDOW - 1):
+            _rate(db, "long_blend", 0.2)
+        assert evolve.self_check(db) is None  # one real mix short of a window
+        notes = {r["note"] for r in db.transition_signals()}
+        assert {"EARS prelisten quality prior", "crate training prior"} <= notes  # priors still teach style

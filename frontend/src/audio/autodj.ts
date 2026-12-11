@@ -56,7 +56,8 @@ export class AutoDJ {
   private finishTimer: number | null = null;
   private pendingFinish: (() => void) | null = null; // completes the transition in flight, if any
   private pausedDecks: DeckId[] = []; // what media/headphone pause stopped, so play brings back the same
-  private manualFinish: ((early: boolean, cancel?: boolean) => void) | null = null; // lands a MIX button transition early, if one runs
+  private manualFinish: ((early: boolean, cancel?: boolean) => void) | null = null;
+  private manualToken = 0; // bumped when the decks are replaced, so a MIX still thinking can't land later // lands a MIX button transition early, if one runs
   private busy = false;
   private excluded: number[] = [];
   private tracksSinceVoice = 0;
@@ -104,7 +105,9 @@ export class AutoDJ {
   async startAlbumPlayback(trackId: number): Promise<void> {
     await this.engine.resume();
     const gen = ++this.generation;
+    this.manualToken++; // a MIX still waiting for its plan must not start once the album plays
     this.manualFinish?.(false, true); // a MIX button blend must not land on top of the album later
+    if (this.s.manualMix) this.store.set({ manualMix: false, scheduled: null, mixProgress: null });
     this.setStatus("loading", { enabled: true, live: null, next: null, plan: null, message: "loading album..." });
     if (this.timer === null) this.timer = window.setInterval(() => this.tick(), TICK_MS);
     const deck = this.decks.A;
@@ -230,7 +233,9 @@ export class AutoDJ {
     const inc = out === this.decks.A ? this.decks.B : this.decks.A;
     if (!inc.track) return null;
     this.store.set({ manualMix: true }); // lock the button while NQ DJ thinks
+    const token = ++this.manualToken;
     const plan = await api.transition(out.track.id, inc.track.id, null).catch(() => null);
+    if (token !== this.manualToken) return null; // an album took over the decks meanwhile
     if (!out.playing || !inc.track) {
       this.store.set({ manualMix: false });
       return null;

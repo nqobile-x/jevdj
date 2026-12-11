@@ -128,6 +128,11 @@ SAMPLER_PADS = (
 SAMPLER_MODES = ("auto", "shot", "loop", "stutter", "chop")
 
 
+# Feedback the booth writes for itself before any real mix: useful for style learning,
+# but never evidence of how a real mix went.
+PRIOR_NOTES = ("crate training prior", "EARS prelisten quality prior")
+
+
 class Database:
     def __init__(self, path: Path | str):
         self.path = str(path)
@@ -648,7 +653,7 @@ class Database:
 
     def transition_signals(self, since_id: int | None = None, scored_only: bool = False) -> list[dict[str, Any]]:
         """Every transition rating still remembered, with the genre of the track it brought in.
-        scored_only leaves out the crate-training priors, which say nothing about how a real mix went."""
+        scored_only leaves out the training priors, which say nothing about how a real mix went."""
         sql = (
             "SELECT f.id, f.ts, f.style, f.value, f.note, t.genre, t.title FROM feedback f "
             f"LEFT JOIN tracks t ON t.id = f.track_id WHERE f.kind = 'transition' AND f.style IS NOT NULL "
@@ -659,7 +664,8 @@ class Database:
             sql += " AND f.id > ?"
             params.append(since_id)
         if scored_only:
-            sql += " AND COALESCE(f.note, '') != 'crate training prior'"
+            sql += f" AND COALESCE(f.note, '') NOT IN ({', '.join('?' * len(PRIOR_NOTES))})"
+            params.extend(PRIOR_NOTES)
         return [dict(r) for r in self._query(sql + " ORDER BY f.id", tuple(params))]
 
     def add_check(self, start_id: int, end_id: int, n: int, success: float, verdict: str, note: str | None) -> int:

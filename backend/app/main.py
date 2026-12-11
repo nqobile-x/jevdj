@@ -144,6 +144,10 @@ class FeedbackBody(BaseModel):
     note: str | None = None
 
 
+# Override actions only the server writes: a client sending one could fake a learning marker.
+SERVER_ONLY_OVERRIDES = frozenset({"quick_skip"})
+
+
 class OverrideBody(BaseModel):
     action: str  # veto | pick_another | mix_now | manual_load | manual_next
     track_id: int | None = None
@@ -1993,6 +1997,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
     @app.post("/brain/override")
     def brain_override(body: OverrideBody) -> dict[str, Any]:
+        if body.action in SERVER_ONLY_OVERRIDES:
+            raise HTTPException(400, f"{body.action} is recorded by the booth itself")
         set_id = ensure_set()
         oid = db.add_override(set_id, body.action, body.track_id, body.note)
         t = db.get_track(body.track_id, full=False) if body.track_id else None
@@ -2023,6 +2029,8 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     QUICK_SKIP_S = 45.0       # cut within this long after a mix landed: the mix (or the pick) missed
     PLAYED_THROUGH_S = 90.0   # left playing at least this long: the mix worked
 
+    quick_skip_lock = threading.Lock()
+
     def learn_from_quick_skip(set_id: int, action: str, track_id: int | None) -> dict[str, Any] | None:
         """Auto training: the listener cutting the live track seconds after the DJ mixed it in
         counts as a soft "nah" on that move, and as a skip in the taste memory."""
@@ -2031,9 +2039,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
         live = db.last_play(set_id)
         if not live or live["track_id"] != track_id or time.time() - live["started_at"] > QUICK_SKIP_S:
             return None
-        if db.has_override(set_id, track_id, live["started_at"], "quick_skip"):
-            return None  # one penalty per play, however many times mix-now is pressed
-        db.add_override(set_id, "quick_skip", track_id, "cut within seconds of the mix")
+        with quick_skip_lock:  # check and mark in one step, so two quick presses can't both count
+            if db.has_override(set_id, track_id, live["started_at"], "quick_skip"):
+                return None  # one penalty per play, however many times mix-now is pressed
+            db.add_override(set_id, "quick_skip", track_id, "cut within seconds of the mix")
         style = live.get("transition")
         if style not in rules.TRANSITION_BARS:
             return None

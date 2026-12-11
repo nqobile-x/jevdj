@@ -145,3 +145,34 @@ def test_reported_play_time_for_the_track_on_air_counts(tmp_path):
         c.post("/history/played", json={"track_id": 3, "transition": "quick_cut", "source": "rules",
                                         "prev_played_s": 120, "prev_track_id": 2})
         assert [f["value"] for f in _transition_feedback(db)] == [0.2]
+
+
+def test_simultaneous_mix_now_presses_are_one_penalty(tmp_path):
+    import threading
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
+        go = threading.Barrier(4)
+
+        def press():
+            go.wait()
+            c.post("/brain/override", json={"action": "mix_now", "track_id": 2})
+
+        threads = [threading.Thread(target=press) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert [f["value"] for f in _transition_feedback(db)] == [-0.5]
+
+
+def test_clients_cannot_write_the_quick_skip_marker(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
+        r = c.post("/brain/override", json={"action": "quick_skip", "track_id": 2})
+        assert r.status_code == 400
+        c.post("/brain/override", json={"action": "mix_now", "track_id": 2})
+        assert [f["value"] for f in _transition_feedback(db)] == [-0.5]
