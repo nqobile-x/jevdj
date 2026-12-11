@@ -154,6 +154,7 @@ class PlayedBody(BaseModel):
     track_id: int
     transition: str | None = None
     source: str | None = None
+    prev_played_s: float | None = Field(default=None, ge=0)  # how long the outgoing track really played (pauses left out)
 
 
 class VoiceBody(BaseModel):
@@ -1712,7 +1713,9 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             library = _library_pool(library, current)
         # Listener requests narrow the crate first; never down to nothing.
         steering = state.steer.active and not body.switch
+        steer_rules: list = []
         if steering:
+            steer_rules = state.steer.effective(library, current)
             library = state.steer.apply(library, current)
 
         # Every 5 tracks in auto vibe, NQ DJ scores where the set should go next.
@@ -1725,7 +1728,9 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
 
         if order["active"] and not body.switch:
             picked = order_pick(current, body.exclude, recent)
-            if picked and not (steering and not state.steer.accepts(picked["track"], current)):
+            # Check the order pick against the rules apply() actually used: a rule it skipped
+            # (because only the current track matched) must not veto the ordered track either.
+            if picked and not (steering and not state.steer.accepts_with(steer_rules, picked["track"])):
                 if steering:
                     state.steer.picked()
                 return picked
@@ -1870,7 +1875,10 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             raise HTTPException(400, "unknown transition style")
         if body.kind == "sampler" and not body.style:
             raise HTTPException(400, "sampler feedback requires style")
-        fid = db.add_feedback(state.set_id, body.kind, body.value, body.style, body.track_id, body.note)
+        note = body.note
+        if note and note.strip().lower().startswith(evolve.AUTO_PREFIX):
+            note = f"listener: {note}"  # a rating the listener gave is never mistaken for self-learning
+        fid = db.add_feedback(state.set_id, body.kind, body.value, body.style, body.track_id, note)
         if body.kind == "transition":
             run_self_check(state.set_id)
         log_decision({"set_id": state.set_id, "kind": "feedback", "source": "user", "question": body.kind,
@@ -2032,12 +2040,14 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                       "answer": f"nah on {style}", "reason": "listener skipped within seconds of the mix"})
         return {"style": style, "value": -0.5}
 
-    def learn_from_played_through(set_id: int) -> None:
-        """Auto training: a track the listener let run is a soft "fire" on the move that brought it in."""
+    def learn_from_played_through(set_id: int, played_s: float | None = None) -> None:
+        """Auto training: a track the listener let run is a soft "fire" on the move that brought it in.
+        Uses the playing time the booth reports (pauses left out), else the time since it started."""
         prev = db.last_play(set_id)
         if not prev or prev.get("transition") not in rules.TRANSITION_BARS:
             return
-        if time.time() - prev["started_at"] < PLAYED_THROUGH_S:
+        ran = played_s if played_s is not None else time.time() - prev["started_at"]
+        if ran < PLAYED_THROUGH_S:
             return
         if db.skipped_since(set_id, prev["track_id"], prev["started_at"]):
             return
@@ -2098,7 +2108,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     @app.post("/history/played")
     def history_played(body: PlayedBody) -> dict[str, Any]:
         set_id = ensure_set()
-        learn_from_played_through(set_id)
+        learn_from_played_through(set_id, body.prev_played_s)
         hid = db.add_history(set_id, body.track_id, body.transition, body.source, state.phase)
         state.played += 1
         bus.publish({"type": "played", "track_id": body.track_id, "played": state.played})

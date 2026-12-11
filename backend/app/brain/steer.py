@@ -64,13 +64,25 @@ class Steer:
     def apply(self, library: list[Track], current: Track | None = None) -> list[Track]:
         """Narrow the crate rule by rule, most important first. A rule that would leave nothing is skipped."""
         pool = list(library)
+        for rule in self.effective(library, current):
+            pool = [t for t in pool if rule(t)]
+        return pool
+
+    def effective(self, library: list[Track], current: Track | None = None) -> list:
+        """The rules apply() really uses on this crate (the ones that leave a next pick)."""
+        pool = list(library)
         cur_id = (current or {}).get("id")
+        used = []
         for rule in self._rules(current):
             kept = [t for t in pool if rule(t)]
             # The current track is never a next pick, so a rule that keeps only it would leave nothing.
             if any(t.get("id") != cur_id for t in kept):
                 pool = kept
-        return pool
+                used.append(rule)
+        return used
+
+    def accepts_with(self, rules: list, t: Track) -> bool:
+        return all(rule(t) for rule in rules)
 
     def _rules(self, current: Track | None) -> list:
         out = []

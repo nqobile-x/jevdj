@@ -341,6 +341,7 @@ export type ServerEvent =
   | { type: "tuner"; tuner: QueueTuner }
   | { type: "persona"; persona: DJPersona }
   | { type: "like"; track_id: number; liked: boolean }
+  | ({ type: "evolution" } & EvolutionStatus)
   | { type: "chat"; message: ChatMessage }
   | ({ type: "momentum" } & BoothMomentum);
 

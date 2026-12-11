@@ -35,6 +35,7 @@ class GenreProfile:
     signature: tuple[str, ...]
     bass: str
     tip: str
+    keep_intro: bool = False  # the intro is part of the song (maskandi's izihlabo guitar): never skip it
 
 
 PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
@@ -154,7 +155,8 @@ PROFILES: dict[str, GenreProfile] = {p.family: p for p in (
     GenreProfile("maskandi", "song", (90, 160), 8, 4, 0.7,
                  ("smart_fade", "echo_out", "quick_cut", "filter_fade"), "bassline",
                  "Zulu guitar story songs that open on an izihlabo guitar intro: let the intro play, "
-                 "cut or echo out at the end of a verse, never force a beat blend on live guitar"),
+                 "cut or echo out at the end of a verse, never force a beat blend on live guitar",
+                 keep_intro=True),
     GenreProfile("classical", "song", (55, 180), 8, 4, 0.9,
                  ("smart_fade", "wash_out", "echo_out"), "strings",
                  "orchestral dynamics and rubato tempo: fade gently at natural phrase endings, never beat-blend"),

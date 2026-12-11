@@ -8,7 +8,8 @@ export interface NowPlaying {
 }
 
 export interface NowPlayingControls {
-  playPause: () => void;
+  play: () => void;
+  pause: () => void;
   next: () => void;
 }
 
@@ -24,8 +25,8 @@ export function useMediaSession(track: NowPlaying | null, playing: boolean, cont
     if (!("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
     const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
-      ["play", () => ctl.current.playPause()],
-      ["pause", () => ctl.current.playPause()],
+      ["play", () => ctl.current.play()],
+      ["pause", () => ctl.current.pause()],
       ["nexttrack", () => ctl.current.next()],
     ];
     for (const [action, fn] of handlers) {
@@ -73,13 +74,19 @@ export function useWakeLock(active: boolean): void {
   useEffect(() => {
     if (!active || !("wakeLock" in navigator)) return;
     let lock: WakeLockSentinel | null = null;
+    let pending = false; // one request at a time, so no lock is ever orphaned
     let cancelled = false;
     const take = () => {
-      if (cancelled || document.visibilityState !== "visible") return;
+      if (cancelled || pending || document.visibilityState !== "visible") return;
+      if (lock && !lock.released) return;
+      pending = true;
       navigator.wakeLock.request("screen").then((l) => {
         if (cancelled) void l.release();
         else lock = l;
-      }).catch(() => undefined); // denied or unsupported: the set still plays, the screen may sleep
+      }).catch(() => undefined) // denied or unsupported: the set still plays, the screen may sleep
+        .finally(() => {
+          pending = false;
+        });
     };
     take();
     document.addEventListener("visibilitychange", take);

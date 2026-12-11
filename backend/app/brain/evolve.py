@@ -15,6 +15,7 @@ ratings are never rolled back, and forget() wipes only what it taught itself.
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Iterable
 
 from app.brain import genres
@@ -26,6 +27,9 @@ MIN_FAMILY = 3         # ratings a genre needs before its own preferences count
 FAMILY_WEIGHT = 0.6    # share of the genre's own preference once it has enough ratings
 EXPLORE = {"learning": 0.2, "steady": 0.08, "cautious": 0.03}
 STEADY_AFTER = 12      # ratings in a genre before exploring less
+AUTO_PREFIX = "auto:"  # notes of what the DJ taught itself; only these can be rolled back
+
+_check_lock = threading.Lock()  # one window closes at a time
 
 
 def bonus_table(rows: Iterable[tuple[str, float]]) -> dict[str, dict[str, float]]:
@@ -61,8 +65,7 @@ def blend(overall: dict[str, dict[str, float]], fam: dict[str, dict[str, float]]
 
 
 def mode(db: Any) -> str:
-    gens = db.generations(1)
-    return "cautious" if gens and gens[-1]["verdict"] == "rolled_back" else "steady"
+    return "cautious" if db.check_stats()["last_verdict"] == "rolled_back" else "steady"
 
 
 def learned_for(db: Any, incoming: dict[str, Any] | None) -> tuple[dict[str, dict[str, float]], float]:
@@ -88,31 +91,30 @@ def judge(values: list[float], baseline: float | None) -> tuple[float, str]:
 
 
 def baseline(db: Any) -> float | None:
-    kept = [g["success"] for g in db.generations() if g["verdict"] == "kept"][-BASELINE_WINDOWS:]
+    kept = db.check_stats(BASELINE_WINDOWS)["recent_kept"]
     return sum(kept) / len(kept) if kept else None
 
 
-def window_start(db: Any) -> float:
-    gens = db.generations(1)
-    return gens[-1]["ts"] if gens else 0.0
-
-
 def self_check(db: Any) -> dict[str, Any] | None:
-    """Close a window once WINDOW mixes have been scored: keep what it learned, or roll it back."""
-    start = window_start(db)
-    scored = db.transition_signals(since=start, scored_only=True)
-    if len(scored) < WINDOW:
-        return None
-    base = baseline(db)
-    success, verdict = judge([r["value"] for r in scored], base)
-    note = (f"{round(success * 100)}% of mixes landed" + (f" vs {round(base * 100)}% before" if base is not None else "")
-            + ("" if verdict == "kept" else ": rolled back what it taught itself in this window"))
-    gid = db.add_generation(start, len(scored), success, verdict, note)
-    return {"id": gid, "success": success, "baseline": base, "verdict": verdict, "note": note}
+    """Close a window once WINDOW mixes have been scored: keep what it learned, or roll it back.
+    The window is bounded by feedback ids, so a rating that lands while it closes waits for the next one."""
+    with _check_lock:
+        start_id = db.check_stats()["last_end_id"]
+        scored = db.transition_signals(since_id=start_id, scored_only=True)
+        if len(scored) < WINDOW:
+            return None
+        end_id = max(int(r["id"]) for r in scored)
+        base = baseline(db)
+        success, verdict = judge([r["value"] for r in scored], base)
+        note = (f"{round(success * 100)}% of mixes landed"
+                + (f" vs {round(base * 100)}% before" if base is not None else "")
+                + ("" if verdict == "kept" else ": rolled back what it taught itself in this window"))
+        cid = db.add_check(start_id, end_id, len(scored), success, verdict, note)
+    return {"id": cid, "success": success, "baseline": base, "verdict": verdict, "note": note}
 
 
 def status(db: Any) -> dict[str, Any]:
-    gens = db.generations()
+    stats = db.check_stats(BASELINE_WINDOWS)
     rows = db.transition_signals()
     by_fam: dict[str, list[tuple[str, float]]] = {}
     for r in rows:
@@ -126,13 +128,14 @@ def status(db: Any) -> dict[str, Any]:
         table = bonus_table(pairs)
         best = max(table.items(), key=lambda kv: kv[1]["bonus"])
         genres_out[fam] = {"mixes": len(pairs), "best_move": best[0], "bonus": round(best[1]["bonus"], 3)}
-    scored_now = len(db.transition_signals(since=window_start(db), scored_only=True))
+    scored_now = len(db.transition_signals(since_id=stats["last_end_id"], scored_only=True))
+    kept = stats["recent_kept"]
     return {
-        "generation": sum(1 for g in gens if g["verdict"] == "kept"),
-        "rollbacks": sum(1 for g in gens if g["verdict"] == "rolled_back"),
-        "mode": mode(db),
+        "generation": stats["kept"],
+        "rollbacks": stats["rolled_back"],
+        "mode": "cautious" if stats["last_verdict"] == "rolled_back" else "steady",
         "window": {"scored": scored_now, "size": WINDOW},
-        "baseline": baseline(db),
+        "baseline": sum(kept) / len(kept) if kept else None,
         "genres": genres_out,
-        "history": gens[-8:],
+        "history": db.recent_checks(8),
     }

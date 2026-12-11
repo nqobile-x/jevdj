@@ -88,10 +88,11 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
-CREATE TABLE IF NOT EXISTS brain_generations (
+CREATE TABLE IF NOT EXISTS brain_checks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
-    window_start REAL NOT NULL,
+    start_id INTEGER NOT NULL,
+    end_id INTEGER NOT NULL,
     n INTEGER NOT NULL,
     success REAL NOT NULL,
     verdict TEXT NOT NULL,
@@ -606,8 +607,8 @@ class Database:
 
     # Self-learning that a self-check rolled back is forgotten; the listener's own ratings never are.
     NOT_FORGOTTEN = (
-        "NOT (f.note LIKE 'auto:%' AND EXISTS (SELECT 1 FROM brain_generations g WHERE g.verdict = 'rolled_back' "
-        "AND f.ts > g.window_start AND f.ts <= g.ts))"
+        "NOT (COALESCE(f.note, '') LIKE 'auto:%' AND EXISTS (SELECT 1 FROM brain_checks g "
+        "WHERE g.verdict = 'rolled_back' AND f.id > g.start_id AND f.id <= g.end_id))"
     )
 
     def _learned_by_kind(self, kind: str) -> dict[str, dict[str, float]]:
@@ -633,40 +634,56 @@ class Database:
 
     def reset_learning(self) -> None:
         self._exec("DELETE FROM feedback")
-        self._exec("DELETE FROM brain_generations")
+        self._exec("DELETE FROM brain_checks")
 
     # ------------------------------------------------------------ self-improvement
 
-    def transition_signals(self, since: float | None = None, scored_only: bool = False) -> list[dict[str, Any]]:
+    def transition_signals(self, since_id: int | None = None, scored_only: bool = False) -> list[dict[str, Any]]:
         """Every transition rating still remembered, with the genre of the track it brought in.
         scored_only leaves out the crate-training priors, which say nothing about how a real mix went."""
         sql = (
-            "SELECT f.ts, f.style, f.value, f.note, t.genre, t.title FROM feedback f "
+            "SELECT f.id, f.ts, f.style, f.value, f.note, t.genre, t.title FROM feedback f "
             f"LEFT JOIN tracks t ON t.id = f.track_id WHERE f.kind = 'transition' AND f.style IS NOT NULL "
             f"AND {self.NOT_FORGOTTEN}"
         )
         params: list[Any] = []
-        if since is not None:
-            sql += " AND f.ts > ?"
-            params.append(since)
+        if since_id is not None:
+            sql += " AND f.id > ?"
+            params.append(since_id)
         if scored_only:
-            sql += " AND (f.note IS NULL OR f.note != 'crate training prior')"
-        return [dict(r) for r in self._query(sql + " ORDER BY f.ts", tuple(params))]
+            sql += " AND COALESCE(f.note, '') != 'crate training prior'"
+        return [dict(r) for r in self._query(sql + " ORDER BY f.id", tuple(params))]
 
-    def add_generation(self, window_start: float, n: int, success: float, verdict: str, note: str | None) -> int:
+    def add_check(self, start_id: int, end_id: int, n: int, success: float, verdict: str, note: str | None) -> int:
         return self._exec(
-            "INSERT INTO brain_generations (ts, window_start, n, success, verdict, note) VALUES (?, ?, ?, ?, ?, ?)",
-            (time.time(), window_start, n, success, verdict, note),
+            "INSERT INTO brain_checks (ts, start_id, end_id, n, success, verdict, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (time.time(), start_id, end_id, n, success, verdict, note),
         ).lastrowid
 
-    def generations(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self._query("SELECT * FROM brain_generations ORDER BY id DESC LIMIT ?", (limit,))
+    def recent_checks(self, limit: int = 8) -> list[dict[str, Any]]:
+        """The latest self-checks, oldest first (for display)."""
+        rows = self._query("SELECT * FROM brain_checks ORDER BY id DESC LIMIT ?", (limit,))
         return [dict(r) for r in reversed(rows)]
+
+    def check_stats(self, kept_window: int = 3) -> dict[str, Any]:
+        """Counters over every self-check ever stored, not just a page of them."""
+        counts = self._query(
+            "SELECT SUM(verdict = 'kept') AS kept, SUM(verdict = 'rolled_back') AS rolled FROM brain_checks")[0]
+        last = self._query("SELECT verdict, end_id FROM brain_checks ORDER BY id DESC LIMIT 1")
+        kept = self._query("SELECT success FROM brain_checks WHERE verdict = 'kept' ORDER BY id DESC LIMIT ?",
+                           (kept_window,))
+        return {
+            "kept": int(counts["kept"] or 0),
+            "rolled_back": int(counts["rolled"] or 0),
+            "last_verdict": last[0]["verdict"] if last else None,
+            "last_end_id": int(last[0]["end_id"]) if last else 0,
+            "recent_kept": [float(r["success"]) for r in kept],
+        }
 
     def forget_self_learning(self) -> None:
         """Wipe only what the DJ taught itself; the listener's own ratings and crate training stay."""
-        self._exec("DELETE FROM feedback WHERE note LIKE 'auto:%'")
-        self._exec("DELETE FROM brain_generations")
+        self._exec("DELETE FROM feedback WHERE COALESCE(note, '') LIKE 'auto:%'")
+        self._exec("DELETE FROM brain_checks")
 
     def mine_sampler_bank(self, tracks: list[dict[str, Any]] | None = None, limit: int = 8) -> list[dict[str, Any]]:
         """Scan analysed tracks for their strongest vocal hooks, drum chops, and 4-bar mashup loops."""

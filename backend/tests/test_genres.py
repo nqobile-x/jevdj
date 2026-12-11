@@ -226,3 +226,11 @@ def test_hardstyle_and_maskandi_have_their_own_playbooks():
     assert genres.profile_for_genre("Highlife").family == "afrobeats"
     assert genres.profile_for_genre("Bongo Flava").family == "afrobeats"
     assert genres.fold_bpm(76, "hardstyle") == 152.0
+
+
+def test_maskandi_keeps_its_guitar_intro():
+    a = track(1, 124, "8A", energy=0.6, genre="house")
+    b = track(2, 124, "8A", energy=0.6, genre="maskandi", vocal=[0.0] * 8 + [0.8] * 88)
+    for style in ("echo_out", "quick_cut"):
+        plan = rules.plan_transition(a, b, style)
+        assert plan.mix_in_s == 0.0, style

@@ -1032,8 +1032,11 @@ def plan_transition(
         notes.append(f"double drop: locking both drops at incoming bar {in_bar + 4}")
     elif style in DROP_STYLES:
         prof_b = genres.profile(b)
-        entry = vocal_entry_bar(b) if prof_b and prof_b.kind == "song" else None
-        if entry is not None:
+        entry = vocal_entry_bar(b) if prof_b and prof_b.kind == "song" and not prof_b.keep_intro else None
+        if prof_b and prof_b.keep_intro:
+            in_bar = 0
+            notes.append(f"{prof_b.family}: let its intro play from the top")
+        elif entry is not None:
             # Song records: the first word (or the hook) lands on the one, not 16 bars of beat.
             in_bar = entry
             notes.append(f"{prof_b.family}: incoming drops on its first vocal at bar {in_bar}")

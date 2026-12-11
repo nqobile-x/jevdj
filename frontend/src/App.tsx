@@ -6,7 +6,7 @@ import { Deck } from "./audio/deck";
 import { Engine, type SoundProfile } from "./audio/engine";
 import { MixRecorder } from "./audio/recorder";
 import { SOUND_PADS, Soundboard } from "./audio/soundboard";
-import { AIPanel } from "./components/AIPanel";
+import { AIPanel, EVOLUTION_EVENT } from "./components/AIPanel";
 import { DeckView } from "./components/DeckView";
 import { HelpOverlay } from "./components/HelpOverlay";
 import { Library, type LibraryTab } from "./components/Library";
@@ -18,7 +18,7 @@ import { TopBar } from "./components/TopBar";
 import { useMediaSession, useWakeLock } from "./audio/nowplaying";
 import { loadPrefs, savePrefs } from "./prefs";
 import { useStore } from "./store";
-import type { AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, Decision, DeckId, DJPersona, Health, NextChoiceCard, OrderShape, OrderStatus, Phase, QueueTuner, RadioStatus, SamplerMode, ServerEvent, TrackSummary } from "./types";
+import type { AlbumGroup, AlbumSessionStatus, EvolutionStatus, BoothMomentum, ChatMessage, Decision, DeckId, DJPersona, Health, NextChoiceCard, OrderShape, OrderStatus, Phase, QueueTuner, RadioStatus, SamplerMode, ServerEvent, TrackSummary } from "./types";
 
 const AMBER = "#ffb000";
 const CYAN = "#00e5ff";
@@ -137,6 +137,10 @@ export default function App() {
       switch (e.type) {
         case "decision":
           setDecisions((d) => [e.decision, ...d].slice(0, 200));
+          break;
+        case "evolution":
+          // The learning panel listens for this so its numbers move as the DJ checks itself.
+          window.dispatchEvent(new CustomEvent<EvolutionStatus>(EVOLUTION_EVENT, { detail: e }));
           break;
         case "scan_started":
           setScan({ running: true, done: 0, total: e.total, current: "" });
@@ -753,14 +757,21 @@ export default function App() {
     document.title = titleText;
   }, [titleText]);
 
-  // Lock screen / media keys show the live track; play-pause and next work from headphones too.
-  useMediaSession(liveTrack, a.playing || b.playing, {
-    playPause: () => {
+  // The deck a listener last played by hand, so a paused manual deck keeps its place on the lock screen.
+  const [lastDeck, setLastDeck] = useState<DeckId>("A");
+  useEffect(() => {
+    if (a.playing && !b.playing) setLastDeck("A");
+    else if (b.playing && !a.playing) setLastDeck("B");
+  }, [a.playing, b.playing]);
+  const mediaTrack = liveTrack ?? decks[lastDeck].track ?? null;
+
+  // Lock screen / media keys show the live track; play, pause and next work from headphones too.
+  useMediaSession(mediaTrack, a.playing || b.playing, {
+    play: () => {
       void engine.resume();
-      const live = auto.store.get().live;
-      const deck = live ? decks[live] : decks.B.playing && !decks.A.playing ? decks.B : decks.A;
-      deck.toggle();
+      auto.resumeAll(lastDeck);
     },
+    pause: () => auto.pauseAll(),
     next: () => void auto.mixNow(),
   });
   // A long AUTO set should not stop because the laptop went to sleep.

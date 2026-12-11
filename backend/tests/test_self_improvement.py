@@ -68,8 +68,8 @@ def test_explores_more_in_a_new_genre():
         def transition_signals(self, since=None, scored_only=False):
             return self.rows
 
-        def generations(self, limit=50):
-            return []
+        def check_stats(self, kept_window=3):
+            return {"kept": 0, "rolled_back": 0, "last_verdict": None, "last_end_id": 0, "recent_kept": []}
 
     amapiano = {"genre": "amapiano", "title": "x"}
     new = FakeDB([])
@@ -104,5 +104,52 @@ def test_skips_feed_the_self_check(tmp_path):
         db = c.app.state.db
         for _ in range(evolve.WINDOW):
             c.post("/feedback", json={"kind": "transition", "value": 1, "style": "long_blend"})
-        gens = db.generations()
+        gens = db.recent_checks()
         assert len(gens) == 1 and gens[0]["verdict"] == "kept"
+
+
+def test_note_less_listener_ratings_survive_a_rollback(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        for _ in range(evolve.WINDOW):
+            _rate(db, "long_blend", 0.2)
+        evolve.self_check(db)
+        for _ in range(evolve.WINDOW - 1):
+            _rate(db, "long_blend", -0.5)
+        db.add_feedback(None, "transition", -1.0, "echo_out", None, None)  # no note at all
+        assert evolve.self_check(db)["verdict"] == "rolled_back"
+        assert db.learned_styles()["echo_out"]["down"] == 1.0
+
+
+def test_a_listener_note_that_looks_automatic_is_kept_as_theirs(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/feedback", json={"kind": "transition", "value": -1, "style": "echo_out", "note": "auto: nah"})
+        c.post("/brain/evolution/reset")
+        assert db.learned_styles()["echo_out"]["down"] == 1.0
+
+
+def test_counters_cover_every_check_not_one_page(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        for i in range(60):
+            db.add_check(i, i + 1, 12, 0.9, "kept", None)
+        db.add_check(60, 61, 12, 0.1, "rolled_back", None)
+        st = evolve.status(db)
+        assert st["generation"] == 60 and st["rollbacks"] == 1 and st["mode"] == "cautious"
+        assert abs(st["baseline"] - 0.9) < 1e-9
+        assert len(st["history"]) == 8
+
+
+def test_a_rating_after_the_window_closes_goes_to_the_next_window(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        for _ in range(evolve.WINDOW):
+            _rate(db, "long_blend", 0.2)
+        evolve.self_check(db)
+        _rate(db, "echo_out", 0.2)
+        assert evolve.status(db)["window"]["scored"] == 1

@@ -54,6 +54,8 @@ export class AutoDJ {
   });
   private timer: number | null = null;
   private finishTimer: number | null = null;
+  private pendingFinish: (() => void) | null = null; // completes the transition in flight, if any
+  private pausedDecks: DeckId[] = []; // what media/headphone pause stopped, so play brings back the same
   private busy = false;
   private excluded: number[] = [];
   private tracksSinceVoice = 0;
@@ -255,11 +257,32 @@ export class AutoDJ {
         mixProgress: null,
         lastMix: { style, into: incTitle, rated: null },
       });
-      void api.played(incTrackId, style, "user").catch(() => undefined);
+      const outPlayed = out.playedSeconds();
+      void api.played(incTrackId, style, "user", outPlayed).catch(() => undefined);
       void api.override("manual_mix", incTrackId, `manual ${choice === "auto" ? `auto: ${style}` : style}`)
         .catch(() => undefined);
     }, Math.max(0, (sched.end - this.engine.now) * 1000) + 60);
     return style;
+  }
+
+  /**
+   * Media keys / headphones pause: stop the whole booth. A blend in progress is landed first, so
+   * its completion timer can't start the incoming deck again behind the pause.
+   */
+  pauseAll(): void {
+    if (this.s.status === "mixing") this.pendingFinish?.();
+    const playing = (["A", "B"] as DeckId[]).filter((id) => this.decks[id].playing);
+    if (!playing.length) return;
+    this.pausedDecks = playing;
+    for (const id of playing) this.decks[id].pause();
+  }
+
+  /** Media keys / headphones play: bring back what pause stopped; never toggles a deck that already plays. */
+  resumeAll(fallback: DeckId): void {
+    if (this.decks.A.playing || this.decks.B.playing) return;
+    const ids = this.pausedDecks.length ? this.pausedDecks : [this.s.live ?? fallback];
+    this.pausedDecks = [];
+    for (const id of ids) if (this.decks[id].track) this.decks[id].play();
   }
 
   async setVibe(vibe: Vibe): Promise<void> {
@@ -549,7 +572,10 @@ export class AutoDJ {
     const prevId = this.s.history.length ? this.s.history[this.s.history.length - 1] : null;
     this.store.set({ history: [...this.s.history, id].slice(-60) });
     this.excluded = [];
-    await api.played(id, transition, source).catch(() => undefined);
+    // How long the previous track really played (pauses left out), so the learning is honest.
+    const other = this.decks[deck.id === "A" ? "B" : "A"];
+    const prevPlayed = prevId !== null && other.track?.id === prevId ? other.playedSeconds() : null;
+    await api.played(id, transition, source, prevPlayed).catch(() => undefined);
     const puristAlbum = !!this.s.album?.active && this.s.album.mode === "purist";
     if (!puristAlbum) {
       void api.checkProactive({ current_id: id, previous_id: prevId, speak: this.s.voiceOn })
@@ -772,6 +798,7 @@ export class AutoDJ {
       this.scheduleVoice(sched);
       if (this.finishTimer !== null) clearTimeout(this.finishTimer);
       const waitMs = Math.max(0, (sched.end - this.engine.now) * 1000) + 60;
+      this.pendingFinish = () => this.finishTransition(out, inc, plan);
       this.finishTimer = window.setTimeout(() => this.finishTransition(out, inc, plan), waitMs);
     } finally {
       this.busy = false;
@@ -780,6 +807,7 @@ export class AutoDJ {
 
   private finishTransition(out: Deck, inc: Deck, plan: TransitionPlan): void {
     if (this.s.status !== "mixing") return; // guard against double-call from timer + tick watchdog
+    this.pendingFinish = null;
     if (this.finishTimer !== null) {
       clearTimeout(this.finishTimer);
       this.finishTimer = null;

@@ -88,7 +88,10 @@ export class Deck {
   private fadeTimer: number | null = null;
   private fadeToken = 0;
   private lastSoloEaseAt = -Infinity;
-  private slipOrigin: { ctx: number; pos: number; rate: number } | null = null;
+  private slipOrigin: { ctx: number; pos: number; rate: number; paused?: boolean } | null = null;
+  /** Seconds this track has actually played (pauses left out), for the learning signal. */
+  private activeTotal = 0;
+  private activeFrom: number | null = null;
   private sweepRaf: number | null = null;
 
   constructor(readonly id: DeckId, private engine: Engine) {
@@ -182,6 +185,25 @@ export class Deck {
     return Math.max(0, s.pos + (at - s.ctx) * s.rate);
   }
 
+  /** Seconds the loaded track has really played, not counting pauses. */
+  playedSeconds(): number {
+    const live = this.activeFrom !== null ? Math.max(0, this.engine.now - this.activeFrom) : 0;
+    return this.activeTotal + live;
+  }
+
+  private stopClock(): void {
+    if (this.activeFrom !== null) this.activeTotal += Math.max(0, this.engine.now - this.activeFrom);
+    this.activeFrom = null;
+  }
+
+  /** Where slip mode says the track should be: frozen while paused, moving while playing. */
+  private slipTarget(): number {
+    const o = this.slipOrigin;
+    if (!o) return this.position();
+    if (o.paused || !this.state.playing) return o.pos;
+    return o.pos + Math.max(0, this.engine.now - o.ctx) * o.rate;
+  }
+
   /** Playhead in track seconds at context time `at` (handles tempo changes and loops). */
   position(at = this.engine.now): number {
     const raw = this.rawPosition(at);
@@ -239,6 +261,8 @@ export class Deck {
     this.stop();
     this.resetAutomation();
     this.lastSoloEaseAt = -Infinity;
+    this.activeTotal = 0;
+    this.activeFrom = null;
     const token = ++this.loadToken;
     this.store.set({ loading: true, error: null, pitchModeLabel: null });
     try {
@@ -308,6 +332,8 @@ export class Deck {
     src.start(start, Math.max(0, offset));
     this.source = src;
     this.anchor(start, offset, this.state.rate, true);
+    if (this.slipOrigin?.paused) this.slipOrigin = { ...this.slipOrigin, ctx: start, paused: false };
+    if (this.activeFrom === null) this.activeFrom = start;
     this.store.set({ playing: true });
     this.armEnded();
   }
@@ -327,9 +353,20 @@ export class Deck {
       if (wasFading) this.resetAutomation();
       return;
     }
-    const pos = this.position();
+    let pos = this.position();
+    if (this.rollSlip !== null) {
+      // A held ROLL must not outlive the pause: land where the track would have been.
+      this.rollSlip = null;
+      pos = this.rawPosition();
+      if (this.source) this.source.loop = false;
+      this.store.set({ loop: null, fx: { ...this.state.fx, roll: false }, rollBeats: null });
+    }
+    if (this.slipOrigin && !this.slipOrigin.paused) {
+      this.slipOrigin = { ...this.slipOrigin, pos: this.slipTarget(), ctx: this.engine.now, paused: true };
+    }
     this.killSource();
     this.anchor(this.engine.now, pos, this.state.rate, true);
+    this.stopClock();
     if (wasFading) this.resetAutomation();
     this.store.set({ playing: false });
   }
@@ -681,11 +718,14 @@ export class Deck {
   toggleSlip(): void {
     const next = !(this.state.slip ?? false);
     this.store.set({ slip: next });
-    if (!next && this.slipOrigin) {
-      const target = this.slipOrigin.pos + (this.engine.now - this.slipOrigin.ctx) * this.slipOrigin.rate;
+    if (next && this.state.loop && !this.slipOrigin && this.rollSlip === null) {
+      // SLIP switched on inside a loop: the track keeps moving underneath from here.
+      this.slipOrigin = { ctx: this.engine.now, pos: this.position(), rate: this.state.rate, paused: !this.playing };
+    } else if (!next && this.slipOrigin) {
+      const target = this.slipTarget();
       this.slipOrigin = null;
       this.clearLoop();
-      if (this.playing) this.seek(target);
+      this.seek(target);
     }
   }
 
@@ -702,7 +742,7 @@ export class Deck {
     if (this.state.loop) return this.clearLoop();
     const pos = this.position();
     if (this.state.slip && this.playing && !this.slipOrigin) {
-      this.slipOrigin = { ctx: this.engine.now, pos, rate: this.state.rate };
+      this.slipOrigin = { ctx: this.engine.now, pos, rate: this.state.rate, paused: false };
     }
     const bar = 4 * this.beatPeriod;
     const start = t.first_downbeat + Math.floor((pos - t.first_downbeat) / bar) * bar;
@@ -715,9 +755,9 @@ export class Deck {
     if (this.source) this.source.loop = false;
     this.store.set({ loop: null });
     if (this.slipOrigin) {
-      const target = this.slipOrigin.pos + (this.engine.now - this.slipOrigin.ctx) * this.slipOrigin.rate;
+      const target = this.slipTarget();
       this.slipOrigin = null;
-      if (this.playing) this.seek(target);
+      this.seek(target);
     }
   }
 
@@ -1061,6 +1101,7 @@ export class Deck {
       this.source = null;
       const wasFading = this.cancelFade();
       this.anchor(this.engine.now, this.state.duration, this.state.rate, true);
+      this.stopClock();
       if (wasFading) this.resetAutomation();
       this.store.set({ playing: false });
       this.onEnded?.();

@@ -6,6 +6,9 @@ import type { BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, Evo
 import { AskDJ } from "./AskDJ";
 import { SetList } from "./SetList";
 
+/** Window event App fires when the server reports a self-improvement check. */
+export const EVOLUTION_EVENT = "nq:evolution";
+
 /** Badge text for who decided: "jev" is the wire name of the AI brain, shown as NQ DJ. */
 const srcLabel = (s: string) => (s === "jev" ? "NQ DJ" : s.toUpperCase());
 
@@ -87,8 +90,21 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
   const [evolution, setEvolution] = useState<EvolutionStatus | null>(null);
   const [armReset, setArmReset] = useState(false);
 
+  const refreshStyles = () =>
+    api.learning().then((l) => setStyles(l.styles)).catch(() => undefined);
+
   useEffect(() => {
     void api.evolution().then(setEvolution).catch(() => undefined);
+    const onEvo = (ev: Event) => {
+      const next = (ev as CustomEvent<EvolutionStatus>).detail;
+      setEvolution((prev) => {
+        // A finished check (kept or rolled back) changes what was learned, so refresh the weights too.
+        if (prev && (next.rollbacks !== prev.rollbacks || next.generation !== prev.generation)) void refreshStyles();
+        return next;
+      });
+    };
+    window.addEventListener(EVOLUTION_EVENT, onEvo);
+    return () => window.removeEventListener(EVOLUTION_EVENT, onEvo);
   }, []);
 
   useEffect(() => {
@@ -103,7 +119,10 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
       return;
     }
     setArmReset(false);
-    void api.resetEvolution().then(setEvolution).catch(() => undefined);
+    void api.resetEvolution().then((evo) => {
+      setEvolution(evo);
+      void refreshStyles();
+    }).catch(() => undefined);
   };
 
   useEffect(() => {

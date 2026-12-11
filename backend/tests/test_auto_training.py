@@ -79,3 +79,14 @@ def test_unknown_or_missing_transitions_are_never_learned(tmp_path):
         _age_last_play(db, 150)
         c.post("/history/played", json={"track_id": 4, "transition": None, "source": "rules"})
         assert _transition_feedback(db) == []
+
+
+def test_paused_time_does_not_count_as_played_through(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
+        _age_last_play(db, 200)  # 200 s on the clock, but the booth says it only played 60 s
+        c.post("/history/played", json={"track_id": 3, "transition": "quick_cut", "source": "rules",
+                                        "prev_played_s": 60})
+        assert _transition_feedback(db) == []
