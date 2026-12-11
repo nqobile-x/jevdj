@@ -94,8 +94,13 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
     api.learning().then((l) => setStyles(l.styles)).catch(() => undefined);
 
   useEffect(() => {
-    void api.evolution().then(setEvolution).catch(() => undefined);
+    let live = false; // a server event already arrived: it is newer than the first fetch
+    let gone = false;
+    void api.evolution().then((evo) => {
+      if (!live && !gone) setEvolution(evo);
+    }).catch(() => undefined);
     const onEvo = (ev: Event) => {
+      live = true;
       const next = (ev as CustomEvent<EvolutionStatus>).detail;
       setEvolution((prev) => {
         // A finished check (kept or rolled back) changes what was learned, so refresh the weights too.
@@ -104,7 +109,10 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
       });
     };
     window.addEventListener(EVOLUTION_EVENT, onEvo);
-    return () => window.removeEventListener(EVOLUTION_EVENT, onEvo);
+    return () => {
+      gone = true;
+      window.removeEventListener(EVOLUTION_EVENT, onEvo);
+    };
   }, []);
 
   useEffect(() => {

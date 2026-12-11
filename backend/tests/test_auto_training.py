@@ -88,5 +88,39 @@ def test_paused_time_does_not_count_as_played_through(tmp_path):
         c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
         _age_last_play(db, 200)  # 200 s on the clock, but the booth says it only played 60 s
         c.post("/history/played", json={"track_id": 3, "transition": "quick_cut", "source": "rules",
-                                        "prev_played_s": 60})
+                                        "prev_played_s": 60, "prev_track_id": 2})
         assert _transition_feedback(db) == []
+
+
+def test_reported_play_time_about_another_track_earns_nothing(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
+        _age_last_play(db, 200)
+        # A late report about some other track must not credit the mix into track 2.
+        c.post("/history/played", json={"track_id": 3, "transition": "quick_cut", "source": "rules",
+                                        "prev_played_s": 150, "prev_track_id": 9})
+        assert _transition_feedback(db) == []
+
+
+def test_reported_play_time_cannot_beat_the_clock(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
+        _age_last_play(db, 30)  # only 30 s have passed, whatever the report says
+        c.post("/history/played", json={"track_id": 3, "transition": "quick_cut", "source": "rules",
+                                        "prev_played_s": 500, "prev_track_id": 2})
+        assert _transition_feedback(db) == []
+
+
+def test_reported_play_time_for_the_track_on_air_counts(tmp_path):
+    c, _ = make_client(tmp_path, FakeJev())
+    with c:
+        db = c.app.state.db
+        c.post("/history/played", json={"track_id": 2, "transition": "echo_out", "source": "rules"})
+        _age_last_play(db, 200)
+        c.post("/history/played", json={"track_id": 3, "transition": "quick_cut", "source": "rules",
+                                        "prev_played_s": 120, "prev_track_id": 2})
+        assert [f["value"] for f in _transition_feedback(db)] == [0.2]

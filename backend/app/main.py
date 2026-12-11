@@ -155,6 +155,7 @@ class PlayedBody(BaseModel):
     transition: str | None = None
     source: str | None = None
     prev_played_s: float | None = Field(default=None, ge=0)  # how long the outgoing track really played (pauses left out)
+    prev_track_id: int | None = None  # which track prev_played_s is about, so a late report cannot credit the wrong mix
 
 
 class VoiceBody(BaseModel):
@@ -2040,13 +2041,21 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                       "answer": f"nah on {style}", "reason": "listener skipped within seconds of the mix"})
         return {"style": style, "value": -0.5}
 
-    def learn_from_played_through(set_id: int, played_s: float | None = None) -> None:
+    def learn_from_played_through(set_id: int, played_s: float | None = None,
+                                  played_track_id: int | None = None) -> None:
         """Auto training: a track the listener let run is a soft "fire" on the move that brought it in.
-        Uses the playing time the booth reports (pauses left out), else the time since it started."""
+        Uses the playing time the booth reports (pauses left out) when it names the track on air,
+        never more than the clock allows; otherwise the time since it started."""
         prev = db.last_play(set_id)
         if not prev or prev.get("transition") not in rules.TRANSITION_BARS:
             return
-        ran = played_s if played_s is not None else time.time() - prev["started_at"]
+        wall = time.time() - prev["started_at"]
+        if played_s is not None and played_track_id is not None:
+            if played_track_id != prev["track_id"]:
+                return  # a stale or mismatched report: it is not about the mix on air
+            ran = min(played_s, wall)
+        else:
+            ran = wall
         if ran < PLAYED_THROUGH_S:
             return
         if db.skipped_since(set_id, prev["track_id"], prev["started_at"]):
@@ -2108,7 +2117,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     @app.post("/history/played")
     def history_played(body: PlayedBody) -> dict[str, Any]:
         set_id = ensure_set()
-        learn_from_played_through(set_id, body.prev_played_s)
+        learn_from_played_through(set_id, body.prev_played_s, body.prev_track_id)
         hid = db.add_history(set_id, body.track_id, body.transition, body.source, state.phase)
         state.played += 1
         bus.publish({"type": "played", "track_id": body.track_id, "played": state.played})

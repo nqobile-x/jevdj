@@ -126,8 +126,13 @@ export const api = {
   override: (action: string, track_id: number | null, note?: string) =>
     post<OverrideResult>("/brain/override", { action, track_id, note }),
   recap: () => req<SetRecap>("/set/recap"),
-  played: (track_id: number, transition: string | null, source: string | null, prev_played_s: number | null = null) =>
-    post("/history/played", { track_id, transition, source, ...(prev_played_s !== null ? { prev_played_s } : {}) }),
+  /** prev: how long the track that was on air really played, and which track that was. */
+  played: (track_id: number, transition: string | null, source: string | null,
+    prev: { track_id: number; played_s: number } | null = null) =>
+    post("/history/played", {
+      track_id, transition, source,
+      ...(prev ? { prev_played_s: prev.played_s, prev_track_id: prev.track_id } : {}),
+    }),
   decisions: (limit = 80) => req<Decision[]>(`/decisions?limit=${limit}`),
   voiceLine: (current_id: number | null, next_id: number, mode: "intro" | "next" | "switch" | "ident" | "album_intro" | "album_mid" | "album_outro" = "next") =>
     post<VoiceLine>("/voice/line", { current_id, next_id, mode }),

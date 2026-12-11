@@ -56,6 +56,7 @@ export class AutoDJ {
   private finishTimer: number | null = null;
   private pendingFinish: (() => void) | null = null; // completes the transition in flight, if any
   private pausedDecks: DeckId[] = []; // what media/headphone pause stopped, so play brings back the same
+  private manualFinish: ((early: boolean) => void) | null = null; // lands a MIX button transition early, if one runs
   private busy = false;
   private excluded: number[] = [];
   private tracksSinceVoice = 0;
@@ -247,21 +248,28 @@ export class AutoDJ {
     }, 100);
     const incTrackId = inc.track.id;
     const incTitle = inc.track.title ?? "";
-    window.setTimeout(() => {
+    const outTrackId = out.track.id;
+    const land = (early: boolean) => {
+      if (this.manualFinish !== land) return; // already landed
+      this.manualFinish = null;
+      window.clearTimeout(timer);
       clearInterval(prog);
+      const outPlayed = out.playedSeconds();
       out.stop();
       out.resetAutomation();
+      if (early) inc.resetAutomation(); // cut short: the incoming deck must not keep a half-done fade or bass cut
       this.store.set({
         manualMix: false,
         scheduled: null,
         mixProgress: null,
         lastMix: { style, into: incTitle, rated: null },
       });
-      const outPlayed = out.playedSeconds();
-      void api.played(incTrackId, style, "user", outPlayed).catch(() => undefined);
+      void api.played(incTrackId, style, "user", { track_id: outTrackId, played_s: outPlayed }).catch(() => undefined);
       void api.override("manual_mix", incTrackId, `manual ${choice === "auto" ? `auto: ${style}` : style}`)
         .catch(() => undefined);
-    }, Math.max(0, (sched.end - this.engine.now) * 1000) + 60);
+    };
+    this.manualFinish = land;
+    const timer = window.setTimeout(() => land(false), Math.max(0, (sched.end - this.engine.now) * 1000) + 60);
     return style;
   }
 
@@ -270,7 +278,13 @@ export class AutoDJ {
    * its completion timer can't start the incoming deck again behind the pause.
    */
   pauseAll(): void {
-    if (this.s.status === "mixing") this.pendingFinish?.();
+    if (this.s.status === "mixing" && this.pendingFinish) {
+      this.pendingFinish();
+      // Landed early: the new live deck must not resume with the blend's fade or bass cut still on.
+      const live = this.s.live ? this.decks[this.s.live] : null;
+      live?.resetAutomation();
+    }
+    this.manualFinish?.(true);
     const playing = (["A", "B"] as DeckId[]).filter((id) => this.decks[id].playing);
     if (!playing.length) return;
     this.pausedDecks = playing;
@@ -574,7 +588,8 @@ export class AutoDJ {
     this.excluded = [];
     // How long the previous track really played (pauses left out), so the learning is honest.
     const other = this.decks[deck.id === "A" ? "B" : "A"];
-    const prevPlayed = prevId !== null && other.track?.id === prevId ? other.playedSeconds() : null;
+    const prevPlayed = prevId !== null && other.track?.id === prevId
+      ? { track_id: prevId, played_s: other.playedSeconds() } : null;
     await api.played(id, transition, source, prevPlayed).catch(() => undefined);
     const puristAlbum = !!this.s.album?.active && this.s.album.mode === "purist";
     if (!puristAlbum) {

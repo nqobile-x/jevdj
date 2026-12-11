@@ -333,7 +333,9 @@ export class Deck {
     this.source = src;
     this.anchor(start, offset, this.state.rate, true);
     if (this.slipOrigin?.paused) this.slipOrigin = { ...this.slipOrigin, ctx: start, paused: false };
-    if (this.activeFrom === null) this.activeFrom = start;
+    // Settle the old source's clock (a scheduled one that never started adds nothing), then time this one.
+    this.stopClock();
+    this.activeFrom = start;
     this.store.set({ playing: true });
     this.armEnded();
   }
