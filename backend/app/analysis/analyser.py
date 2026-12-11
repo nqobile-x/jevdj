@@ -10,10 +10,12 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from app.analysis.camelot import PITCH_CLASSES, key_to_camelot
+from app.brain.genres import fold_bpm, tempo_prior
 
 SR = 22050
 HOP = 512
@@ -45,12 +47,34 @@ class TrackAnalysis:
     downbeats: list[float] = field(default_factory=list)
     intro_end: float = 0.0
     outro_start: float = 0.0
+    loudness_db: float = -14.0
+    album: str = ""
+    track_number: int | None = None
+    disc_number: int | None = None
+    year: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 # ---------------------------------------------------------------- metadata
+
+def _parse_leading_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = re.match(r"\s*(\d+)", str(raw))
+    return int(m.group(1)) if m else None
+
+
+def _parse_year(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = re.search(r"\b(19\d{2}|20\d{2}|2100)\b", str(raw))
+    return int(m.group(1)) if m else None
+
+
+_GENERIC_FOLDERS = {"music", "downloads", "streams", "audius", "desktop", "library", "tracks", "songs", "audio", "my music"}
+
 
 def read_tags(path: str) -> dict[str, str]:
     title = artist = genre = ""
@@ -79,6 +103,35 @@ def read_tags(path: str) -> dict[str, str]:
         else:
             title = stem
     return {"title": clean_tag(title), "artist": clean_tag(artist), "genre": genre.strip().lower()}
+
+
+def read_album_tags(path: str) -> dict[str, Any]:
+    """Extract album, track_number, disc_number, and release year from tags or folder structure."""
+    album = ""
+    track_number: int | None = None
+    disc_number: int | None = None
+    year: int | None = None
+    try:
+        from mutagen import File as MutagenFile
+
+        tags = MutagenFile(path, easy=True)
+        if tags is not None and tags.tags is not None:
+            album = (tags.get("album") or [""])[0]
+            track_number = _parse_leading_int((tags.get("tracknumber") or [None])[0])
+            disc_number = _parse_leading_int((tags.get("discnumber") or [None])[0])
+            year = _parse_year((tags.get("date") or tags.get("year") or [None])[0])
+    except Exception:
+        pass
+    stem = Path(path).stem
+    num_m = re.match(r"^(\d{1,3})[\s._-]+(.+)$", stem)
+    if num_m and track_number is None:
+        track_number = int(num_m.group(1))
+    album_clean = clean_tag(album) if album else ""
+    if not album_clean and track_number is not None:
+        parent = Path(path).parent.name
+        if parent and parent.lower() not in _GENERIC_FOLDERS:
+            album_clean = clean_tag(parent)
+    return {"album": album_clean, "track_number": track_number, "disc_number": disc_number, "year": year}
 
 
 def _squash(s: str) -> str:
@@ -172,13 +225,10 @@ def refine_grid(y: np.ndarray, sr: int, period: float, first_beat: float, durati
     return p, fb % p
 
 
-def fold_period(period: float) -> float:
-    bpm = 60.0 / period
-    while bpm < 85:
-        bpm *= 2
-    while bpm > 175:
-        bpm /= 2
-    return 60.0 / bpm
+def fold_period(period: float, genre: str | None = None) -> float:
+    """Fold the beat period into the right tempo octave. With a genre tag the genre's native range
+    wins (drum & bass stays at 174, trap-style hip hop folds to 70-ish); otherwise 85-175 BPM."""
+    return 60.0 / fold_bpm(60.0 / period, genre)
 
 
 def pick_downbeat_phase(grid: np.ndarray, low_onset: np.ndarray, chroma_nov: np.ndarray, sr: int) -> int:
@@ -248,6 +298,10 @@ def infer_genre(
 ) -> str:
     """Infer SA & international club genre when file/stream tags are missing or generic ('youtube', 'tiktok')."""
     blob = f"{title} {artist}".lower()
+    from app.brain.genres import genre_in_text  # local import: brain modules import analysis helpers
+    named = genre_in_text(blob, title=True)
+    if named:
+        return named  # any genre spelled out in the title or artist, not only South African ones
     for kw, g in (
         ("amapiano", "amapiano"),
         ("sgija", "amapiano"),
@@ -281,8 +335,8 @@ def infer_genre(
 
     # Acoustic fingerprint classification by tempo, sub-bass ratio, percussive drive, and vocal density
     if 109.0 <= bpm <= 116.5:
-        if low_ratio >= 0.34 or perc_ratio >= 0.28:
-            return "amapiano"
+        if low_ratio >= 0.34 and perc_ratio >= 0.28:
+            return "amapiano"  # the log drum: heavy sub AND percussive, not just one of them
         return "deep house" if vocal_mean < 0.45 else "afrobeats"
     if 116.5 < bpm <= 122.5:
         return "3-step" if perc_ratio >= 0.38 else "afro house" if low_ratio >= 0.32 else "deep house"
@@ -292,6 +346,8 @@ def infer_genre(
         return "tech house"
     if 86.0 <= bpm < 109.0:
         return "afrobeats" if (98.0 <= bpm <= 108.5 and perc_ratio >= 0.3) else "hip hop" if vocal_mean >= 0.42 else "r&b"
+    if bpm >= 160.0 and perc_ratio >= 0.3 and vocal_mean < 0.42:
+        return "drum & bass"
     if bpm > 138.0:
         return "hip hop" if vocal_mean >= 0.4 else "electronic"
     return "dance"
@@ -344,18 +400,27 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
 
     # Tempo and beat grid from mel onsets of the full mix.
     onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP)
-    tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=HOP, start_bpm=118, units="time")
+    tags = read_tags(path)
+    alb_tags = read_album_tags(path)
+    # The genre tag sets the tracker's tempo prior: drum & bass starts its search near 172, not 118.
+    tempo, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=HOP,
+                                           start_bpm=tempo_prior(tags["genre"]), units="time")
     tempo = float(np.atleast_1d(tempo)[0]) if np.size(tempo) else 120.0
     period, first_beat = fit_grid(np.asarray(beats, dtype=float), tempo)
-    period = fold_period(period)
+    period = fold_period(period, tags["genre"])
     first_beat = first_beat % period
 
     # Beat trackers often lock to offbeat hats/bass. Kicks carry the most sub energy on the beat.
     low_band = freqs < 150
     # Percussive part only: kicks are transients, log-drum and sub-bass notes are tonal (harmonic).
     low_onset = np.maximum(0, np.diff(np.log1p(mag_p[low_band]).sum(axis=0), prepend=0))
-    on_beat = grid_strength(low_onset, np.arange(first_beat, duration, period), sr)
-    off_beat = grid_strength(low_onset, np.arange(first_beat + period / 2, duration, period), sr)
+    # Snares and claps sit on the beat too (the backbeat), while hats and offbeat bass sit between beats.
+    # Their body (150-1500 Hz) breaks the tie when the kick pattern is syncopated (afrobeats, drum & bass).
+    mid_band = (freqs >= 150) & (freqs < 1500)
+    mid_onset = np.maximum(0, np.diff(np.log1p(mag_p[mid_band]).sum(axis=0), prepend=0))
+    beat_onset = low_onset / (low_onset.max() + 1e-9) + 0.6 * mid_onset / (mid_onset.max() + 1e-9)
+    on_beat = grid_strength(beat_onset, np.arange(first_beat, duration, period), sr)
+    off_beat = grid_strength(beat_onset, np.arange(first_beat + period / 2, duration, period), sr)
     if off_beat > on_beat * 1.1:
         first_beat = (first_beat + period / 2) % period
     period, first_beat = refine_grid(y, sr, period, first_beat, duration)
@@ -377,11 +442,13 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     bar_db = per_bar(rms_db, downbeats, duration, sr)
     lo, hi = np.percentile(bar_db, 5), np.max(bar_db)
     energy_bars = np.clip((bar_db - lo) / max(hi - lo, 1e-6), 0, 1)
-    loud = float(np.clip((np.percentile(rms_db, 75) + 30) / 24, 0, 1))
+    loudness_db = float(np.percentile(rms_db, 75)) if len(rms_db) else -14.0
+    loud = float(np.clip((loudness_db + 30) / 24, 0, 1))
     perc_ratio = float(np.sum(mag_p) / (np.sum(mag_p) + np.sum(mag_h) + 1e-9))
     perc_score = float(np.clip((perc_ratio - 0.2) / 0.4, 0, 1))
     bpm = 60.0 / period
-    tempo_score = float(np.clip((bpm - 90) / 50, 0, 1))
+    # Energy scores the felt tempo (85-175), so folding trap to 73 BPM doesn't make it sound calm.
+    tempo_score = float(np.clip((fold_bpm(bpm) - 90) / 50, 0, 1))
     energy = float(np.clip(0.55 * loud + 0.3 * perc_score + 0.15 * tempo_score, 0, 1))
 
     # Vocal density proxy: harmonic spectral flux in 300Hz-3kHz, relative to the track.
@@ -393,7 +460,6 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     vocal_bars = np.clip(bar_flux / max(ref, 1e-9), 0, 1)
 
     intro_end, outro_start = mix_windows(vocal_bars, downbeats, duration)
-    tags = read_tags(path)
 
     return TrackAnalysis(
         path=path,
@@ -422,4 +488,9 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
         downbeats=[round(float(v), 4) for v in downbeats],
         intro_end=round(intro_end, 3),
         outro_start=round(outro_start, 3),
+        loudness_db=round(loudness_db, 2),
+        album=alb_tags["album"],
+        track_number=alb_tags["track_number"],
+        disc_number=alb_tags["disc_number"],
+        year=alb_tags["year"],
     )

@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import type React from "react";
 
 interface Props {
   label: string;
@@ -14,7 +15,7 @@ interface Props {
   autoValue?: number | null;
 }
 
-/** Rotary knob: drag up/down, shift for fine, double-click to reset. */
+/** Rotary knob: drag up/down, shift for fine, double-click to reset. Keyboard: arrows, Page Up/Down, Home/End, 0 or Delete resets. */
 export function Knob({ label, value, min = -1, max = 1, center = 0, color = "#ffb000", size = 40, onChange, format, autoValue = null }: Props) {
   const drag = useRef<{ y: number; v: number } | null>(null);
   const frac = (value - min) / (max - min);
@@ -37,9 +38,30 @@ export function Knob({ label, value, min = -1, max = 1, center = 0, color = "#ff
     return `M ${x1} ${y1} A ${ri} ${ri} 0 ${Math.abs(to - from) > 180 ? 1 : 0} 1 ${x2} ${y2}`;
   };
 
+  const clamp = (v: number) => Math.min(max, Math.max(min, v));
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = (max - min) * (e.shiftKey ? 0.005 : 0.02);
+    const next: Record<string, number> = {
+      ArrowUp: value + step, ArrowRight: value + step, ArrowDown: value - step, ArrowLeft: value - step,
+      PageUp: value + (max - min) * 0.1, PageDown: value - (max - min) * 0.1, Home: min, End: max, Delete: center, "0": center,
+    };
+    if (!(e.key in next)) return;
+    e.preventDefault();
+    e.stopPropagation(); // keep the deck shortcuts from firing while a knob has focus
+    onChange(clamp(next[e.key]));
+  };
+
   return (
     <div
       className="knob"
+      role="slider"
+      tabIndex={0}
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={Number(value.toFixed(3))}
+      aria-valuetext={format ? format(value) : undefined}
+      onKeyDown={onKeyDown}
       title={`${label} (double-click to reset)`}
       onPointerDown={(e) => {
         (e.target as Element).setPointerCapture(e.pointerId);
@@ -48,13 +70,13 @@ export function Knob({ label, value, min = -1, max = 1, center = 0, color = "#ff
       onPointerMove={(e) => {
         if (!drag.current) return;
         const range = (max - min) * (e.shiftKey ? 0.001 : 0.006);
-        onChange(Math.min(max, Math.max(min, drag.current.v + (drag.current.y - e.clientY) * range)));
+        onChange(clamp(drag.current.v + (drag.current.y - e.clientY) * range));
       }}
       onPointerUp={() => (drag.current = null)}
       onDoubleClick={() => onChange(center)}
-      onWheel={(e) => onChange(Math.min(max, Math.max(min, value - Math.sign(e.deltaY) * (max - min) * 0.02)))}
+      onWheel={(e) => onChange(clamp(value - Math.sign(e.deltaY) * (max - min) * 0.02))}
     >
-      <svg width={size} height={size}>
+      <svg width={size} height={size} aria-hidden="true">
         <path d={arc(-135, 135)} stroke="#262b33" strokeWidth={3} fill="none" />
         {Math.abs(angle - centerAngle) > 0.5 && (
           <path d={arc(Math.min(centerAngle, angle), Math.max(centerAngle, angle))} stroke={color} strokeWidth={3} fill="none" />

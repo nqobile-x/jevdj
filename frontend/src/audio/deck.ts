@@ -15,7 +15,7 @@ import type { Engine } from "./engine";
 
 export const KILL_DB = -40;
 
-export type StemMode = "auto" | "full" | "vocal" | "inst";
+export type StemMode = "auto" | "full" | "drums" | "bass" | "vocal" | "inst";
 
 export interface DeckState {
   id: DeckId;
@@ -34,9 +34,11 @@ export interface DeckState {
   loadedAt: number;
   loop: { start: number; end: number } | null;
   hotCues: (number | null)[];
-  fx: { echo: boolean; wash: boolean; roll: boolean };
+  fx: { echo: boolean; wash: boolean; roll: boolean; freeze: boolean; sweep: boolean };
+  rollBeats?: number | null;
+  slip?: boolean;
   stem?: StemMode;
-  stemEffective?: "full" | "vocal" | "inst";
+  stemEffective?: "full" | "drums" | "bass" | "vocal" | "inst";
   fading?: "in" | "out" | null;
   autoPitch?: boolean;
   pitchModeLabel?: string | null;
@@ -86,6 +88,11 @@ export class Deck {
   private fadeTimer: number | null = null;
   private fadeToken = 0;
   private lastSoloEaseAt = -Infinity;
+  private slipOrigin: { ctx: number; pos: number; rate: number; paused?: boolean } | null = null;
+  /** Seconds this track has actually played (pauses left out), for the learning signal. */
+  private activeTotal = 0;
+  private activeFrom: number | null = null;
+  private sweepRaf: number | null = null;
 
   constructor(readonly id: DeckId, private engine: Engine) {
     const ctx = engine.ctx;
@@ -124,7 +131,9 @@ export class Deck {
       id, track: null, loading: false, error: null, playing: false, duration: 0, rate: 1, cue: 0,
       eq: { high: 0, mid: 0, low: 0 }, filter: 0, gain: 1, volume: 1, peaks: null, loadedAt: 0, loop: null,
       hotCues: [null, null, null, null],
-      fx: { echo: false, wash: false, roll: false },
+      fx: { echo: false, wash: false, roll: false, freeze: false, sweep: false },
+      rollBeats: null,
+      slip: false,
       stem: "auto",
       stemEffective: "full",
       fading: null,
@@ -174,6 +183,25 @@ export class Deck {
     for (let i = this.segments.length - 1; i > 0 && this.segments[i].ctx > at; i--) s = this.segments[i - 1];
     if (!this.state.playing || at < s.ctx) return s.pos;
     return Math.max(0, s.pos + (at - s.ctx) * s.rate);
+  }
+
+  /** Seconds the loaded track has really played, not counting pauses. */
+  playedSeconds(): number {
+    const live = this.activeFrom !== null ? Math.max(0, this.engine.now - this.activeFrom) : 0;
+    return this.activeTotal + live;
+  }
+
+  private stopClock(): void {
+    if (this.activeFrom !== null) this.activeTotal += Math.max(0, this.engine.now - this.activeFrom);
+    this.activeFrom = null;
+  }
+
+  /** Where slip mode says the track should be: frozen while paused, moving while playing. */
+  private slipTarget(): number {
+    const o = this.slipOrigin;
+    if (!o) return this.position();
+    if (o.paused || !this.state.playing) return o.pos;
+    return o.pos + Math.max(0, this.engine.now - o.ctx) * o.rate;
   }
 
   /** Playhead in track seconds at context time `at` (handles tempo changes and loops). */
@@ -233,6 +261,8 @@ export class Deck {
     this.stop();
     this.resetAutomation();
     this.lastSoloEaseAt = -Infinity;
+    this.activeTotal = 0;
+    this.activeFrom = null;
     const token = ++this.loadToken;
     this.store.set({ loading: true, error: null, pitchModeLabel: null });
     try {
@@ -247,12 +277,17 @@ export class Deck {
       if (token !== this.loadToken) throw new Error("load superseded");
       this.buffer = buf;
       this.resetAutomation();
+      this.setGain(computeAutoGain(buf, detail.loudness_db));
       this.applyStemProfile("full");
       if (this.state.stem && this.state.stem !== "auto") this.store.set({ stem: "auto" });
       this.anchor(this.engine.now, detail.first_downbeat || 0, 1, true);
+      const hotCues =
+        Array.isArray(detail.hot_cues) && detail.hot_cues.length === 4
+          ? [...detail.hot_cues]
+          : this.buildDefaultHotCues(detail);
       this.store.set({
         track: detail, loading: false, duration: buf.duration, rate: 1, cue: detail.first_downbeat || 0,
-        peaks: computePeaks(buf, 4000), loadedAt: Date.now(), loop: null, hotCues: this.buildDefaultHotCues(detail),
+        peaks: computePeaks(buf, 4000), loadedAt: Date.now(), loop: null, hotCues,
         pitchModeLabel: null,
       });
       return detail;
@@ -265,12 +300,17 @@ export class Deck {
   /** Use an already-decoded buffer (offline pre-listen decks share the live decks' audio). */
   useBuffer(buf: AudioBuffer, detail: TrackDetail, rate = 1): void {
     this.buffer = buf;
+    this.setGain(computeAutoGain(buf, detail.loudness_db));
     this.applyStemProfile("full");
     if (this.state.stem && this.state.stem !== "auto") this.store.set({ stem: "auto" });
     this.anchor(this.engine.now, detail.first_downbeat || 0, rate, true);
+    const hotCues =
+      Array.isArray(detail.hot_cues) && detail.hot_cues.length === 4
+        ? [...detail.hot_cues]
+        : this.buildDefaultHotCues(detail);
     this.store.set({
       track: detail, duration: buf.duration, rate, cue: detail.first_downbeat || 0, loop: null,
-      hotCues: this.buildDefaultHotCues(detail), pitchModeLabel: null,
+      hotCues, pitchModeLabel: null,
     });
   }
 
@@ -292,6 +332,10 @@ export class Deck {
     src.start(start, Math.max(0, offset));
     this.source = src;
     this.anchor(start, offset, this.state.rate, true);
+    if (this.slipOrigin?.paused) this.slipOrigin = { ...this.slipOrigin, ctx: start, paused: false };
+    // Settle the old source's clock (a scheduled one that never started adds nothing), then time this one.
+    this.stopClock();
+    this.activeFrom = start;
     this.store.set({ playing: true });
     this.armEnded();
   }
@@ -311,16 +355,32 @@ export class Deck {
       if (wasFading) this.resetAutomation();
       return;
     }
-    const pos = this.position();
+    let pos = this.position();
+    if (this.rollSlip !== null) {
+      // A held ROLL must not outlive the pause: land where the track would have been.
+      this.rollSlip = null;
+      pos = this.rawPosition();
+      if (this.source) this.source.loop = false;
+      this.store.set({ loop: null, fx: { ...this.state.fx, roll: false }, rollBeats: null });
+    }
+    if (this.slipOrigin && !this.slipOrigin.paused) {
+      this.slipOrigin = { ...this.slipOrigin, pos: this.slipTarget(), ctx: this.engine.now, paused: true };
+    }
     this.killSource();
     this.anchor(this.engine.now, pos, this.state.rate, true);
+    this.stopClock();
     if (wasFading) this.resetAutomation();
     this.store.set({ playing: false });
   }
 
   stop(): void {
     if (this.source) this.source.loop = false;
-    this.store.set({ loop: null, fx: { echo: false, wash: false, roll: false } });
+    this.slipOrigin = null;
+    if (this.sweepRaf !== null) {
+      cancelAnimationFrame(this.sweepRaf);
+      this.sweepRaf = null;
+    }
+    this.store.set({ loop: null, fx: { echo: false, wash: false, roll: false, freeze: false, sweep: false }, rollBeats: null });
     this.pause();
     this.anchor(this.engine.now, this.track?.first_downbeat ?? 0, this.state.rate, true);
   }
@@ -363,6 +423,9 @@ export class Deck {
       const next = [...this.state.hotCues];
       next[index] = snapped;
       this.store.set({ hotCues: next });
+      if (this.state.track) {
+        api.saveHotCues(this.state.track.id, next).catch(() => {});
+      }
       return;
     }
     this.seek(existing);
@@ -374,6 +437,9 @@ export class Deck {
     const next = [...this.state.hotCues];
     next[index] = null;
     this.store.set({ hotCues: next });
+    if (this.state.track) {
+      api.saveHotCues(this.state.track.id, next).catch(() => {});
+    }
   }
 
   jumpBars(bars: number): void {
@@ -574,9 +640,19 @@ export class Deck {
   }
 
   /** Apply an effective stem EQ/filter curve if it differs from the current effective state. */
-  applyStemProfile(eff: "full" | "vocal" | "inst"): void {
+  applyStemProfile(eff: "full" | "drums" | "bass" | "vocal" | "inst"): void {
     if (this.state.stemEffective === eff) return;
-    if (eff === "vocal") {
+    if (eff === "drums") {
+      this.setEq("low", 0.35);
+      this.setEq("mid", -0.95);
+      this.setEq("high", 0.3);
+      this.setFilter(0);
+    } else if (eff === "bass") {
+      this.setEq("low", 0.55);
+      this.setEq("mid", -0.85);
+      this.setEq("high", -1);
+      this.setFilter(-0.68);
+    } else if (eff === "vocal") {
       this.setEq("low", -1);
       this.setEq("mid", 0.45);
       this.setEq("high", -0.35);
@@ -641,6 +717,20 @@ export class Deck {
 
   // ---------------------------------------------------------------- loops
 
+  toggleSlip(): void {
+    const next = !(this.state.slip ?? false);
+    this.store.set({ slip: next });
+    if (next && this.state.loop && !this.slipOrigin && this.rollSlip === null) {
+      // SLIP switched on inside a loop: the track keeps moving underneath from here.
+      this.slipOrigin = { ctx: this.engine.now, pos: this.position(), rate: this.state.rate, paused: !this.playing };
+    } else if (!next && this.slipOrigin) {
+      const target = this.slipTarget();
+      this.slipOrigin = null;
+      this.clearLoop();
+      this.seek(target);
+    }
+  }
+
   /** Loop a beat-exact region (seamless because it is a whole number of beats on the grid). */
   setLoop(start: number, end: number): void {
     this.store.set({ loop: { start, end } });
@@ -652,8 +742,11 @@ export class Deck {
     const t = this.track;
     if (!t) return;
     if (this.state.loop) return this.clearLoop();
-    const bar = 4 * this.beatPeriod;
     const pos = this.position();
+    if (this.state.slip && this.playing && !this.slipOrigin) {
+      this.slipOrigin = { ctx: this.engine.now, pos, rate: this.state.rate, paused: false };
+    }
+    const bar = 4 * this.beatPeriod;
     const start = t.first_downbeat + Math.floor((pos - t.first_downbeat) / bar) * bar;
     this.setLoop(Math.max(0, start), Math.min(this.state.duration, start + bars * bar));
   }
@@ -663,6 +756,11 @@ export class Deck {
     if (this.state.playing) this.anchor(this.engine.now, this.position());
     if (this.source) this.source.loop = false;
     this.store.set({ loop: null });
+    if (this.slipOrigin) {
+      const target = this.slipTarget();
+      this.slipOrigin = null;
+      this.seek(target);
+    }
   }
 
   private applyLoop(src: AudioBufferSourceNode): void {
@@ -708,7 +806,54 @@ export class Deck {
       this.store.set({ loop: null });
       this.seek(slip);
     }
-    this.store.set({ fx: { ...this.state.fx, roll: on } });
+    this.store.set({ fx: { ...this.state.fx, roll: on }, rollBeats: on ? beats : null });
+  }
+
+  /** ECHO FREEZE: latch a 1/2-beat echo loop and mute dry signal while frozen. */
+  fxEchoFreeze(on: boolean): void {
+    const t = this.engine.now;
+    if (on) {
+      this.echoDelay.delayTime.setValueAtTime((this.beatPeriod * 0.5) / this.rate, t);
+      this.echoSend.gain.setTargetAtTime(0.85, t, 0.02);
+      this.echoFeedback.gain.setTargetAtTime(0.94, t, 0.02);
+      this.dry.gain.setTargetAtTime(0, t, 0.025);
+    } else {
+      this.dry.gain.setTargetAtTime(1, t, 0.03);
+      this.echoSend.gain.setTargetAtTime(this.state.fx.echo ? 0.7 : 0, t, 0.04);
+      this.echoFeedback.gain.setTargetAtTime(this.state.fx.echo ? 0.5 : 0.35, t, 0.05);
+      if (!this.state.fx.echo) this.echoFeedback.gain.setTargetAtTime(0, t + (this.beatPeriod * 6) / this.rate, 0.4);
+    }
+    this.store.set({ fx: { ...this.state.fx, freeze: on } });
+  }
+
+  /** FILTER SWEEP / RISER: smooth 2-bar sweep from deep LP (-0.85) up to airy HP (+0.9) while held. */
+  fxSweep(on: boolean): void {
+    if (this.sweepRaf !== null) {
+      cancelAnimationFrame(this.sweepRaf);
+      this.sweepRaf = null;
+    }
+    const t = this.engine.now;
+    if (on) {
+      this.reverbSend.gain.setTargetAtTime(0.45, t, 0.08);
+      const durMs = Math.min(4000, Math.max(1200, ((8 * this.beatPeriod) / this.rate) * 1000));
+      const startMs = performance.now();
+      const step = (nowMs: number) => {
+        const u = Math.min(1, (nowMs - startMs) / durMs);
+        this.setFilter(-0.85 + u * 1.75);
+        if (u < 1 && this.state.fx.sweep) {
+          this.sweepRaf = requestAnimationFrame(step);
+        } else {
+          this.sweepRaf = null;
+        }
+      };
+      this.store.set({ fx: { ...this.state.fx, sweep: true } });
+      this.setFilter(-0.85);
+      this.sweepRaf = requestAnimationFrame(step);
+    } else {
+      this.setFilter(0);
+      if (!this.state.fx.wash) this.reverbSend.gain.setTargetAtTime(0, t, 0.15);
+      this.store.set({ fx: { ...this.state.fx, sweep: false } });
+    }
   }
 
   /** BRAKE: turntable stop over `beats`, then pause and restore the pitch. */
@@ -958,6 +1103,7 @@ export class Deck {
       this.source = null;
       const wasFading = this.cancelFade();
       this.anchor(this.engine.now, this.state.duration, this.state.rate, true);
+      this.stopClock();
       if (wasFading) this.resetAutomation();
       this.store.set({ playing: false });
       this.onEnded?.();
@@ -984,4 +1130,44 @@ export function computePeaks(buf: AudioBuffer, buckets: number): Float32Array[] 
     out[b] = peak;
   }
   return [out];
+}
+
+/**
+ * Compute linear trim gain to bring a track to -14.0 dBFS target RMS.
+ * Uses backend `loudness_db` (p75 RMS) when present, or scans the decoded AudioBuffer directly.
+ */
+export function computeAutoGain(buf: AudioBuffer, loudnessDb?: number | null): number {
+  const TARGET_DB = -14.0;
+  let measuredDb: number | null =
+    loudnessDb !== null && loudnessDb !== undefined && Number.isFinite(loudnessDb) ? loudnessDb : null;
+  if (measuredDb === null) {
+    const chans = Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i));
+    const len = buf.length;
+    const win = Math.max(1, Math.floor(buf.sampleRate * 0.5));
+    const dbSamples: number[] = [];
+    for (let start = 0; start < len; start += win) {
+      const end = Math.min(len, start + win);
+      let sumSq = 0;
+      let count = 0;
+      for (let i = start; i < end; i += 16) {
+        let s = 0;
+        for (const c of chans) s += c[i];
+        s /= chans.length;
+        sumSq += s * s;
+        count++;
+      }
+      if (count > 0) {
+        const rms = Math.sqrt(sumSq / count);
+        const db = 20 * Math.log10(rms + 1e-9);
+        if (db > -60) dbSamples.push(db);
+      }
+    }
+    if (dbSamples.length > 0) {
+      dbSamples.sort((a, b) => a - b);
+      measuredDb = dbSamples[Math.min(dbSamples.length - 1, Math.floor(dbSamples.length * 0.75))];
+    }
+  }
+  if (measuredDb === null) return 1;
+  const linear = Math.pow(10, (TARGET_DB - measuredDb) / 20);
+  return Math.max(0.45, Math.min(1.35, linear));
 }

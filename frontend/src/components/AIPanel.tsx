@@ -2,9 +2,12 @@ import type { AutoState } from "../audio/autodj";
 import type { Soundboard } from "../audio/soundboard";
 import { useEffect, useState } from "react";
 import { api, type CommandResult } from "../api";
-import type { CrateProfile, Decision, LearnedStyle, RadioStatus, SamplerBankItem } from "../types";
+import type { BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, GenreMasteryReport, LearnedStyle, NextChoiceCard, QueueTuner, RadioStatus, SamplerBankItem, TasteDNA } from "../types";
 import { AskDJ } from "./AskDJ";
 import { SetList } from "./SetList";
+
+/** Window event App fires when the server reports a self-improvement check. */
+export const EVOLUTION_EVENT = "nq:evolution";
 
 /** Badge text for who decided: "jev" is the wire name of the AI brain, shown as NQ DJ. */
 const srcLabel = (s: string) => (s === "jev" ? "NQ DJ" : s.toUpperCase());
@@ -14,6 +17,7 @@ const STYLE_LABEL: Record<string, string> = {
   wash_out: "WASH OUT", brake: "BRAKE", loop_roll: "LOOP ROLL", chop: "CHOP", tease: "TEASE", rewind: "REWIND",
   log_drum_swap: "LOG DRUM SWAP", word_play: "WORD PLAY", double_drop: "DOUBLE DROP", siren_spin: "SIREN SPIN",
   stem_mashup: "STEM MASHUP", smart_fade: "SMART FADE", smart_transition: "SMART TRANSITION",
+  breakdown_bridge: "BRK BRIDGE", loop_out: "LOOP OUT",
 };
 
 const KIND_LABEL: Record<string, string> = {
@@ -61,6 +65,19 @@ interface Props {
   listener: string;
   onRename: () => void;
   onListening: (on: boolean) => void;
+  tuner?: QueueTuner;
+  onTuner?: (t: QueueTuner) => void;
+  persona?: DJPersona;
+  onPersona?: (p: DJPersona) => void;
+  chatMessages?: ChatMessage[];
+  onClearChat?: () => void;
+  momentum?: BoothMomentum | null;
+  choices?: NextChoiceCard[];
+  onPickChoice?: (trackId: number) => void;
+  onHypeTap?: () => void;
+  onReload?: () => void;
+  onRoulette?: () => void;
+  rouletteSpinning?: boolean;
 }
 
 function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () => void }) {
@@ -70,6 +87,54 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
   const [profile, setProfile] = useState<CrateProfile | null>(null);
   const [training, setTraining] = useState(false);
   const [trainingSampler, setTrainingSampler] = useState(false);
+  const [evolution, setEvolution] = useState<EvolutionStatus | null>(null);
+  const [mastery, setMastery] = useState<GenreMasteryReport | null>(null);
+  const [trainingAll, setTrainingAll] = useState(false);
+  const [armReset, setArmReset] = useState(false);
+
+  const refreshStyles = () =>
+    api.learning().then((l) => setStyles(l.styles)).catch(() => undefined);
+
+  useEffect(() => {
+    let live = false; // a server event already arrived: it is newer than the first fetch
+    let gone = false;
+    void api.evolution().then((evo) => {
+      if (!live && !gone) setEvolution(evo);
+    }).catch(() => undefined);
+    void api.brainMastery().then(setMastery).catch(() => undefined);
+    const onEvo = (ev: Event) => {
+      live = true;
+      const next = (ev as CustomEvent<EvolutionStatus>).detail;
+      setEvolution((prev) => {
+        // A finished check (kept or rolled back) changes what was learned, so refresh the weights too.
+        if (prev && (next.rollbacks !== prev.rollbacks || next.generation !== prev.generation)) void refreshStyles();
+        return next;
+      });
+    };
+    window.addEventListener(EVOLUTION_EVENT, onEvo);
+    return () => {
+      gone = true;
+      window.removeEventListener(EVOLUTION_EVENT, onEvo);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!armReset) return;
+    const t = window.setTimeout(() => setArmReset(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [armReset]);
+
+  const resetSelfLearning = () => {
+    if (!armReset) {
+      setArmReset(true);
+      return;
+    }
+    setArmReset(false);
+    void api.resetEvolution().then((evo) => {
+      setEvolution(evo);
+      void refreshStyles();
+    }).catch(() => undefined);
+  };
 
   useEffect(() => {
     void api.learning().then((l) => {
@@ -111,6 +176,17 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
       soundboard.applyLearned(r.sampler, r.bank);
     } finally {
       setTrainingSampler(false);
+    }
+  };
+
+  const runTrainAll = async () => {
+    setTrainingAll(true);
+    try {
+      const rep = await api.trainAllGenres();
+      setMastery(rep);
+      void refreshStyles();
+    } finally {
+      setTrainingAll(false);
     }
   };
 
@@ -175,14 +251,115 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
           ))}
         </>
       )}
+      {evolution && <SelfImprovement evo={evolution} armed={armReset} onReset={resetSelfLearning} />}
+      {mastery && (
+        <div className="mastery-card">
+          <div className="mastery-head">
+            <span className="lbl">UNBIASED 37-GENRE MASTERY</span>
+            <span className="mono small ok">
+              {mastery.perfect_genres}/{mastery.total_genres} PERFECT · {mastery.overall_score}% AVG · {mastery.cross_genre_score}% BRIDGE
+            </span>
+            <button
+              className="btn tiny go"
+              disabled={trainingAll}
+              onClick={() => void runTrainAll()}
+              title="Run unbiased training & evaluation loop across all 37 global genres"
+            >
+              {trainingAll ? "TRAINING..." : "TRAIN ALL 37 GENRES"}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="dim small">Preferences and crate training guide NQ DJ's choice. Musical safety rules (keys, tempo) always win.</div>
     </div>
   );
 }
 
-export function AIPanel({ auto, decisions, soundboard, onVeto, onPickAnother, onMixNow, onSwitch, radio, onRate, playedTick, onCommand, canTranscribe, listener, onRename, onListening }: Props) {
+function SelfImprovement({ evo, armed, onReset }: { evo: EvolutionStatus; armed: boolean; onReset: () => void }) {
+  const genreRows = Object.entries(evo.genres).sort((a, b) => b[1].mixes - a[1].mixes).slice(0, 6);
+  const last = evo.history[evo.history.length - 1];
+  const pct = Math.round((evo.window.scored / evo.window.size) * 100);
+  return (
+    <section className="evo" aria-label="Self-improvement">
+      <div className="evo-head">
+        <span className="lbl">SELF-IMPROVEMENT</span>
+        <span className={`evo-mode ${evo.mode}`}>{evo.mode === "cautious" ? "PLAYING IT SAFE" : "LEARNING"}</span>
+        <button className={`btn tiny ${armed ? "warn" : ""}`} onClick={onReset} aria-label={armed ? "Tap again to reset self-learning" : "Reset self-learning"}>
+          {armed ? "TAP AGAIN" : "RESET SELF-LEARNING"}
+        </button>
+      </div>
+      <div className="mono small">
+        GEN <b>{evo.generation}</b> · ROLLBACKS <b>{evo.rollbacks}</b>
+        {evo.baseline !== null && <> · LANDING <b className="ok">{Math.round(evo.baseline * 100)}%</b></>}
+      </div>
+      <div className="evo-window" role="progressbar" aria-label="Mixes until the next self-check"
+        aria-valuemin={0} aria-valuemax={evo.window.size} aria-valuenow={evo.window.scored}>
+        <i style={{ width: `${Math.min(100, pct)}%` }} />
+        <span className="mono small">{evo.window.scored}/{evo.window.size} MIXES TO NEXT SELF-CHECK</span>
+      </div>
+      {last && <div className="dim small">Last check: {last.note}</div>}
+      {genreRows.length > 0 && genreRows.map(([fam, g]) => (
+        <div key={fam} className="learned-row">
+          <span>{fam.toUpperCase()}</span>
+          <span className="mono dim">{g.mixes} mixes · best {STYLE_LABEL[g.best_move] ?? g.best_move}</span>
+          <span className="bias"><i style={{ left: `${50 + g.bonus * 100}%` }} /></span>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function TasteDNAPanel({ momentum, onClose }: { momentum?: BoothMomentum | null; onClose: () => void }) {
+  const [dna, setDna] = useState<TasteDNA | null>(null);
+  useEffect(() => {
+    void api.tasteDna().then(setDna).catch(() => undefined);
+  }, []);
+  if (!dna) return <div className="learned"><div className="dim">Loading Taste DNA...</div></div>;
+  return (
+    <div className="learned taste-dna">
+      <div className="learned-head">
+        <span className="lbl">TASTE DNA · {momentum?.rank ?? "WARM-UP SELECTOR"}</span>
+        <button className="btn tiny" onClick={onClose}>CLOSE</button>
+      </div>
+      <div className="crate-summary mono small">
+        <b>{dna.total_plays} PLAYS</b> · {dna.total_minutes} MIN · <b>{dna.liked_count} LOVED</b> · {dna.album_count} ALBUMS
+        {dna.bpm_range && <> · BPM {dna.bpm_range.min}-{dna.bpm_range.max} (MED {dna.bpm_range.median})</>}
+      </div>
+      {momentum && (
+        <div className="crate-summary mono small">
+          BEST STREAK <b>{momentum.stats.best_streak}</b> · RELOADS <b>{momentum.stats.total_reloads}</b> · SEAMLESS <b>{momentum.stats.total_seamless}</b>
+          {momentum.stats.unlocked.length > 0 && <> · BADGES <b>{momentum.stats.unlocked.length}</b></>}
+        </div>
+      )}
+      {dna.top_genres.length > 0 && (
+        <div className="dna-bars">
+          {dna.top_genres.map((g) => (
+            <div key={g.genre} className="learned-row">
+              <span>{g.genre.toUpperCase()}</span>
+              <span className="mono dim">{g.pct}%</span>
+              <span className="bias"><i style={{ left: "50%", width: `${Math.min(50, g.pct / 2)}%` }} /></span>
+            </div>
+          ))}
+        </div>
+      )}
+      {dna.top_artists.length > 0 && (
+        <div className="dim small">Top artists: {dna.top_artists.map((a) => `${a.artist} (${a.count})`).join(", ")}</div>
+      )}
+    </div>
+  );
+}
+
+const TUNERS: [QueueTuner, string][] = [["balanced", "BAL"], ["familiar", "FAM"], ["discovery", "DISC"], ["deep_cuts", "DEEP"]];
+const PERSONAS: [DJPersona, string][] = [["auto", "AUTO"], ["mc", "MC"], ["host", "HOST"], ["crate_digger", "DIG"], ["chill", "CHILL"]];
+
+export function AIPanel({
+  auto, decisions, soundboard, onVeto, onPickAnother, onMixNow, onSwitch, radio, onRate, playedTick,
+  onCommand, canTranscribe, listener, onRename, onListening, tuner = "balanced", onTuner, persona = "auto", onPersona,
+  chatMessages = [], onClearChat, momentum = null, choices = [], onPickChoice, onHypeTap, onReload, onRoulette, rouletteSpinning = false,
+}: Props) {
   const [showLearned, setShowLearned] = useState(false);
   const [showSet, setShowSet] = useState(false);
+  const [showDna, setShowDna] = useState(false);
   const next = auto.next;
   const plan = auto.plan;
   const canOverride = auto.enabled && auto.status === "ready";
@@ -193,6 +370,7 @@ export function AIPanel({ auto, decisions, soundboard, onVeto, onPickAnother, on
         <span className={`status status-${auto.status}`}>{auto.status.toUpperCase()}</span>
         {auto.message && <span className="dim ellipsis">{auto.message}</span>}
         <span className="spacer" />
+        <button className={`btn tiny ${showDna ? "on" : ""}`} onClick={() => setShowDna((v) => !v)} title="Your live Taste DNA profile">TASTE DNA</button>
         <button className={`btn tiny ${showSet ? "on" : ""}`} onClick={() => setShowSet((v) => !v)} title="What has played in this set">SET LIST</button>
       </header>
 
@@ -250,13 +428,82 @@ export function AIPanel({ auto, decisions, soundboard, onVeto, onPickAnother, on
         <div className="rate-row">
           <span className="lbl">LAST MIX</span>
           <span className="val ellipsis">{auto.lastMix ? `${STYLE_LABEL[auto.lastMix.style] ?? auto.lastMix.style} into ${auto.lastMix.into}` : "-"}</span>
+          {momentum?.last_grade && (
+            <span className="tag grade-pill" title="Live transition grade">
+              {momentum.last_grade.label} {momentum.last_grade.score.toFixed(1)}
+            </span>
+          )}
           <button className={`btn tiny ${auto.lastMix?.rated === 1 ? "on-fire" : ""}`} disabled={!auto.lastMix} onClick={() => onRate(1)} title="That was fire: do more like it">🔥</button>
           <button className={`btn tiny ${auto.lastMix?.rated === -1 ? "on-nah" : ""}`} disabled={!auto.lastMix} onClick={() => onRate(-1)} title="Nah: do less of that">👎</button>
           <button className="btn tiny" onClick={() => setShowLearned((v) => !v)} title="What NQ DJ has learned from your ratings">LEARNED</button>
         </div>
         {showLearned && <Learned soundboard={soundboard} onClose={() => setShowLearned(false)} />}
+        {showDna && <TasteDNAPanel momentum={momentum} onClose={() => setShowDna(false)} />}
         {showSet && <SetList refresh={playedTick} onClose={() => setShowSet(false)} />}
-        <AskDJ onCommand={onCommand} canTranscribe={canTranscribe} listener={listener} onRename={onRename} onListening={onListening} />
+        {auto.enabled && !auto.album?.active && choices.length > 0 && onPickChoice && (
+          <div className="drop-picker" role="group" aria-label="Choose Next Track">
+            <div className="lbl">PICK NEXT DROP</div>
+            <div className="drop-cards">
+              {choices.map((c) => {
+                const picked = auto.next?.track.id === c.track.id;
+                return (
+                  <button
+                    key={c.track.id}
+                    type="button"
+                    className={`drop-card accent-${c.accent} ${picked ? "picked" : ""}`}
+                    onClick={() => onPickChoice(c.track.id)}
+                    title={`${c.track.artist} - ${c.track.title}`}
+                  >
+                    <span className="drop-tag mono">{c.label}{picked ? " · LOCKED" : ""}</span>
+                    <b className="ellipsis">{c.track.title}</b>
+                    <span className="dim small ellipsis">{c.pitch}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+        <div className="booth-react-bar">
+          {onHypeTap && (
+            <button type="button" className="btn tiny go" onClick={onHypeTap} title="Hype up the room and boost Nqobo's energy">
+              🔥 HYPE
+            </button>
+          )}
+          {onReload && (
+            <button type="button" className="btn tiny switch" onClick={onReload} title="Wheel up! Spinback + siren + jump back to the drop (R)">
+              🔄 RELOAD [R]
+            </button>
+          )}
+          {onRoulette && (
+            <button type="button" className={`btn tiny ${rouletteSpinning ? "on" : ""}`} onClick={onRoulette} disabled={rouletteSpinning} title="Spin Vibe Roulette for a surprise crate challenge">
+              {rouletteSpinning ? "🎲 SPINNING..." : "🎲 ROULETTE"}
+            </button>
+          )}
+        </div>
+        {(onTuner || onPersona) && (
+          <div className="ai-tuner-row">
+            {onTuner && (
+              <div className="seg micro" role="group" aria-label="Queue Tuner">
+                <span className="lbl">TUNER</span>
+                {TUNERS.map(([id, lbl]) => (
+                  <button key={id} className={`seg-btn ${tuner === id ? "on" : ""}`} aria-pressed={tuner === id} onClick={() => onTuner(id)}>{lbl}</button>
+                ))}
+              </div>
+            )}
+            {onPersona && (
+              <div className="seg micro" role="group" aria-label="MC Persona">
+                <span className="lbl">MC</span>
+                {PERSONAS.map(([id, lbl]) => (
+                  <button key={id} className={`seg-btn ${persona === id ? "on" : ""}`} aria-pressed={persona === id} onClick={() => onPersona(id)}>{lbl}</button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        <AskDJ
+          onCommand={onCommand} canTranscribe={canTranscribe} listener={listener} onRename={onRename}
+          onListening={onListening} messages={chatMessages} onClearChat={onClearChat}
+        />
         <div className="ai-buttons">
           <button className="btn warn" disabled={!canOverride} onClick={onVeto}>VETO</button>
           <button className="btn" disabled={!canOverride} onClick={onPickAnother}>PICK ANOTHER</button>

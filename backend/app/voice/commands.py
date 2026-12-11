@@ -10,7 +10,7 @@ import random
 import re
 from typing import Any
 
-from app.brain import rules
+from app.brain import genres, moods, rules
 from app.voice.dj_voice import clean_name, spoken_artist, spoken_title
 
 Track = dict[str, Any]
@@ -65,7 +65,33 @@ REPLIES: dict[str, list[str]] = {
                       "Locking in sampler weights from your best tracks{c}."],
     "mix_style": ["Smart song sample mix is on{c}. Jumping hook-to-hook across your crate.",
                   "On it{c}. Switching mix mode to {mix_style}."],
+    "steer_more": ["Say less{c}. Keeping it {genre} from here.", "You got it{c}, {genre} it is. I'll stay in that lane.",
+                   "Lekker{c}. More {genre} coming up."],
+    "steer_less": ["Heard you{c}. No more {genre} for now.", "Sharp{c}, I'll steer clear of {genre}."],
+    "steer_dark": ["Taking it darker{c}. Minor keys, deeper vibe.", "Going moody{c}. Watch this."],
+    "steer_bright": ["Brightening it up{c}. Feel-good energy coming.", "Sunshine mode{c}. Happier keys next."],
+    "steer_up": ["Pushing the tempo up{c}.", "Speeding it up{c}, a few BPM at a time."],
+    "steer_down": ["Easing the tempo down{c}.", "Slowing the pace a touch{c}."],
+    "steer_clear": ["Back to my own read of the room{c}.", "Open lane again{c}. I'll pick what fits."],
+    "whats_next": ["Next up: {title}{by}{c}.", "Coming up next{c}: {title}{by}."],
+    "nothing_next": ["I'm still picking the next one{c}. Give me a second.", "Next track's loading{c}."],
+    "recap": ["{recap}", "Here's the story so far{c}. {recap}"],
+    "why_this": ["{reason}", "Here's my thinking{c}: {reason}"],
+    "set_time": ["We've been going {minutes} minutes{c}, {played} tracks deep.",
+                 "{minutes} minutes in{c}, {played} tracks played. Still going."],
+    "greeting": ["All good on my side{c}. Decks are warm, how's the vibe?", "Feeling the music{c}. You good?"],
+    "thanks": ["Always{c}.", "Any time{c}. That's what I'm here for.", "Sharp sharp{c}."],
+    "love": ["Noted{c}, I'll play more like this.", "You've got taste{c}. I'm remembering that one.",
+             "Fire, right{c}? More of this coming."],
     "who": ["I'm NQ DJ{c}: your DJ, your station, mixing live.", "NQ DJ{c}. I pick the tracks and I ride the faders."],
+    "play_album": ["Locking in the album {album}{c}.", "Starting {album} from the top{c}."],
+    "album_not_found": ["I couldn't find an album matching {query} in your crate{c}."],
+    "album_mode": ["Switched album listening to {album_mode} mode{c}."],
+    "album_stop": ["Stepping out of album mode{c}. Back to live mixing."],
+    "tuner": ["Queue tuner set to {tuner}{c}.", "Got it{c}, leaning into {tuner} picks from here."],
+    "persona": ["Switching mic style to {persona}{c}.", "You got it{c}, {persona} mode on the mic."],
+    "reload": ["PULL IT UP{c}! Running that drop back!", "WHEEL UP{c}! That one deserves a second hit!"],
+    "roulette": ["Spinning the wheel{c} - let's see where the booth lands!", "Vibe roulette locked{c} - watch this pivot!"],
     "unknown": ["I didn't catch that{c}. Try: switch it up, mix now, or play a track by name.",
                 "Say again{c}? You can ask me to switch it up, mix now, or play something."],
 }
@@ -141,6 +167,9 @@ def _sampler_mode(text: str) -> str:
     return "auto"
 
 
+_PRAISE = re.compile(r"\b(?:fire|banger|slaps|lit|heat|hot|a vibe|my jam|my song|so good|amazing|dope|tight)\b")
+
+
 def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[str, Any]:
     """-> {action, ...args}. Actions: mix_now, smart_fade, fade_out, smart_transition, auto_pitch, pick_another,
     switch, pause, play, auto_on, auto_off, fm_on, fm_off, voice_on, voice_off, volume{delta|level},
@@ -151,7 +180,9 @@ def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[
         return {"action": "unknown"}
 
     m = re.search(r"(?:my name is|my name's|call me|i am called|this is|i'm|i am)\s+([\w' -]{2,40})$", t)
-    if m and not _has(t, "play", "mix", "skip"):
+    said = m.group(1) if m else ""
+    is_feeling = said.startswith(("feeling", "in the mood", "so ", "not ", "very ", "really ", "kinda ", "just "))
+    if m and not is_feeling and not moods.match_text(said)[1] and not _has(t, "play", "mix", "skip") and not _PRAISE.search(t):
         name = clean_name(" ".join(w.capitalize() for w in m.group(1).split()[:3]))
         if name:
             return {"action": "set_name", "name": name}
@@ -190,6 +221,36 @@ def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[
         return {"action": "sample_now"}
     if _has(t, "auto off", "stop auto", "manual mode", "i'll mix", "let me mix", "take over"):
         return {"action": "auto_off"}
+    if _has(t, "wheel up", "reload", "pull it up", "run it back", "rewind that"):
+        return {"action": "reload"}
+    if _has(t, "roulette", "spin the wheel", "vibe roulette", "challenge me"):
+        return {"action": "roulette"}
+    if _has(t, "exit album", "stop album", "leave album", "album off"):
+        return {"action": "album_stop"}
+    if _has(t, "purist mode", "gapless mode", "album purist"):
+        return {"action": "album_mode", "mode": "purist"}
+    if _has(t, "listening party", "party mode", "album party"):
+        return {"action": "album_mode", "mode": "party"}
+    if _has(t, "discovery mode", "discover mode", "new music mode"):
+        return {"action": "tuner", "tuner": "discovery"}
+    if _has(t, "familiar mode", "heavy rotation", "my favorites", "my favourites"):
+        return {"action": "tuner", "tuner": "familiar"}
+    if _has(t, "deep cuts", "deep cut mode", "crate dig"):
+        return {"action": "tuner", "tuner": "deep_cuts"}
+    if _has(t, "balanced mode", "normal queue"):
+        return {"action": "tuner", "tuner": "balanced"}
+    if _has(t, "act like an mc", "mc mode", "club mc"):
+        return {"action": "persona", "persona": "mc"}
+    if _has(t, "chill host", "chill mode", "late night host"):
+        return {"action": "persona", "persona": "chill"}
+    if _has(t, "crate digger", "selector mode"):
+        return {"action": "persona", "persona": "crate_digger"}
+    if _has(t, "radio host", "host mode"):
+        return {"action": "persona", "persona": "host"}
+    m_alb = re.search(r"(?:play|put on|start|listen to)\s+(?:the\s+)?album\s+(.+)$", t)
+    if m_alb:
+        return {"action": "play_album", "query": m_alb.group(1).strip(),
+                "mode": "party" if _has(t, "party", "talk") else "purist"}
     if _has(t, "auto on", "start auto", "auto mode", "take the decks", "you mix", "start the set", "start the mix",
             "start mixing", "start the party", "let's go", "lets go"):
         return {"action": "auto_on"}
@@ -204,6 +265,10 @@ def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[
     m = re.search(r"volume (?:to |at )?(\d{1,3})", t)
     if m:
         return {"action": "volume", "level": min(100, int(m.group(1))) / 100}
+
+    conv = _conversation(t, current)
+    if conv:
+        return conv
 
     if _has(t, "switch it up", "switch up", "switch it", "something different", "something new", "something else",
             "change it up", "change the vibe", "change direction", "surprise me", "different genre"):
@@ -253,17 +318,97 @@ def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[
         if hit:
             return {"action": "play_track", "track_id": hit["id"], "title": hit.get("title") or "that one",
                     "artist": hit.get("artist") or ""}
+        fam = genres.genre_in_text(t)
+        if fam:  # "play some amapiano" with no title match: stay in that genre
+            return {"action": "steer", "genre": fam, "mode": "more"}
         return {"action": "not_found", "query": " ".join(_tokens(text)) or "that"}
-    return {"action": "unknown"}
+    return _small_talk(t) or {"action": "unknown"}
+
+
+def _small_talk(t: str) -> dict[str, Any] | None:
+    """Only when nothing else in the message asked for something."""
+    if _has(t, "how are you", "how's it going", "hows it going", "how you doing", "sup", "what's up", "whats up",
+            "howzit", "hello", "hi", "hey", "yo", "hey there", "good morning", "good evening"):
+        return {"action": "greeting"}
+    if _has(t, "thank you", "thanks", "thank u", "appreciate it", "ngiyabonga", "enkosi"):
+        return {"action": "thanks"}
+    return None
+
+
+_LESS = r"(?:no more|less|enough|stop playing|stop with the|not feeling the|tired of|done with|skip the|no)"
+_MORE = r"(?:more|only|stick to|stick with|stay on|stay with|keep it|keep the|nothing but|all|go full|switch to|go)"
+
+
+def _conversation(t: str, current: Track | None) -> dict[str, Any] | None:
+    """Talking to the DJ: requests that steer the next picks, questions about the set, small talk."""
+    fam = genres.genre_in_text(t)
+    if fam:
+        if re.search(rf"\b{_LESS}\b(?:\s+\w+){{0,2}}\s*$", t) or re.search(rf"\b{_LESS}\s+(?:\w+\s+){{0,2}}?{re.escape(fam.split()[0])}", t):
+            return {"action": "steer", "genre": fam, "mode": "less"}
+        if re.search(rf"\b{_MORE}\s+(?:\w+\s+){{0,2}}?{re.escape(fam.split()[0])}", t):
+            return {"action": "steer", "genre": fam, "mode": "only" if _has(t, "only", "nothing but") else "more"}
+    # Mood words count as a request, not a title ("play Dark Horse" stays a track request).
+    mood_ctx = r"(?:something|more|go|get|make it|keep it|bit|little|vibe|feel|mood)"
+    if _has(t, "darker", "deeper", "moodier", "sadder", "in my feels") or re.search(
+            rf"\b{mood_ctx}\s+(?:\w+\s+)?(?:dark|moody|sad|emotional|deep)\b", t):
+        return {"action": "steer", "mood": "dark"}
+    if _has(t, "brighter", "happier", "more uplifting", "feel good", "feel-good", "cheer it up") or re.search(
+            rf"\b{mood_ctx}\s+(?:\w+\s+)?(?:happy|bright|uplifting|sunny|cheerful)\b", t):
+        return {"action": "steer", "mood": "bright"}
+    if _has(t, "faster", "speed it up", "speed up", "tempo up", "up the tempo", "bpm up", "quicker"):
+        return {"action": "steer", "tempo": "up"}
+    if _has(t, "slower", "tempo down", "lower the tempo", "bpm down"):
+        return {"action": "steer", "tempo": "down"}
+    if _has(t, "anything goes", "back to normal", "your choice", "you pick", "you choose", "clear requests",
+            "reset requests", "play anything", "dealer's choice", "do your thing"):
+        return {"action": "steer_clear"}
+    if _has(t, "what's next", "whats next", "what is next", "what's coming", "what is coming", "next up",
+            "what are you playing next", "what will you play next"):
+        return {"action": "whats_next"}
+    if _has(t, "why this", "why did you play", "why did you pick", "why that", "why this song", "why this track",
+            "why did you choose"):
+        return {"action": "why_this"}
+    if _has(t, "recap", "set summary", "sum up the set", "how's the set", "hows the set", "how has the set been",
+            "what have we played", "what did we play", "set so far"):
+        return {"action": "recap"}
+    if _has(t, "how long", "how many tracks", "how many songs"):
+        return {"action": "set_time"}
+    if _has(t, "i love this", "love this", "this is fire", "this slaps", "banger", "what a tune", "great song",
+            "great track", "i like this", "this is hard", "good song"):
+        if current and not _has(t, "turn up", "louder"):
+            return {"action": "love", "track_id": current.get("id"), "title": current.get("title") or "this one",
+                    "artist": current.get("artist") or ""}
+    return None
+
+
+CROWD_READ = [
+    "Two {genre} skips{c}. Heard you, moving on from {genre}.",
+    "Okay{c}, {genre} isn't landing right now. Switching lanes.",
+    "Reading the room{c}: less {genre}, more of what you're feeling.",
+]
+
+
+def crowd_read_line(genre: str, listener: str = "", rng: random.Random | None = None) -> str:
+    return (rng or random).choice(CROWD_READ).format(genre=genre, c=f", {listener}" if listener else "")
 
 
 def reply(cmd: dict[str, Any], listener: str = "", rng: random.Random | None = None) -> str:
     """NQ DJ's spoken answer to a command."""
-    pick = (rng or random).choice(REPLIES.get(cmd["action"], REPLIES["unknown"]))
+    key = cmd["action"]
+    if key == "steer":
+        key = ("steer_" + {"less": "less"}.get(cmd.get("mode") or "", "more")) if cmd.get("genre") else \
+            ("steer_" + cmd["mood"]) if cmd.get("mood") else ("steer_" + cmd.get("tempo", "up"))
+    elif key == "whats_next" and not cmd.get("title"):
+        key = "nothing_next"
+    pick = (rng or random).choice(REPLIES.get(key, REPLIES["unknown"]))
     artist = spoken_artist(cmd.get("artist"))
     return pick.format(
         c=f", {listener}" if listener else "",
         title=spoken_title(cmd.get("title")) or "that one", by=f" by {artist}" if artist else "", name=cmd.get("name", listener),
         query=cmd.get("query", "that"), vibe_line=VIBE_LINES.get(cmd.get("vibe", ""), "On it"),
         shape=cmd.get("shape", "auto"), mode=cmd.get("mode", "auto"), mix_style=cmd.get("mix_style", "sample"),
+        genre=cmd.get("genre", "that"), reason=cmd.get("reason") or "it fit the key, the tempo and the energy",
+        minutes=cmd.get("minutes", 0), played=cmd.get("played", 0), recap=cmd.get("text") or "Nothing to recap yet, we are just getting started.",
+        album=cmd.get("album", "that album"), album_mode=cmd.get("mode", "purist"),
+        tuner=cmd.get("tuner", "balanced").replace("_", " "), persona=cmd.get("persona", "auto").replace("_", " "),
     )

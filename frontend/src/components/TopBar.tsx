@@ -1,5 +1,5 @@
 import { SOUND_PROFILES, type SoundProfile } from "../audio/engine";
-import type { Flair, MixStyle, Phase, Vibe } from "../types";
+import type { AlbumSessionStatus, BoothMode, Flair, MixStyle, MoodStatus, Phase, Vibe } from "../types";
 
 const VIBES: Vibe[] = ["auto", "warm-up", "build", "peak", "cool-down"];
 const MIX_STYLES: [MixStyle, string, string][] = [
@@ -45,6 +45,11 @@ interface Props {
   volume: number;
   onVolume: (v: number) => void;
   onHelp: () => void;
+  album?: AlbumSessionStatus | null;
+  boothMode: BoothMode;
+  onBoothMode: (m: BoothMode) => void;
+  moodMode?: MoodStatus | null;
+  onMood: () => void;
 }
 
 export function TopBar(p: Props) {
@@ -55,13 +60,49 @@ export function TopBar(p: Props) {
       <div className="logo">
         NQ<span>DJ</span>
       </div>
-      <button className={`btn toggle ${p.auto ? "on" : ""}`} onClick={p.onAuto}>
+      <button className={`btn toggle ${p.auto ? "on" : ""}`} onClick={p.onAuto} aria-pressed={p.auto}>
         AUTO: {p.auto ? "ON" : "OFF"}
       </button>
+      <div className="booth-mode-seg" role="group" aria-label="Booth mode">
+        <button
+          type="button"
+          className={`seg-btn ${p.boothMode === "dj" ? "on" : ""}`}
+          aria-pressed={p.boothMode === "dj"}
+          onClick={() => p.onBoothMode("dj")}
+          title="Audio DJ Booth mode: full dual-deck waveforms & tactile mixer"
+        >
+          DJ
+        </button>
+        <button
+          type="button"
+          className={`seg-btn video-tab-btn ${p.boothMode === "video" ? "on" : ""}`}
+          aria-pressed={p.boothMode === "video"}
+          onClick={() => p.onBoothMode("video")}
+          title="Music Video Mix mode: audio-locked music videos, beat-synced VJ transitions & visualizer"
+        >
+          VIDEO
+        </button>
+      </div>
+      <button
+        type="button"
+        className={`btn toggle mood-btn ${p.moodMode?.active ? "on" : ""}`}
+        aria-pressed={!!p.moodMode?.active}
+        onClick={p.onMood}
+        title={p.moodMode?.active && p.moodMode.mood
+          ? `24HR mode: ${p.moodMode.mood.line} (${p.moodMode.source === "stream" ? "best of YouTube Music" : "your crate"}). Click to change mood.`
+          : "24HR mode: tell NQ DJ how you're feeling and it mixes the best music for it, all day"}
+      >
+        24HR{p.moodMode?.active && p.moodMode.mood ? ` · ${p.moodMode.mood.label.toUpperCase()}` : ""}
+      </button>
+      {p.album?.active && (
+        <span className="tag album-pill" title={`${p.album.title ?? "Album"} (${p.album.index + 1}/${p.album.track_count})`}>
+          ALBUM: {p.album.mode.toUpperCase()}
+        </span>
+      )}
       <div className="seg" role="group" aria-label="Vibe">
         <span className="lbl">VIBE</span>
         {VIBES.map((v) => (
-          <button key={v} className={`seg-btn ${p.vibe === v ? "on" : ""}`} onClick={() => p.onVibe(v)}>
+          <button key={v} className={`seg-btn ${p.vibe === v ? "on" : ""}`} aria-pressed={p.vibe === v} onClick={() => p.onVibe(v)}>
             {v === "auto" && p.vibe === "auto" && p.phase ? `AUTO · ${p.phase}` : v}
           </button>
         ))}
@@ -75,7 +116,7 @@ export function TopBar(p: Props) {
       <div className="seg" role="group" aria-label="Mix length">
         <span className="lbl">MIX</span>
         {MIX_STYLES.map(([m, label, tip]) => (
-          <button key={m} className={`seg-btn ${p.mixStyle === m ? "on" : ""}`} title={tip} onClick={() => p.onMixStyle(m)}>{label}</button>
+          <button key={m} className={`seg-btn ${p.mixStyle === m ? "on" : ""}`} aria-pressed={p.mixStyle === m} title={tip} onClick={() => p.onMixStyle(m)}>{label}</button>
         ))}
       </div>
       <label className="seg-compact" title={MIX_STYLES.map(([, label, tip]) => `${label}: ${tip}`).join("\n")}>
@@ -87,7 +128,7 @@ export function TopBar(p: Props) {
       <div className="seg" role="group" aria-label="Flair">
         <span className="lbl">FLAIR</span>
         {FLAIRS.map(([f, label, tip]) => (
-          <button key={f} className={`seg-btn ${p.flair === f ? "on" : ""}`} title={tip} onClick={() => p.onFlair(f)}>{label}</button>
+          <button key={f} className={`seg-btn ${p.flair === f ? "on" : ""}`} aria-pressed={p.flair === f} title={tip} onClick={() => p.onFlair(f)}>{label}</button>
         ))}
       </div>
       <label className="seg-compact" title={FLAIRS.map(([, label, tip]) => `${label}: ${tip}`).join("\n")}>
@@ -96,11 +137,11 @@ export function TopBar(p: Props) {
           {FLAIRS.map(([f, label]) => <option key={f} value={f}>{label}</option>)}
         </select>
       </label>
-      <button className={`btn toggle ${p.autoMatch ? "on" : ""}`} onClick={p.onAutoMatch}
+      <button className={`btn toggle ${p.autoMatch ? "on" : ""}`} onClick={p.onAutoMatch} aria-pressed={p.autoMatch}
         title="AUTO MATCH: loaded tracks sync tempo, start on the beat, and the beat lock keeps them in phase">
         MATCH: {p.autoMatch ? "ON" : "OFF"}
       </button>
-      <button className={`btn toggle ${p.voice ? "on" : ""}`} onClick={p.onVoice}>
+      <button className={`btn toggle ${p.voice ? "on" : ""}`} onClick={p.onVoice} aria-pressed={p.voice}>
         VOICE: {p.voice ? "ON" : "OFF"}
       </button>
       <button className={`btn toggle fm ${p.fm ? "on" : ""}`} onClick={p.onFm} aria-pressed={p.fm}

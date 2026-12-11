@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type CommandResult } from "../api";
+import type { ChatMessage } from "../types";
 
 interface Props {
   /** Carry out a typed or spoken request. Resolves with what NQ DJ understood and answered. */
@@ -9,6 +10,8 @@ interface Props {
   listener: string;
   onRename: () => void;
   onListening: (on: boolean) => void;
+  messages?: ChatMessage[];
+  onClearChat?: () => void;
 }
 
 type SpeechRec = { lang: string; interimResults: boolean; maxAlternatives: number; start: () => void; stop: () => void;
@@ -24,17 +27,24 @@ function browserRecognizer(): SpeechRec | null {
  * Voice mode: talk to NQ DJ (hold the mic) or type. "switch it up", "mix now", "play some gqom",
  * "turn it up", "louder", "radio mode", "what's playing", "call me Thandi"...
  */
-export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListening }: Props) {
+export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListening, messages = [], onClearChat }: Props) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [rec, setRec] = useState(false);
   const [last, setLast] = useState<{ heard: string; reply: string; ok: boolean } | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
   const media = useRef<{ recorder: MediaRecorder; stream: MediaStream; chunks: Blob[] } | null>(null);
   const speech = useRef<SpeechRec | null>(null);
   const canRecord = canTranscribe && !!navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined";
   const canSpeech = !canRecord && !!((window as unknown as Record<string, unknown>).SpeechRecognition
     ?? (window as unknown as Record<string, unknown>).webkitSpeechRecognition);
+
+  useEffect(() => {
+    if (threadRef.current) {
+      threadRef.current.scrollTop = threadRef.current.scrollHeight;
+    }
+  }, [messages.length]);
 
   // "/" jumps to the box from anywhere.
   useEffect(() => {
@@ -127,8 +137,35 @@ export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListenin
     ? "Hold and talk to NQ DJ: switch it up, mix now, play some gqom, louder, radio mode..."
     : "Talking needs GROQ_API_KEY in .env (speech-to-text). Typing works everywhere, offline too.";
 
+  const latestChips = [...messages].reverse().find((m) => m.role === "dj" && m.chips?.length)?.chips ?? [];
+
   return (
     <div className="ask">
+      {messages.length > 0 && (
+        <div className="chat-thread" ref={threadRef}>
+          {messages.slice(-16).map((m) => (
+            <div key={m.id} className={`chat-bubble ${m.role}`}>
+              <span className="chat-role mono">{m.role === "user" ? (listener || "YOU").toUpperCase() : "NQ DJ"}</span>
+              <span className="chat-text">{m.text}</span>
+              {m.action && m.action !== "chat" && m.action !== "unknown" && (
+                <span className="tag">{m.action.replace(/_/g, " ").toUpperCase()}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {latestChips.length > 0 && (
+        <div className="chat-chips">
+          {latestChips.map((ch) => (
+            <button key={ch} type="button" className="chat-chip" disabled={busy} onClick={() => void send(ch)}>
+              {ch}
+            </button>
+          ))}
+          {onClearChat && messages.length > 0 && (
+            <button type="button" className="chat-chip dim" onClick={onClearChat} title="Clear chat history">CLEAR</button>
+          )}
+        </div>
+      )}
       <div className="ask-row">
         <button
           className={`btn tiny mic ${rec ? "rec" : ""}`} disabled={!(canRecord || canSpeech) || busy} title={micTitle}
@@ -142,7 +179,7 @@ export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListenin
         </button>
         <input
           ref={input} className="search ask-input" value={text} maxLength={300} disabled={busy}
-          placeholder={`Ask NQ DJ${listener ? `, ${listener}` : ""}: "switch it up", "play some gqom", "radio mode"...`}
+          placeholder={`Talk to NQ DJ${listener ? `, ${listener}` : ""}: "play album...", "discovery mode", "how's the vibe?"...`}
           aria-label="Ask NQ DJ"
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") void send(text); if (e.key === "Escape") e.currentTarget.blur(); }}
@@ -150,9 +187,9 @@ export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListenin
         <button className="btn tiny go" disabled={busy || !text.trim()} onClick={() => void send(text)}>{busy ? "..." : "SEND"}</button>
         <button className="btn tiny" onClick={onRename} title="Change the name NQ DJ calls you">{listener ? listener.toUpperCase() : "YOUR NAME"}</button>
       </div>
-      {last && (
+      {last && messages.length === 0 && (
         <div className={`ask-last ellipsis ${last.ok ? "" : "bad"}`} title={last.reply}>
-          {last.heard && <span className="dim">“{last.heard}” → </span>}{last.reply}
+          {last.heard && <span className="dim">"{last.heard}" → </span>}{last.reply}
         </div>
       )}
     </div>

@@ -12,14 +12,14 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from app.brain import rules
+from app.brain import genres, rules
 from app.brain.cards import track_card, vocal_profile
 
 log = logging.getLogger("nqdj.jev")
 
 SMOOTHNESS_LEVELS = ["clashing", "noticeable but okay", "smooth", "seamless"]
 STYLE_CRITERIA = {
-    "long_blend": "32-bar EQ swap with the bass swapped at bar 16. Best for same genre and close BPM.",
+    "long_blend": "Long EQ blend (16-64 bars, set by the genre) with the bass swapped halfway. Best for same genre and close BPM: house, techno, amapiano, trance.",
     "quick_cut": "4-bar cut on a downbeat. Best for a big energy change or clashing keys.",
     "filter_fade": "High-pass sweep out over 16 bars. Best for a genre change.",
     "echo_out": "Echo/delay tail on the outgoing track, then drop the new one on its drop. Best at the end of a peak.",
@@ -36,6 +36,8 @@ STYLE_CRITERIA = {
     "stem_mashup": "Stem Mashup (Acapella + Instrumental): 16-bar live mashup that isolates the outgoing song's vocal hook (cutting its sub-bass & highs) and rides it over the incoming song's instrumental groove and bassline.",
     "smart_fade": "Smart Fade: 16-bar beat-synced studio fade-in and fade-out. Incoming S-curves in with tucked bass, swaps bass cleanly on bar 8, then sweeps outgoing out through a 3/4-beat dub echo, reverb wash, high-pass sweep, and smooth level curve.",
     "smart_transition": "Smart Transition + Auto Pitch: 16-bar adaptive hybrid mix. Automatically locks & glides pitch across both decks to bridge BPM gaps seamlessly, carves vocal/harmonic EQ pockets when vocals or keys overlap, swaps bass with a 2-beat tension lift on bar 8, and exits through a 3/4 dub-echo + wash tail.",
+    "breakdown_bridge": "Breakdown Bridge: 16-bar melodic/electronic handoff. Sweeps outgoing into a reverb wash while incoming builds underneath with lows killed, then slams the full bass swap on bar 12 as the incoming drop hits.",
+    "loop_out": "Loop Out: 8-bar tight tail loop on the outgoing track (2-4 bars) with a rising high-pass and echo tail, buying clean rhythmic room for the incoming record to enter on the one.",
 }
 PHASE_CRITERIA = [
     "warm-up: relaxed, groovy, lower energy",
@@ -112,11 +114,13 @@ class JevBrain:
             "last_tracks": context.get("last_cards", []),
             "recent_user_overrides": context.get("overrides", []),
             "dj_taste": (
-                "World-class universal resident DJ (amapiano, private school piano, sgija, 3-step, afro house, gqom, "
-                "afrobeats, deep house, tech house, hip hop, drill, r&b, pop, electronic). Adapt seamlessly to ANY "
+                "World-class open-format DJ with no home genre: hip hop, r&b, afrobeats, amapiano, house, techno, "
+                "trance, psytrance, hardstyle, drum & bass, dubstep, UK garage, jersey club, phonk, disco, dancehall, latin, "
+                "pop, rock, soul & funk, jazz, lo-fi, ambient, desi, arabic, gospel, maskandi, country, classical and everything between. "
+                "Play each genre the way its own best DJs do (see genre_playbook) and adapt seamlessly to ANY "
                 "music the listener plays: prioritise harmonic Camelot key flow (0-1 step), tight BPM lock (including "
-                "half/double-time bridges for hip-hop/d&b), vocal-vs-instrumental complementarity (pair vocal-led tracks "
-                "with groove/instrumental tracks for clean stem mashups), and smooth energy progression."
+                "half/double-time bridges and airlock stepping tracks across wide tempo gaps), vocal-vs-instrumental "
+                "complementarity, and rollercoaster energy waves (never fatigue the room with endless peak bangers; breathe when needed)."
             ),
             "listener_taste": context.get("taste_text") or "no listening history yet",
             "trained_crate_profile": context.get("crate_profile") or "universal library & stream station",
@@ -152,7 +156,15 @@ class JevBrain:
             log.warning("NQ DJ next-track failed: %s", exc)
             fallback_reason = f"NQ DJ unavailable: {_short(exc)}"
 
-        chosen = rules.pick_next(current, cands, phase, context.get("taste"))
+        chosen = rules.pick_next(
+            current, cands, phase, context.get("taste"),
+            recent_energies=context.get("recent_energies"),
+            target_bpm=context.get("target_bpm"),
+            tuner=context.get("tuner", "balanced"),
+            play_counts=context.get("play_counts"),
+            liked_ids=context.get("liked_ids"),
+            recent_artists=context.get("recent_artists"),
+        )
         d = self._log({
             "set_id": set_id, "kind": "next_track", "source": "rules", "question": question,
             "options": [track_card(t) for t in cands[:5]], "answer": _title(chosen),
@@ -211,13 +223,14 @@ class JevBrain:
         flair: str = "smooth",
         learned: dict[str, dict[str, float]] | None = None,
         rng: Any = None,
+        explore: float = 0.12,
     ) -> dict[str, Any]:
         eff_mix = rules.resolve_mix_style(a, b, phase, mix_style)
         eff_flair = rules.resolve_flair(a, b, phase, flair)
         mix_label = f"auto ({eff_mix})" if mix_style == "auto" else mix_style
         flair_label = f"auto ({eff_flair})" if flair == "auto" else flair
         bonus = {s: v["bonus"] for s, v in (learned or {}).items()}
-        rule_style = rules.pick_style(a, b, phase, recent_styles, mix_style, flair, bonus, rng)
+        rule_style = rules.pick_style(a, b, phase, recent_styles, mix_style, flair, bonus, rng, explore)
         default = rules.plan_transition(a, b, rule_style, start_s=start_s, mix_style=mix_style, flair=flair, rng=rng,
                                         phase=phase)
         # NQ DJ chooses only among moves that suit this pair at this flair level (guards stay in rules).
@@ -229,16 +242,20 @@ class JevBrain:
             "set_phase": phase,
             "tempo_change_needed": f"{(default.rate - 1) * 100:+.1f}%",
             "key_compatibility": rules.key_relation(a, b),
+            "genre_playbook": genres.playbook(a, b),
             "planned_mix_point": f"bar {default.out_bar} of the outgoing track",
             "outgoing_vocal_density_at_mix_point (0-1)": vocal_profile(a, default.out_bar, 8),
             "last_transition_styles": recent_styles or [],
             "flair": flair_label,
             "listener_ratings_of_moves": feedback,
             "creative_brief": (
-                f"Mix like a world-class local & international resident DJ across any genre: vary the moves (never repeat "
+                f"Mix like a world-class resident DJ across any global genre: vary the moves (never repeat "
                 f"the last 2 styles), use stem_mashup when the outgoing track has a strong vocal hook and the incoming "
                 f"track has a clean instrumental/groove intro in a compatible key, use log_drum_swap for amapiano/3-step/afro-house "
-                f"bassline handoffs, word_play when leaving a hip-hop/r&b/vocal hook, double_drop at peak energy when keys match, "
+                f"bassline handoffs, breakdown_bridge for melodic/trance/psytrance drop alignments, loop_out when an outro is short, "
+                f"word_play when leaving a hip-hop/r&b/vocal hook, double_drop at peak energy when keys match, "
+                f"follow the genre_playbook (long blends for club music, cuts and echo outs for song-based records, "
+                f"hide a genre switch instead of blending two grooves), "
                 f"and keep the energy locked for the {phase} phase. Mix style: {mix_label}."
             ),
         }

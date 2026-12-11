@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { OrderShape, OrderStatus, TrackSummary } from "../types";
+import type { AlbumGroup, AlbumSessionStatus, OrderShape, OrderStatus, SessionPreset, TrackSummary } from "../types";
+import { AlbumsPanel } from "./AlbumsPanel";
 import { AudiusPanel, type SourceStatus } from "./AudiusPanel";
 import { fmtTime } from "./DeckView";
 import { OrderStrip } from "./OrderStrip";
 import { StreamPanel } from "./StreamPanel";
 
-export type LibraryTab = "mine" | "audius" | "stream";
+export type LibraryTab = "mine" | "albums" | "audius" | "stream";
 
 interface Props {
   tracks: TrackSummary[];
@@ -29,6 +30,17 @@ interface Props {
   onStation: (query: string | null, genre: string | null, source?: "audius" | "stream") => void;
   order: OrderStatus | null;
   onOrder: (active: boolean, shape?: OrderShape, pinNextId?: number) => void;
+  onReorderQueue?: (ids: number[]) => void;
+  album?: AlbumSessionStatus | null;
+  onStartLocalAlbum?: (alb: AlbumGroup, mode: "purist" | "party", startIndex?: number, crossfadeS?: number) => void;
+  onStartOnlineAlbum?: (url: string, title: string, artist: string, mode: "purist" | "party", crossfadeS?: number) => void;
+  onAutoMixCollection?: (url: string, title: string, artist: string, kind: "album" | "playlist", startIndex?: number) => void;
+  onStartForYouMix?: () => void;
+  onSetAlbumMode?: (mode?: "purist" | "party", crossfadeS?: number) => void;
+  onStopAlbum?: () => void;
+  onToggleLike?: (trackId: number) => void;
+  onPushQueue?: (trackId: number, position: "next" | "end") => void;
+  onStartSession?: (presetId: string) => void;
 }
 
 type SortKey = "artist" | "title" | "bpm" | "camelot" | "energy" | "duration" | "genre";
@@ -57,10 +69,16 @@ export function Library(p: Props) {
   const [matchOnly, setMatchOnly] = useState(false);
   const [tab, setTab] = useState<LibraryTab>("mine");
   const [sourceFilter, setSourceFilter] = useState<"all" | "local" | "streams">("all");
+  const [crate, setCrate] = useState<string>("all");
   const [deletedIds, setDeletedIds] = useState<Set<number>>(() => new Set());
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [presets, setPresets] = useState<SessionPreset[]>([]);
   const ordered = !!p.order?.active;
   const planPos = useMemo(() => new Map((p.order?.active ? p.order.items : []).map((i) => [i.id, i])), [p.order]);
+
+  useEffect(() => {
+    void api.sessionPresets().then(setPresets).catch(() => undefined);
+  }, [tracks.length]);
 
   useEffect(() => {
     setDeletedIds((prev) => {
@@ -81,10 +99,53 @@ export function Library(p: Props) {
     return visibleTracks;
   }, [visibleTracks, sourceFilter]);
 
+  const smartCrates = useMemo(() => {
+    const crates: { id: string; label: string; count: number }[] = [
+      { id: "all", label: "ALL CRATE", count: visibleTracks.length },
+    ];
+    if (refCamelot && refBpm) {
+      const harmCount = visibleTracks.filter(
+        (t) => camelotDist(refCamelot, t.camelot) <= 1 && Math.abs(t.bpm / refBpm - 1) <= 0.08,
+      ).length;
+      crates.push({ id: "harmonic", label: "HARMONIC", count: harmCount });
+    }
+    const warm = visibleTracks.filter((t) => t.energy < 0.45).length;
+    const groove = visibleTracks.filter((t) => t.energy >= 0.45 && t.energy < 0.72).length;
+    const peak = visibleTracks.filter((t) => t.energy >= 0.72).length;
+    if (warm > 0) crates.push({ id: "warmup", label: "WARMUP", count: warm });
+    if (groove > 0) crates.push({ id: "groove", label: "GROOVE", count: groove });
+    if (peak > 0) crates.push({ id: "peak", label: "PEAK", count: peak });
+
+    const genreCounts = new Map<string, number>();
+    for (const t of visibleTracks) {
+      const g = (t.genre || "").trim();
+      if (g) genreCounts.set(g, (genreCounts.get(g) ?? 0) + 1);
+    }
+    const topGenres = [...genreCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4);
+    for (const [g, cnt] of topGenres) {
+      crates.push({ id: `genre:${g}`, label: g.toUpperCase(), count: cnt });
+    }
+    return crates;
+  }, [visibleTracks, refCamelot, refBpm]);
+
   const rows = useMemo(() => {
     const needle = q.trim().toLowerCase();
     let list = filtered.filter((t) =>
       !needle || `${t.artist} ${t.title} ${t.genre} ${t.camelot} ${Math.round(t.bpm)}`.toLowerCase().includes(needle));
+    if (crate === "harmonic" && refCamelot && refBpm) {
+      list = list.filter((t) => camelotDist(refCamelot, t.camelot) <= 1 && Math.abs(t.bpm / refBpm - 1) <= 0.08);
+    } else if (crate === "warmup") {
+      list = list.filter((t) => t.energy < 0.45);
+    } else if (crate === "groove") {
+      list = list.filter((t) => t.energy >= 0.45 && t.energy < 0.72);
+    } else if (crate === "peak") {
+      list = list.filter((t) => t.energy >= 0.72);
+    } else if (crate.startsWith("genre:")) {
+      const g = crate.slice(6).toLowerCase();
+      list = list.filter((t) => (t.genre || "").trim().toLowerCase() === g);
+    }
     if (matchOnly && refCamelot && refBpm) {
       list = list.filter((t) => camelotDist(refCamelot, t.camelot) <= 1 && Math.abs(t.bpm / refBpm - 1) <= 0.08);
     }
@@ -137,6 +198,8 @@ export function Library(p: Props) {
         <span className="tabs">
           <button className={`tab tab-mine ${tab === "mine" ? "on" : ""}`} onClick={() => { setTab("mine"); p.onTab("mine"); }}
             title="AUTO mixes your saved library crate">LIBRARY</button>
+          <button className={`tab tab-albums ${tab === "albums" ? "on" : ""}`} onClick={() => { setTab("albums"); p.onTab("albums"); }}
+            title="Listen to full albums front to back (Purist gapless or Listening Party with MC)">ALBUMS</button>
           <button className={`tab tab-audius ${tab === "audius" ? "on" : ""}`} onClick={() => { setTab("audius"); p.onTab("audius"); }}
             title="AUTO mixes Audius tracks from your search (free, legal, artist-uploaded)">AUDIUS</button>
           <button className={`tab tab-stream ${tab === "stream" ? "on" : ""}`} onClick={() => { setTab("stream"); p.onTab("stream"); }}
@@ -151,8 +214,9 @@ export function Library(p: Props) {
             ? `● SMART ORDER ${p.order?.shape === "auto" ? `AUTO->${(p.order.resolved_shape ?? "journey").toUpperCase()}` : (p.order?.shape ?? "AUTO").toUpperCase()}`
             : "SMART ORDER"}
         </button>
-        {tab === "audius" ? <span className="dim">AUTO mixes from Audius - pick a genre or search an artist</span>
-          : tab === "stream" ? <span className="dim">Search YouTube Music or paste a YouTube / TikTok URL to mix</span>
+        {tab === "albums" ? <span className="dim">Full album listening - Purist gapless or Listening Party with NQ DJ</span>
+          : tab === "audius" ? <span className="dim">AUTO mixes from Audius - pick a genre or search an artist</span>
+          : tab === "stream" ? <span className="dim">Search YouTube Music tracks, albums &amp; playlists - paste any link to auto-mix</span>
           : <>
         <div className="lib-filter-pills" role="group" aria-label="Library source filter">
           <button
@@ -198,6 +262,38 @@ export function Library(p: Props) {
         )}
         </>}
       </header>
+      {tab === "mine" && presets.length > 0 && visibleTracks.length > 0 && (
+        <div className="daylist-bar" role="group" aria-label="Daylist Live Sessions">
+          <span className="lbl">DAYLIST</span>
+          {presets.slice(0, 4).map((pr) => (
+            <button
+              key={pr.id}
+              type="button"
+              className="daylist-pill"
+              title={pr.subtitle}
+              onClick={() => p.onStartSession?.(pr.id)}
+            >
+              <b>{pr.title}</b>
+            </button>
+          ))}
+        </div>
+      )}
+      {tab === "mine" && visibleTracks.length > 0 && (
+        <div className="crate-bar" role="group" aria-label="Smart Crates">
+          <span className="lbl">CRATES</span>
+          {smartCrates.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              className={`crate-pill ${crate === c.id ? "active" : ""}`}
+              onClick={() => setCrate((cur) => (cur === c.id && c.id !== "all" ? "all" : c.id))}
+            >
+              <span>{c.label}</span>
+              <span className="mono dim">{c.count}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {ordered && p.order && (
         <OrderStrip
           order={p.order}
@@ -207,10 +303,35 @@ export function Library(p: Props) {
           onPinNext={(tid) => p.onOrder(true, p.order?.shape ?? "auto", tid)}
           onMixIn={p.onMixIn}
           onReoptimize={() => p.onOrder(true, p.order?.shape ?? "auto")}
+          onReorderQueue={p.onReorderQueue}
+        />
+      )}
+      {tab === "albums" && (
+        <AlbumsPanel
+          album={p.album ?? null}
+          onStartLocal={(alb, mode, idx, xf) => p.onStartLocalAlbum?.(alb, mode, idx, xf)}
+          onStartOnline={(url, title, artist, mode, xf) => p.onStartOnlineAlbum?.(url, title, artist, mode, xf)}
+          onAutoMixCollection={(url, title, artist, kind) => p.onAutoMixCollection?.(url, title, artist, kind)}
+          onSetMode={(m, xf) => p.onSetAlbumMode?.(m, xf)}
+          onStop={() => p.onStopAlbum?.()}
+          onError={p.onError}
         />
       )}
       {tab === "audius" && <AudiusPanel status={p.sourceStatus} onLoad={onLoad} onMixIn={p.onMixIn} onError={p.onError} onStation={(q, g) => p.onStation(q, g, "audius")} refCamelot={refCamelot} refBpm={refBpm} />}
-      {tab === "stream" && <StreamPanel status={p.sourceStatus} onLoad={onLoad} onMixIn={p.onMixIn} onError={p.onError} onStation={(q, g, src) => p.onStation(q, g, src)} refCamelot={refCamelot} refBpm={refBpm} />}
+      {tab === "stream" && (
+        <StreamPanel
+          status={p.sourceStatus}
+          onLoad={onLoad}
+          onMixIn={p.onMixIn}
+          onError={p.onError}
+          onStation={(q, g, src) => p.onStation(q, g, src)}
+          onAutoMixCollection={p.onAutoMixCollection}
+          onStartOnlineAlbum={p.onStartOnlineAlbum}
+          onStartForYou={p.onStartForYouMix}
+          refCamelot={refCamelot}
+          refBpm={refBpm}
+        />
+      )}
       {tab === "mine" && scan?.running && (
         <div className="scanbar"><div style={{ width: `${scan.total ? (scan.done / scan.total) * 100 : 0}%` }} /><span>{scan.current}</span></div>
       )}
@@ -278,6 +399,22 @@ export function Library(p: Props) {
                     <td className="num mono dim">{fmtTime(t.duration).slice(0, -2)}</td>
                     <td className="dim">{t.genre}</td>
                     <td className="num row-actions">
+                      <button
+                        type="button"
+                        className={`btn-like ${t.liked ? "on" : ""}`}
+                        aria-pressed={!!t.liked}
+                        aria-label={`${t.liked ? "Unlike" : "Like"} ${t.title}`}
+                        onClick={(e) => { e.stopPropagation(); p.onToggleLike?.(t.id); }}
+                        title={t.liked ? "Unlike track" : "Heart track (feeds Taste DNA & Familiar mode)"}
+                      >
+                        {t.liked ? "♥" : "♡"}
+                      </button>
+                      {p.onPushQueue && (
+                        <>
+                          <button className="btn tiny" onClick={() => p.onPushQueue?.(t.id, "next")} title="Play Next in queue">+NEXT</button>
+                          <button className="btn tiny" onClick={() => p.onPushQueue?.(t.id, "end")} title="Add to end of queue">+Q</button>
+                        </>
+                      )}
                       {p.onSampleSong && (
                         <button
                           className="btn tiny sb-lib-sample"
@@ -294,6 +431,7 @@ export function Library(p: Props) {
                         LOAD
                       </button>
                       <button
+                        aria-label={`Remove ${t.title}`}
                         type="button"
                         className="btn-del"
                         title="Remove track from crate"

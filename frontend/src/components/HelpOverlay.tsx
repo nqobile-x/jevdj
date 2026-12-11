@@ -4,6 +4,7 @@ const SHORTCUTS: [string, string][] = [
   ["Shift + A", "AUTO on / off"],
   ["M", "Mix now (AUTO, when the next mix is ready)"],
   ["N", "Pick another next track"],
+  ["R", "Wheel up / reload the drop (spinback + siren + jump to hook)"],
   ["1 - 6", "Soundboard: horn, siren, log drum, whistle, laser, 808"],
   ["7 - 0", "Smart chunks & song ad-libs: vocal, beat, mashup, smart ad-lib"],
   ["/", "Ask NQ DJ: type a request (or hold TALK and say it)"],

@@ -1,5 +1,5 @@
 import type {
-  CrateProfile, Decision, Flair, Health, HistoryRow, LearnedStyle, MixStyle, NextResponse, OrderShape, OrderStatus, RadioStatus, SamplerBankItem, SamplerMode, ServerEvent, SongSamplePick, TrackDetail, TrackSummary, TransitionPlan, Vibe, VoiceLine,
+  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, GenreMasteryReport, Health, HistoryRow, LearnedStyle, MixStyle, MoodOption, MoodOptions, MoodStartResult, MoodStatus, NextChoiceCard, NextResponse, OnlineCollection, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TasteSuggestions, TrackDetail, TrackSummary, TransitionPlan, Vibe, VideoStatus, VoiceLine,
 } from "./types";
 
 export const API = "/api";
@@ -19,6 +19,41 @@ export interface CommandResult {
   active?: boolean;
   mode?: SamplerMode;
   mix_style?: MixStyle;
+  genre?: string;
+  steer?: SteerState;
+  chips?: string[];
+  tuner?: QueueTuner;
+  persona?: DJPersona;
+  album?: AlbumSessionStatus;
+  mood?: MoodOption;
+  mood_source?: "stream" | "library";
+  first_track_id?: number | null;
+  radio?: RadioStatus;
+  order?: OrderStatus;
+}
+
+/** The DJ may answer a skip on its own: two skips of one genre and it moves on, and says so. */
+export interface OverrideResult {
+  id: number;
+  decision_id: number;
+  steer?: SteerState;
+  say?: string;
+}
+
+export interface SetRecap {
+  tracks: number;
+  minutes: number;
+  genres: string[];
+  text: string;
+}
+
+export interface SteerState {
+  focus: string | null;
+  avoid: string[];
+  mood: "dark" | "bright" | null;
+  tempo: "up" | "down" | null;
+  summary: string;
+  active: boolean;
 }
 
 export interface AudiusTrack {
@@ -77,6 +112,8 @@ export const api = {
   setMixStyle: (mix_style: MixStyle) => post("/set/mix-style", { mix_style }),
   grid: (id: number, shift_s: number, source: "user" | "beatlock") =>
     post<TrackDetail>(`/library/${id}/grid`, { shift_s, source }),
+  saveHotCues: (id: number, hot_cues: (number | null)[]) =>
+    post<TrackDetail>(`/library/${id}/cues`, { hot_cues }),
   openFolder: () => post<{ opened: string }>("/library/open-folder"),
   libraryErrors: () => req<TrackSummary[]>("/library?errors=true").then((l) => l.filter((t) => (t as TrackSummary & { error?: string }).error)),
   /** Upload files into MUSIC_DIR with progress (0..1). */
@@ -92,18 +129,24 @@ export const api = {
       xhr.send(form);
     }),
   override: (action: string, track_id: number | null, note?: string) =>
-    post("/brain/override", { action, track_id, note }),
-  played: (track_id: number, transition: string | null, source: string | null) =>
-    post("/history/played", { track_id, transition, source }),
+    post<OverrideResult>("/brain/override", { action, track_id, note }),
+  recap: () => req<SetRecap>("/set/recap"),
+  /** prev: how long the track that was on air really played, and which track that was. */
+  played: (track_id: number, transition: string | null, source: string | null,
+    prev: { track_id: number; played_s: number } | null = null) =>
+    post("/history/played", {
+      track_id, transition, source,
+      ...(prev ? { prev_played_s: prev.played_s, prev_track_id: prev.track_id } : {}),
+    }),
   decisions: (limit = 80) => req<Decision[]>(`/decisions?limit=${limit}`),
-  voiceLine: (current_id: number | null, next_id: number, mode: "intro" | "next" | "switch" | "ident" = "next") =>
+  voiceLine: (current_id: number | null, next_id: number, mode: "intro" | "next" | "switch" | "ident" | "album_intro" | "album_mid" | "album_outro" = "next") =>
     post<VoiceLine>("/voice/line", { current_id, next_id, mode }),
   history: () => req<HistoryRow[]>("/history"),
   profile: () => req<{ name: string; needs_name: boolean }>("/profile"),
   setProfile: (name: string) => post<{ name: string; needs_name: boolean; reply: VoiceLine }>("/profile", { name }),
   /** speak=false: the answer text comes back at once; fetch its audio with say() while the action runs. */
-  command: (text: string, current_id: number | null, speak = false) =>
-    post<CommandResult>("/voice/command", { text, current_id, speak }),
+  command: (text: string, current_id: number | null, speak = false, next_id: number | null = null) =>
+    post<CommandResult>("/voice/command", { text, current_id, speak, next_id }),
   say: (text: string) => post<VoiceLine>("/voice/say", { text }),
   transcribe: (audio: Blob) => {
     const form = new FormData();
@@ -123,6 +166,7 @@ export const api = {
   order: () => req<OrderStatus>("/set/order"),
   setOrder: (active: boolean, shape: OrderShape | null, current_id: number | null, pin_next_id: number | null = null) =>
     post<OrderStatus>("/set/order", { active, shape, current_id, pin_next_id }),
+  setOrderQueue: (ids: number[]) => post<OrderStatus>("/set/order/queue", { ids }),
   feedback: (value: 1 | -1, style: string, note?: string) =>
     post<{ learned: Record<string, LearnedStyle> }>("/feedback", { kind: "transition", value, style, note }),
   samplerFeedback: (value: 1 | -1, style: string, note?: string) =>
@@ -143,6 +187,8 @@ export const api = {
   samplerPick: (body: { current_id?: number | null; track_id?: number | null; mode?: SamplerMode | null } = {}) =>
     post<SongSamplePick>("/sampler/pick", body),
   resetLearning: () => post("/learning/reset"),
+  evolution: () => req<EvolutionStatus>("/brain/evolution"),
+  resetEvolution: () => post<EvolutionStatus>("/brain/evolution/reset"),
   alternatives: (from_id: number, to_id: number, start_s: number | null, exclude: string[]) =>
     post<TransitionPlan[]>("/brain/alternatives", { from_id, to_id, start_s, exclude }),
   prelistenLog: (body: { score: number; style: string; issues: string[]; fixes: string[]; beat_error_ms: number | null;
@@ -156,6 +202,46 @@ export const api = {
     track_id: number | null = null,
     slice_s: number | null = null,
   ) => post<{ decision_id: number }>("/brain/soundboard", { pad, label, source, reason, mode, track_id, slice_s }),
+  albums: () => req<AlbumGroup[]>("/albums"),
+  searchOnlineAlbums: (q: string) => req<OnlineCollection[]>(`/sources/albums/search?q=${encodeURIComponent(q)}&limit=10`),
+  searchOnlinePlaylists: (q: string) => req<OnlineCollection[]>(`/sources/playlists/search?q=${encodeURIComponent(q)}&limit=12`),
+  resolveStreamCollection: (url: string) => req<OnlineCollection>(`/sources/stream/collection?url=${encodeURIComponent(url)}`),
+  startCollectionMix: (body: { url: string; title?: string; artist?: string; kind?: "album" | "playlist"; auto_order?: boolean; shape?: OrderShape; start_index?: number }) =>
+    post<{ radio: RadioStatus; first_track_id: number | null; title: string; artist: string; kind: string; track_count: number; order: OrderStatus }>("/radio/collection", body),
+  startForYouMix: () =>
+    post<{ radio: RadioStatus; first_track_id: number | null; seeds: string[]; label: string; order: OrderStatus }>("/radio/for-you"),
+  moodOptions: () => req<MoodOptions>("/mood/options"),
+  startMood: (body: { mood?: string; text?: string; source?: "auto" | "stream" | "library"; genre?: string }) =>
+    post<MoodStartResult>("/mood/start", body),
+  stopMood: () => post<MoodStatus>("/mood/stop"),
+  tasteSuggestions: () => req<TasteSuggestions>("/taste/suggestions"),
+  albumStatus: () => req<AlbumSessionStatus>("/album"),
+  startAlbum: (body: { track_ids?: number[]; album_url?: string; title?: string; artist?: string; mode?: "purist" | "party"; crossfade_s?: number; start_index?: number }) =>
+    post<AlbumSessionStatus>("/album/start", body),
+  setAlbumMode: (body: { mode?: "purist" | "party"; crossfade_s?: number }) => post<AlbumSessionStatus>("/album/mode", body),
+  stopAlbum: () => post<AlbumSessionStatus>("/album/stop"),
+  toggleLike: (trackId: number) => post<TrackSummary>(`/library/${trackId}/like`),
+  tasteDna: () => req<TasteDNA>("/taste/dna"),
+  setTuner: (tuner: QueueTuner) => post<{ tuner: QueueTuner }>("/set/tuner", { tuner }),
+  setPersona: (persona: DJPersona) => post<{ persona: DJPersona }>("/set/persona", { persona }),
+  sessionPresets: () => req<SessionPreset[]>("/sessions/presets"),
+  startSession: (preset_id: string) => post<{ preset: SessionPreset; vibe: Vibe; tuner: QueueTuner; steer: SteerState; message: string }>("/sessions/start", { preset_id }),
+  pushQueue: (track_id: number, position: "next" | "end") => post<OrderStatus>("/set/queue/push", { track_id, position }),
+  chatHistory: (limit = 40) => req<ChatMessage[]>(`/voice/chat?limit=${limit}`),
+  clearChat: () => req<{ ok: boolean }>("/voice/chat", { method: "DELETE" }),
+  checkProactive: (body: { current_id: number | null; previous_id?: number | null; speak?: boolean }) =>
+    post<ProactiveReply>("/brain/proactive", body),
+  nextChoices: (body: { current_id: number | null; history: number[]; exclude?: number[] }) =>
+    post<NextChoiceCard[]>("/brain/choices", body),
+  boothMomentum: () => req<BoothMomentum>("/booth/momentum"),
+  boothEvent: (body: { kind: string; score?: number; style?: string; detail?: string }) =>
+    post<BoothMomentum>("/booth/event", body),
+  spinRoulette: () => post<RouletteResult>("/booth/roulette"),
+  videoStatus: (id: number, quality = 720) => req<VideoStatus>(`/video/${id}/status?quality=${quality}`),
+  prepareVideo: (id: number, quality = 720) => post<VideoStatus>(`/video/${id}/prepare?quality=${quality}`),
+  videoUrl: (id: number) => `${API}/video/${id}`,
+  brainMastery: () => req<GenreMasteryReport>("/brain/mastery"),
+  trainAllGenres: () => post<GenreMasteryReport>("/brain/train-all-genres"),
 };
 
 /** Reconnecting WebSocket for /events. */

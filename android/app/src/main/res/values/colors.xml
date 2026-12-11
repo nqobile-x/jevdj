@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="obsidian_bg">#07090D</color>
+    <color name="obsidian_surface">#0E131B</color>
+    <color name="obsidian_elevated">#151C28</color>
+    <color name="obsidian_border">#222D3D</color>
+    <color name="amber_deck_a">#F59E0B</color>
+    <color name="cyan_deck_b">#06B6D4</color>
+    <color name="emerald_match">#10B981</color>
+    <color name="crimson_peak">#EF4444</color>
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_muted">#8A96A8</color>
+</resources>

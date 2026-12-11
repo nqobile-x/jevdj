@@ -3,9 +3,13 @@ export type Phase = Exclude<Vibe, "auto">;
 export type TransitionStyle =
   | "long_blend" | "quick_cut" | "filter_fade" | "echo_out" | "wash_out" | "brake" | "loop_roll"
   | "chop" | "tease" | "rewind" | "log_drum_swap" | "word_play" | "double_drop" | "siren_spin" | "stem_mashup"
-  | "smart_fade" | "smart_transition";
+  | "smart_fade" | "smart_transition" | "breakdown_bridge" | "loop_out";
 export type MixStyle = "auto" | "radio" | "club" | "quick" | "sample";
 export type Flair = "auto" | "smooth" | "creative" | "turnt";
+export type QueueTuner = "balanced" | "familiar" | "discovery" | "deep_cuts";
+export type DJPersona = "auto" | "mc" | "host" | "crate_digger" | "chill";
+export type BoothMode = "dj" | "video";
+export type VideoFxMode = "auto" | "fade" | "wipe" | "flash" | "zoom" | "split" | "glitch";
 export type DeckId = "A" | "B";
 
 export type TrackSource = "audius" | "youtube" | "tiktok";
@@ -27,25 +31,36 @@ export interface TrackSummary {
   energy: number;
   intro_end: number;
   outro_start: number;
+  loudness_db?: number | null;
   source?: TrackSource | null;
   permalink?: string | null;
+  artwork?: string | null;
+  album?: string | null;
+  track_number?: number | null;
+  disc_number?: number | null;
+  year?: number | null;
+  liked?: boolean | number;
 }
 
 export interface TrackDetail extends TrackSummary {
   energy_bars: number[];
   vocal_bars: number[];
   downbeats: number[];
+  hot_cues?: (number | null)[] | null;
 }
 
 export interface NextResponse {
   track: TrackSummary;
-  source: "jev" | "rules" | "order";
+  source: "jev" | "rules" | "order" | "album";
   confidence: number | null;
   reason: string;
   fallback: string | null;
   decision_ids: number[];
   phase: Phase;
   candidates: number;
+  album_index?: number;
+  album_total?: number;
+  album_mode?: "purist" | "party";
 }
 
 export interface TransitionPlan {
@@ -64,6 +79,25 @@ export interface TransitionPlan {
   loop?: { start_s: number; end_s: number; bars: number } | null;
   pre?: { type: "run_it_back"; bar: number; jump_to_s: number; bars: number } | null;
   edit?: { at_s: number; to_s: number; from_bar: number; to_bar: number } | null;
+}
+
+export interface EvolutionGeneration {
+  id: number;
+  ts: number;
+  n: number;
+  success: number;
+  verdict: "kept" | "rolled_back";
+  note: string | null;
+}
+
+export interface EvolutionStatus {
+  generation: number;
+  rollbacks: number;
+  mode: "steady" | "cautious";
+  window: { scored: number; size: number };
+  baseline: number | null;
+  genres: Record<string, { mixes: number; best_move: string; bonus: number }>;
+  history: EvolutionGeneration[];
 }
 
 export interface LearnedStyle {
@@ -152,9 +186,151 @@ export interface Health {
   vibe: Vibe;
   mix_style?: MixStyle;
   flair?: Flair;
+  tuner?: QueueTuner;
+  persona?: DJPersona;
+  album?: AlbumSessionStatus;
+  momentum?: BoothMomentum;
   app?: string;
   listener?: string;
   needs_name?: boolean;
+}
+
+export interface NextChoiceCard {
+  tag: "smooth" | "lift" | "wildcard";
+  label: string;
+  accent: "cyan" | "amber" | "hot";
+  pitch: string;
+  track: TrackSummary;
+}
+
+export interface TransitionGrade {
+  label: string;
+  score: number;
+  style: string;
+  detail?: string;
+}
+
+export interface BoothStats {
+  best_streak: number;
+  total_seamless: number;
+  total_reloads: number;
+  total_bridges: number;
+  total_albums: number;
+  total_hypes: number;
+  total_roulettes: number;
+  unlocked: string[];
+}
+
+export interface BoothMomentum {
+  hype: number;
+  streak: number;
+  rank: string;
+  last_grade: TransitionGrade | null;
+  stats: BoothStats;
+  newly_unlocked?: { id: string; label: string }[];
+}
+
+export interface RouletteResult {
+  id: string;
+  label: string;
+  detail: string;
+  vibe: Vibe;
+  tuner: QueueTuner;
+  mix_style: MixStyle;
+  mc_line: string;
+  momentum: BoothMomentum;
+}
+
+export interface AlbumGroup {
+  key: string;
+  title: string;
+  artist: string;
+  year?: number | null;
+  artwork?: string | null;
+  track_count: number;
+  duration_s: number;
+  tracks: TrackSummary[];
+}
+
+export interface AlbumSessionStatus {
+  active: boolean;
+  title: string | null;
+  artist: string | null;
+  mode: "purist" | "party";
+  crossfade_s: number;
+  track_ids: number[];
+  pending_count: number;
+  index: number;
+  track_count: number;
+  artwork: string | null;
+  year: number | null;
+}
+
+export interface SessionPreset {
+  id: string;
+  title: string;
+  subtitle: string;
+  vibe: Vibe;
+  tuner: QueueTuner;
+  steer_genre?: string | null;
+  steer_mood?: "dark" | "bright" | null;
+  track_count: number;
+}
+
+export interface TasteDNA {
+  total_plays: number;
+  total_minutes: number;
+  bpm_range: { min: number; median: number; max: number } | null;
+  top_keys: { camelot: string; count: number }[];
+  top_genres: { genre: string; count: number; pct: number }[];
+  top_artists: { artist: string; count: number }[];
+  loved_tracks: TrackSummary[];
+  top_moves: ({ style: string; up: number; down: number; n: number; bonus: number })[];
+  liked_count: number;
+  album_count: number;
+  recent_searches?: string[];
+  bpm_zones?: number[];
+  suggested_queries?: string[];
+}
+
+export interface OnlineCollection {
+  id: string;
+  browse_id?: string | null;
+  title: string;
+  artist: string;
+  kind: "album" | "playlist";
+  year?: number | null;
+  subtitle?: string | null;
+  artwork?: string | null;
+  url: string;
+  track_count: number;
+  tracks?: import("./api").AudiusTrack[];
+}
+
+export interface TasteSuggestions {
+  queries: string[];
+  recent_searches: string[];
+  bpm_zones: number[];
+  top_artists: string[];
+  top_genres: string[];
+}
+
+export interface ChatMessage {
+  id: number;
+  ts: number;
+  set_id?: number | null;
+  role: "user" | "dj";
+  text: string;
+  action?: string | null;
+  chips: string[];
+}
+
+export interface ProactiveReply {
+  should_speak: boolean;
+  trigger: string | null;
+  text: string;
+  chips: string[];
+  audio?: VoiceLine | null;
 }
 
 /** One played track in the set history (title etc. are null once a track has been removed). */
@@ -187,7 +363,51 @@ export type ServerEvent =
   | { type: "flair"; flair: Flair }
   | { type: "source_progress"; source: string; id: string; stage: string; title?: string; track_id?: number; error?: string }
   | ({ type: "radio" } & RadioStatus)
-  | ({ type: "order" } & OrderStatus);
+  | ({ type: "mood" } & MoodStatus)
+  | ({ type: "order" } & OrderStatus)
+  | ({ type: "album" } & AlbumSessionStatus)
+  | { type: "tuner"; tuner: QueueTuner }
+  | { type: "persona"; persona: DJPersona }
+  | { type: "like"; track_id: number; liked: boolean }
+  | ({ type: "evolution" } & EvolutionStatus)
+  | { type: "chat"; message: ChatMessage }
+  | ({ type: "momentum" } & BoothMomentum)
+  | { type: "video_ready"; track_id: number; video_url: string }
+  | { type: "video_error"; track_id: number; error: string };
+
+export interface VideoStatus {
+  track_id: number;
+  ready: boolean;
+  preparing: boolean;
+  has_local_video: boolean;
+  video_url: string | null;
+  error: string | null;
+  upgrading?: boolean; // an HD copy is downloading while the current one plays
+  quality?: number | null; // height being served (null = your own video file)
+  requested_quality?: number;
+}
+
+/** Music video heights the stage can ask for. */
+export type VideoQuality = 480 | 720 | 1080 | 1440 | 2160;
+
+export interface GenreMasteryItem {
+  score: number;
+  signature_pct: number;
+  clash_safe: boolean;
+  variety: number;
+  best_move: string;
+}
+
+export interface GenreMasteryReport {
+  rounds?: number;
+  overall_score: number;
+  perfect_genres: number;
+  total_genres: number;
+  target_score: number;
+  cross_genre_score: number;
+  lowest_genre: { genre: string; score: number };
+  genres: Record<string, GenreMasteryItem>;
+}
 
 export type OrderShape = "auto" | "journey" | "build" | "peak" | "wave" | "chill";
 
@@ -231,4 +451,37 @@ export interface VoiceLine {
   audio_url: string | null;
   /** No natural voice available right now: show the line, do not read it in a robot voice. */
   silent?: boolean;
+}
+
+export interface MoodOption {
+  id: string;
+  label: string;
+  line: string;
+  vibe: Vibe;
+  tuner: QueueTuner;
+}
+
+/** 24HR mood mode: a station of the best music for how the listener feels, all day. */
+export interface MoodStatus {
+  active: boolean;
+  mood: MoodOption | null;
+  source: "stream" | "library" | null;
+  genre: string | null;
+  started_at: number | null;
+}
+
+export interface MoodOptions {
+  greeting: string;
+  suggested: string;
+  moods: MoodOption[];
+  current: MoodStatus;
+}
+
+export interface MoodStartResult extends MoodStatus {
+  confidence: number;
+  seeds: string[];
+  first_track_id: number | null;
+  radio: RadioStatus;
+  order: OrderStatus;
+  message: string;
 }

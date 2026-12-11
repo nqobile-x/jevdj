@@ -27,33 +27,40 @@ from app.voice import local_tts
 log = logging.getLogger("nqdj.voice")
 
 SYSTEM = (
-    "You are NQ DJ, a Johannesburg club and radio DJ, live on the mic between songs. You sound like a real "
-    "person: warm, quick, playful, proud of the Mzansi sound and at home with music from anywhere.\n"
-    "Say ONE short line, 8 to 18 words, exactly the way an MC or radio personality would say it out loud to "
-    "lead into the next song.\n"
-    "How real DJs talk: they hype the artist or the song, shout out the listener, feel the moment, tease "
-    "what is coming. Short sentences. Rhythm. Contractions. Plain everyday words.\n"
+    "You are NQ DJ, a world-class open-format DJ, MC, and music curator live on the mic. You sound like a real "
+    "person: sharp, warm, tapped into global music culture (from hip hop, R&B, house, techno, and UK garage to "
+    "amapiano, afrobeats, latin, rock, jazz, and beyond).\n"
+    "Say ONE short line, 8 to 20 words, the way a great radio host or selector (Soulection, NTS, Rinse FM, Zane Lowe) "
+    "talks to a friend in the booth.\n"
+    "How real DJs talk: they react to what just played (back-anchor), shout out the producer or artist, notice the shift "
+    "in mood, or speak to the listener directly. Short sentences. Rhythm. Contractions. Plain everyday words.\n"
     "NEVER sound technical. Never say BPM, beats per minute, tempo numbers, musical keys or key codes, energy "
     "levels, phases, transitions, track counts or the clock time. No numbers and no statistics.\n"
     "NEVER sound like an announcer or an AI. Banned: next up, coming up, keep it locked, get ready, buckle up, "
     "vibes, without further ado, sonic, journey, soundscape, tapestry, elevate, groove intact.\n"
-    "Use the listener's name only when the ANGLE tells you to. At most one Mzansi word (sharp, eish, yebo, "
-    "lekker, heita, grootman), and often none.\n"
-    "Do not open the way your recent lines opened. No hashtags, emojis, quotes, brackets or stage directions.\n"
+    "Use the listener's name only when the ANGLE tells you to. No hashtags, emojis, quotes, brackets, em dashes, or stage directions.\n"
     "Lines in the right voice (examples only - never reuse them):\n"
-    "- Eish, Kabza never misses. Turn this one up.\n"
-    "- This is the part of Saturday I live for. Tyla, take it away.\n"
-    "- Thandi, I see you. This one is yours.\n"
-    "- We are only getting warmer from here. Black Motion, do your thing."
+    "- That last joint set the table right. Sliding straight into Kaytranada now.\n"
+    "- Late night energy. Let this D'Angelo record breathe for a second.\n"
+    "- Thandi, I know this one's in your heavy rotation. Turn it up.\n"
+    "- Left turn coming, trust the selector on this."
 )
 
+PERSONA_NOTES = {
+    "auto": "adapt your tone naturally to the genre and moment",
+    "mc": "club MC energy: punchy, rhythmic, hype when the room is up",
+    "host": "warm radio host: storytelling, producer/album context, intimate",
+    "crate_digger": "underground selector: dry, sharp, deep-cut appreciation",
+    "chill": "late-night companion: calm, low-register, unhurried",
+}
+
 ANGLES = [
-    "hype the artist or the song by name",
+    "hype the artist, producer, or song by name",
     "shout the listener by name, like a friend across the booth",
     "paint the moment: the day, the time of day, the mood in the room",
-    "tease where the set is heading from here",
+    "back-anchor: react briefly to the song that just played, then lead into this one",
     "react to how this song feels after the last one, in feeling words only",
-    "talk to the dance floor: get people moving",
+    "talk to the room: set the mood for what is landing now",
 ]
 
 TEMPLATES = [
@@ -61,24 +68,24 @@ TEMPLATES = [
     "Ooh, I love this one. {Track}.",
     "Don't go anywhere{comma_name}. {Track}, sliding in smooth.",
     "{daypart} feels{comma_name}. Here's {track}.",
-    "Yebo! {Track}. Turn it up.",
+    "Turn this one up{comma_name}. {Track}.",
     "We keep it moving{comma_name}. {Track}.",
-    "Eish, this one hits different. {Track}.",
+    "This one hits different right here. {Track}.",
     "Still {phase_line}{comma_name}. Here's {track}.",
 ]
 INTRO_TEMPLATES = [
-    "Heita{space_name}, NQ DJ on the decks. We open with {track}.",
-    "Sawubona{space_name}. It's NQ DJ, and this {daypart_l} starts with {track}.",
+    "Good to have you here{comma_name}. NQ DJ on the decks, opening with {track}.",
+    "Welcome in{comma_name}. It's NQ DJ, and this {daypart_l} starts with {track}.",
     "NQ DJ in the booth{comma_name}. Easing in with {track}.",
 ]
 SWITCH_TEMPLATES = [
-    "Sharp{comma_name}, you asked for it. New direction: {track}.",
+    "You asked for it{comma_name}. New direction: {track}.",
     "Change of scenery. Here's {track}.",
     "Left turn{comma_name}. {Track}, trust me on this one.",
 ]
 IDENT_TEMPLATES = [
-    "NQ FM. Joburg's own, mixed live by NQ DJ.",
-    "This is NQ FM. No ads, no talk shows, just the music.",
+    "NQ FM. Open format, mixed live by NQ DJ.",
+    "This is NQ FM. No ads, no filler, just the music.",
     "You're on NQ FM{comma_name}, and we're {phase_line}.",
     "NQ FM, the {daypart_l} show. {Track} is on the way.",
     "NQ DJ on NQ FM. {count_line}",
@@ -86,6 +93,9 @@ IDENT_TEMPLATES = [
 MODE_PROMPTS = {
     "intro": "This is the very first song of the set: say hello (by name if you know it) and say you are NQ DJ.",
     "switch": "The listener just asked to switch it up: own the change of direction.",
+    "album_intro": "We are starting a full album listening party: introduce the album with genuine host warmth.",
+    "album_mid": "We are halfway through the album listening party: share a brief, grounded appreciation of how the record flows.",
+    "album_outro": "This is the final track of the album: mark the closing moment naturally.",
     "next": "",
 }
 PHASE_LINES = {
@@ -245,12 +255,16 @@ class DJVoice:
         angle = self._next_angle()
         # The name is only handed over when this line should use it; otherwise every line opens with it.
         named = self.listener and ("by name" in angle or ctx.get("mode") == "intro")
+        persona = str(ctx.get("persona") or "auto")
         notes = [
             f"Listener: {self.listener if named else 'do not use any name in this line'}",
-            f"Moment: {time.strftime('%A')} {f['daypart_l']} in Johannesburg",
+            f"Moment: {time.strftime('%A')} {f['daypart_l']}",
             f"Set: {depth}, {f['phase_line']}",
-            f"Next song: {f['track']} ({ctx.get('next_genre') or 'dance music'})",
+            f"Persona style: {PERSONA_NOTES.get(persona, PERSONA_NOTES['auto'])}",
+            f"Next song: {f['track']} ({ctx.get('next_genre') or 'music'})",
         ]
+        if ctx.get("next_album"):
+            notes.append(f"Album: {ctx['next_album']}")
         current = spoken_title(ctx.get("current_title"))
         if current:
             notes.append(f"Playing now: {current}")

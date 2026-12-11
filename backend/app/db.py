@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-_JSON_COLS = {"energy_bars", "vocal_bars", "downbeats"}
+_JSON_COLS = {"energy_bars", "vocal_bars", "downbeats", "hot_cues"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tracks (
@@ -27,7 +28,23 @@ CREATE TABLE IF NOT EXISTS tracks (
     source_id TEXT,
     permalink TEXT,
     artwork TEXT,
-    hidden INTEGER NOT NULL DEFAULT 0
+    hidden INTEGER NOT NULL DEFAULT 0,
+    loudness_db REAL,
+    hot_cues TEXT,
+    album TEXT,
+    track_number INTEGER,
+    disc_number INTEGER,
+    year INTEGER,
+    liked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    set_id INTEGER,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    action TEXT,
+    chips TEXT
 );
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,6 +88,16 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS brain_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    start_id INTEGER NOT NULL,
+    end_id INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    success REAL NOT NULL,
+    verdict TEXT NOT NULL,
+    note TEXT
+);
 CREATE TABLE IF NOT EXISTS overrides (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -79,16 +106,29 @@ CREATE TABLE IF NOT EXISTS overrides (
     track_id INTEGER,
     note TEXT
 );
+CREATE TABLE IF NOT EXISTS search_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    query TEXT NOT NULL,
+    artist TEXT,
+    genre TEXT,
+    weight REAL NOT NULL DEFAULT 1.0
+);
 """
 
 TRACK_SUMMARY_COLS = (
     "id, path, title, artist, genre, duration, bpm, beat_period, first_beat, first_downbeat, "
-    "key_name, camelot, key_confidence, energy, intro_end, outro_start, error, source, source_id, permalink, artwork"
+    "key_name, camelot, key_confidence, energy, intro_end, outro_start, loudness_db, error, source, source_id, permalink, artwork, "
+    "album, track_number, disc_number, year, liked"
 )
 
 # Columns added after the first release: added to existing databases on open.
 _MIGRATIONS = {"source": "TEXT", "source_id": "TEXT", "permalink": "TEXT", "artwork": "TEXT",
-               "hidden": "INTEGER NOT NULL DEFAULT 0"}
+               "hidden": "INTEGER NOT NULL DEFAULT 0", "loudness_db": "REAL", "hot_cues": "TEXT",
+               "album": "TEXT", "track_number": "INTEGER", "disc_number": "INTEGER", "year": "INTEGER",
+               "liked": "INTEGER NOT NULL DEFAULT 0"}
 
 
 SAMPLER_PADS = (
@@ -96,6 +136,11 @@ SAMPLER_PADS = (
     "sub_drop", "vocal_chunk", "beat_chunk", "live_mashup", "song_adlib",
 )
 SAMPLER_MODES = ("auto", "shot", "loop", "stutter", "chop")
+
+
+# Feedback the booth writes for itself before any real mix: useful for style learning,
+# but never evidence of how a real mix went.
+PRIOR_NOTES = ("crate training prior", "EARS prelisten quality prior")
 
 
 class Database:
@@ -243,6 +288,14 @@ class Database:
         )
         return self.get_track(track_id)
 
+    def save_hot_cues(self, track_id: int, hot_cues: list[float | None]) -> dict[str, Any] | None:
+        t = self.get_track(track_id)
+        if not t:
+            return None
+        cleaned = [round(float(v), 3) if v is not None else None for v in (hot_cues + [None, None, None, None])[:4]]
+        self._exec("UPDATE tracks SET hot_cues = ? WHERE id = ?", (json.dumps(cleaned), track_id))
+        return self.get_track(track_id)
+
     def get_tracks_full(self) -> list[dict[str, Any]]:
         return [self._track_row(r) for r in self._query("SELECT * FROM tracks WHERE error IS NULL AND hidden = 0")]
 
@@ -304,6 +357,30 @@ class Database:
             (set_id, track_id, time.time(), transition, source, phase),
         ).lastrowid
 
+    def last_play(self, set_id: int | None) -> dict[str, Any] | None:
+        """The most recent history row of a set: what is on the live deck now."""
+        if set_id is None:
+            return None
+        rows = self._query("SELECT * FROM history WHERE set_id = ? ORDER BY id DESC LIMIT 1", (set_id,))
+        return dict(rows[0]) if rows else None
+
+    def has_override(self, set_id: int, track_id: int, ts: float, action: str) -> bool:
+        """Was this exact override already logged for this track since ts?"""
+        rows = self._query(
+            "SELECT 1 FROM overrides WHERE set_id = ? AND track_id = ? AND ts >= ? AND action = ? LIMIT 1",
+            (set_id, track_id, ts, action),
+        )
+        return bool(rows)
+
+    def skipped_since(self, set_id: int, track_id: int, ts: float) -> bool:
+        """Did the listener cut this track short at any point since ts?"""
+        rows = self._query(
+            "SELECT 1 FROM overrides WHERE set_id = ? AND track_id = ? AND ts >= ? "
+            "AND action IN ('veto', 'pick_another', 'mix_now', 'quick_skip') LIMIT 1",
+            (set_id, track_id, ts),
+        )
+        return bool(rows)
+
     def history(self, set_id: int) -> list[dict[str, Any]]:
         rows = self._query(
             "SELECT h.*, t.title, t.artist, t.bpm, t.camelot, t.energy, t.genre FROM history h "
@@ -334,10 +411,75 @@ class Database:
         )
         return [dict(r) for r in rows]
 
-    # ------------------------------------------------------------ taste memory (all sets)
+    # ------------------------------------------------------------ taste memory (all sets & searches)
+
+    def record_search(
+        self,
+        source: str,
+        kind: str,
+        query: str,
+        artist: str | None = None,
+        genre: str | None = None,
+        weight: float = 1.0,
+    ) -> int | None:
+        """Record a search or stream-pull signal so NQ DJ learns the listener's taste."""
+        clean_q = " ".join((query or "").strip().split())
+        if not clean_q:
+            return None
+        if clean_q.lower().startswith(("http://", "https://")) and not (artist or "").strip():
+            return None
+        now = time.time()
+        last = self._query(
+            "SELECT id, ts, query FROM search_events WHERE source = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+            (source, kind),
+        )
+        if last and last[0]["query"].lower() == clean_q.lower() and (now - float(last[0]["ts"])) < 10.0:
+            return None
+        if not genre:
+            from app.brain import taste as taste_engine
+
+            genre = taste_engine.infer_genre_from_text(f"{clean_q} {artist or ''}")
+        cur = self._exec(
+            "INSERT INTO search_events (ts, source, kind, query, artist, genre, weight) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (now, source, kind, clean_q, (artist or "").strip() or None, genre, float(weight)),
+        )
+        return cur.lastrowid
+
+    def recent_searches(self, limit: int = 60) -> list[dict[str, Any]]:
+        rows = self._query(
+            "SELECT id, ts, source, kind, query, artist, genre, weight FROM search_events ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        return [dict(r) for r in rows]
+
+    def taste_profile(self) -> dict[str, Any]:
+        """Build the recency-decayed taste profile from history, likes, skips, and searches."""
+        from app.brain import taste as taste_engine
+
+        hist_rows = [
+            dict(r)
+            for r in self._query(
+                "SELECT h.started_at AS ts, t.title, t.artist, t.genre, t.bpm, t.energy "
+                "FROM history h JOIN tracks t ON t.id = h.track_id WHERE t.error IS NULL ORDER BY h.id DESC LIMIT 250"
+            )
+        ]
+        liked_rows = [
+            dict(r)
+            for r in self._query(
+                "SELECT id, title, artist, genre, bpm, energy, album "
+                "FROM tracks WHERE liked = 1 AND error IS NULL AND hidden = 0"
+            )
+        ]
+        skipped_rows = self._query(
+            "SELECT track_id, COUNT(*) AS n FROM overrides WHERE action IN ('veto', 'pick_another', 'quick_skip') "
+            "AND track_id IS NOT NULL GROUP BY track_id"
+        )
+        skip_counts = {int(r["track_id"]): int(r["n"]) for r in skipped_rows}
+        searches = self.recent_searches(limit=80)
+        return taste_engine.build_profile(hist_rows, liked_rows, skip_counts, searches)
 
     def taste(self, top: int = 4) -> dict[str, Any]:
-        """What the listener lets play vs. skips, across every set."""
+        """What the listener lets play vs. skips, across every set (plus search-learned profile)."""
         genres = self._query(
             "SELECT t.genre AS name, COUNT(*) AS n FROM history h JOIN tracks t ON t.id = h.track_id "
             "WHERE t.genre IS NOT NULL AND t.genre != '' GROUP BY t.genre ORDER BY n DESC LIMIT ?", (top,))
@@ -345,15 +487,214 @@ class Database:
             "SELECT t.artist AS name, COUNT(*) AS n FROM history h JOIN tracks t ON t.id = h.track_id "
             "WHERE t.artist IS NOT NULL AND t.artist != '' GROUP BY t.artist ORDER BY n DESC LIMIT ?", (top,))
         skipped = self._query(
-            "SELECT track_id, COUNT(*) AS n FROM overrides WHERE action IN ('veto', 'pick_another') "
+            "SELECT track_id, COUNT(*) AS n FROM overrides WHERE action IN ('veto', 'pick_another', 'quick_skip') "
             "AND track_id IS NOT NULL GROUP BY track_id")
+        prof = self.taste_profile()
         return {
             "genres": [(r["name"], r["n"]) for r in genres],
             "artists": [(r["name"], r["n"]) for r in artists],
             "skipped": {r["track_id"]: r["n"] for r in skipped},
+            "profile": prof,
+            "recent_searches": prof.get("recent_queries", [])[:12],
         }
 
+    def toggle_like(self, track_id: int) -> dict[str, Any] | None:
+        t = self.get_track(track_id)
+        if not t:
+            return None
+        new_val = 0 if t.get("liked") else 1
+        self._exec("UPDATE tracks SET liked = ? WHERE id = ?", (new_val, track_id))
+        if new_val:
+            self.add_feedback(self.latest_set(), "track", 1.0, None, track_id, "listener liked track")
+        return self.get_track(track_id)
+
+    def play_counts(self) -> dict[int, int]:
+        rows = self._query("SELECT track_id, COUNT(*) AS n FROM history GROUP BY track_id")
+        return {int(r["track_id"]): int(r["n"]) for r in rows}
+
+    def liked_ids(self) -> set[int]:
+        rows = self._query("SELECT id FROM tracks WHERE liked = 1 AND error IS NULL AND hidden = 0")
+        return {int(r["id"]) for r in rows}
+
+    def list_albums(self) -> list[dict[str, Any]]:
+        rows = self._query(
+            f"SELECT {TRACK_SUMMARY_COLS} FROM tracks WHERE error IS NULL AND hidden = 0 "
+            "AND album IS NOT NULL AND TRIM(album) != ''"
+        )
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for r in rows:
+            t = self._track_row(r)
+            alb = str(t.get("album") or "").strip()
+            art = str(t.get("artist") or "Various Artists").strip()
+            primary_art = re.split(r"\s*(?:,|&|\bfeat\.?\b|\bft\.?\b)\s*", art, maxsplit=1, flags=re.I)[0].strip()
+            key = (alb.lower(), primary_art.lower())
+            groups.setdefault(key, []).append(t)
+
+        out: list[dict[str, Any]] = []
+        for (alb_low, art_low), tracks in groups.items():
+            tracks.sort(key=lambda x: (
+                int(x.get("disc_number") or 1),
+                int(x.get("track_number") or 9999),
+                str(x.get("title") or "").lower(),
+            ))
+            first = tracks[0]
+            artwork = next((t.get("artwork") for t in tracks if t.get("artwork")), None)
+            year = next((t.get("year") for t in tracks if t.get("year")), None)
+            out.append({
+                "key": f"{art_low}::{alb_low}",
+                "title": str(first.get("album") or "").strip(),
+                "artist": str(first.get("artist") or "Various Artists").strip(),
+                "year": year,
+                "artwork": artwork,
+                "track_count": len(tracks),
+                "duration_s": round(sum(float(t.get("duration") or 0) for t in tracks), 1),
+                "tracks": tracks,
+            })
+        out.sort(key=lambda a: (-a["track_count"], a["title"].lower()))
+        return out
+
+    def taste_dna(self) -> dict[str, Any]:
+        """Wrapped-on-demand listener profile across all history, likes, searches, and learned styles."""
+        from app.brain import taste as taste_engine
+
+        base = self.taste(top=6)
+        prof = base.get("profile") or {}
+        hist_rows = self._query(
+            "SELECT t.duration, t.bpm, t.camelot, t.genre FROM history h "
+            "JOIN tracks t ON t.id = h.track_id WHERE t.error IS NULL"
+        )
+        total_plays = len(hist_rows)
+        total_min = round(sum(float(r["duration"] or 0) for r in hist_rows) / 60.0, 1)
+        bpms = sorted(float(r["bpm"]) for r in hist_rows if r["bpm"])
+        bpm_range = (
+            {"min": round(bpms[0]), "median": round(bpms[len(bpms) // 2]), "max": round(bpms[-1])}
+            if bpms else None
+        )
+        key_counts: dict[str, int] = {}
+        for r in hist_rows:
+            c = str(r["camelot"] or "")
+            if c:
+                key_counts[c] = key_counts.get(c, 0) + 1
+        top_keys = [{"camelot": k, "count": v} for k, v in sorted(key_counts.items(), key=lambda kv: -kv[1])[:5]]
+        genres_list = [
+            {"genre": g, "count": n, "pct": round(100 * n / max(total_plays, 1))}
+            for g, n in base["genres"]
+        ]
+        artists_list = [{"artist": a, "count": n} for a, n in base["artists"]]
+        liked_rows = self._query(
+            f"SELECT {TRACK_SUMMARY_COLS} FROM tracks WHERE liked = 1 AND error IS NULL AND hidden = 0 ORDER BY id DESC LIMIT 12"
+        )
+        loved = [self._track_row(r) for r in liked_rows]
+        styles = self.learned_styles()
+        top_moves = sorted(
+            ({"style": k, **v} for k, v in styles.items()),
+            key=lambda x: -x["bonus"],
+        )[:5]
+        return {
+            "total_plays": total_plays,
+            "total_minutes": total_min,
+            "bpm_range": bpm_range,
+            "top_keys": top_keys,
+            "top_genres": genres_list,
+            "top_artists": artists_list,
+            "loved_tracks": loved,
+            "top_moves": top_moves,
+            "liked_count": len(self.liked_ids()),
+            "album_count": len(self.list_albums()),
+            "recent_searches": prof.get("recent_queries", [])[:10],
+            "bpm_zones": prof.get("bpm_zones", []),
+            "search_artists": prof.get("search_artists", [])[:6],
+            "suggested_queries": taste_engine.suggested_queries(prof, limit=8),
+        }
+
+    def add_chat(self, set_id: int | None, role: str, text: str, action: str | None = None,
+                 chips: list[str] | None = None) -> dict[str, Any]:
+        ts = time.time()
+        chips_json = json.dumps(chips or [])
+        cur = self._exec(
+            "INSERT INTO chat_messages (ts, set_id, role, text, action, chips) VALUES (?, ?, ?, ?, ?, ?)",
+            (ts, set_id, role, text, action, chips_json),
+        )
+        return {"id": cur.lastrowid, "ts": ts, "set_id": set_id, "role": role, "text": text,
+                "action": action, "chips": chips or []}
+
+    def list_chat(self, limit: int = 40) -> list[dict[str, Any]]:
+        rows = self._query(
+            "SELECT id, ts, set_id, role, text, action, chips FROM chat_messages ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        out = []
+        for r in reversed(rows):
+            d = dict(r)
+            d["chips"] = json.loads(d["chips"]) if d["chips"] else []
+            out.append(d)
+        return out
+
+    def clear_chat(self) -> None:
+        self._exec("DELETE FROM chat_messages")
+
+    # ------------------------------------------------------------ addictive booth stats & rank
+
+    _DEFAULT_BOOTH_STATS: dict[str, Any] = {
+        "best_streak": 0,
+        "total_seamless": 0,
+        "total_reloads": 0,
+        "total_bridges": 0,
+        "total_albums": 0,
+        "total_hypes": 0,
+        "total_roulettes": 0,
+        "unlocked": [],
+    }
+
+    @staticmethod
+    def booth_rank(stats: dict[str, Any]) -> str:
+        pts = (
+            int(stats.get("total_seamless", 0)) * 2
+            + int(stats.get("total_reloads", 0)) * 2
+            + int(stats.get("total_bridges", 0)) * 3
+            + int(stats.get("total_albums", 0)) * 8
+            + int(stats.get("total_hypes", 0))
+        )
+        if pts >= 150:
+            return "BOOTH LEGEND"
+        if pts >= 70:
+            return "FESTIVAL CLOSER"
+        if pts >= 30:
+            return "MAIN ROOM HEADLINER"
+        if pts >= 10:
+            return "CLUB RESIDENT"
+        return "WARM-UP SELECTOR"
+
+    def get_booth_stats(self) -> dict[str, Any]:
+        raw = self.get_setting("booth_stats")
+        out = dict(self._DEFAULT_BOOTH_STATS)
+        out["unlocked"] = list(out["unlocked"])
+        if raw:
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    out.update(loaded)
+                    out["unlocked"] = list(loaded.get("unlocked") or [])
+            except Exception:
+                pass
+        return out
+
+    def update_booth_stats(self, fn) -> dict[str, Any]:
+        with self._lock:
+            stats = self.get_booth_stats()
+            fn(stats)
+            self.set_setting("booth_stats", json.dumps(stats))
+            return stats
+
     # ------------------------------------------------------------ learning from feedback
+
+    def loved_track_ids(self, set_id: int | None) -> list[int]:
+        """Tracks the listener liked in this set, in the order they were liked."""
+        if set_id is None:
+            return []
+        rows = self._query("SELECT track_id, MIN(id) AS first FROM feedback WHERE set_id = ? AND kind = 'track' "
+                           "AND value > 0 AND track_id IS NOT NULL GROUP BY track_id ORDER BY first", (set_id,))
+        return [r["track_id"] for r in rows]
 
     def add_feedback(self, set_id: int | None, kind: str, value: float, style: str | None = None,
                      track_id: int | None = None, note: str | None = None) -> int:
@@ -362,11 +703,17 @@ class Database:
             (time.time(), set_id, kind, style, track_id, value, note),
         ).lastrowid
 
+    # Self-learning that a self-check rolled back is forgotten; the listener's own ratings never are.
+    NOT_FORGOTTEN = (
+        "NOT (COALESCE(f.note, '') LIKE 'auto:%' AND EXISTS (SELECT 1 FROM brain_checks g "
+        "WHERE g.verdict = 'rolled_back' AND f.id > g.start_id AND f.id <= g.end_id))"
+    )
+
     def _learned_by_kind(self, kind: str) -> dict[str, dict[str, float]]:
         rows = self._query(
-            "SELECT style, SUM(CASE WHEN value > 0 THEN value ELSE 0 END) AS up, "
-            "SUM(CASE WHEN value < 0 THEN -value ELSE 0 END) AS down, COUNT(*) AS n "
-            "FROM feedback WHERE kind = ? AND style IS NOT NULL GROUP BY style",
+            "SELECT f.style AS style, SUM(CASE WHEN f.value > 0 THEN f.value ELSE 0 END) AS up, "
+            "SUM(CASE WHEN f.value < 0 THEN -f.value ELSE 0 END) AS down, COUNT(*) AS n "
+            f"FROM feedback f WHERE f.kind = ? AND f.style IS NOT NULL AND {self.NOT_FORGOTTEN} GROUP BY f.style",
             (kind,),
         )
         out = {}
@@ -385,6 +732,57 @@ class Database:
 
     def reset_learning(self) -> None:
         self._exec("DELETE FROM feedback")
+        self._exec("DELETE FROM brain_checks")
+
+    # ------------------------------------------------------------ self-improvement
+
+    def transition_signals(self, since_id: int | None = None, scored_only: bool = False) -> list[dict[str, Any]]:
+        """Every transition rating still remembered, with the genre of the track it brought in.
+        scored_only leaves out the training priors, which say nothing about how a real mix went."""
+        sql = (
+            "SELECT f.id, f.ts, f.style, f.value, f.note, t.genre, t.title FROM feedback f "
+            f"LEFT JOIN tracks t ON t.id = f.track_id WHERE f.kind = 'transition' AND f.style IS NOT NULL "
+            f"AND {self.NOT_FORGOTTEN}"
+        )
+        params: list[Any] = []
+        if since_id is not None:
+            sql += " AND f.id > ?"
+            params.append(since_id)
+        if scored_only:
+            sql += f" AND COALESCE(f.note, '') NOT IN ({', '.join('?' * len(PRIOR_NOTES))})"
+            params.extend(PRIOR_NOTES)
+        return [dict(r) for r in self._query(sql + " ORDER BY f.id", tuple(params))]
+
+    def add_check(self, start_id: int, end_id: int, n: int, success: float, verdict: str, note: str | None) -> int:
+        return self._exec(
+            "INSERT INTO brain_checks (ts, start_id, end_id, n, success, verdict, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (time.time(), start_id, end_id, n, success, verdict, note),
+        ).lastrowid
+
+    def recent_checks(self, limit: int = 8) -> list[dict[str, Any]]:
+        """The latest self-checks, oldest first (for display)."""
+        rows = self._query("SELECT * FROM brain_checks ORDER BY id DESC LIMIT ?", (limit,))
+        return [dict(r) for r in reversed(rows)]
+
+    def check_stats(self, kept_window: int = 3) -> dict[str, Any]:
+        """Counters over every self-check ever stored, not just a page of them."""
+        counts = self._query(
+            "SELECT SUM(verdict = 'kept') AS kept, SUM(verdict = 'rolled_back') AS rolled FROM brain_checks")[0]
+        last = self._query("SELECT verdict, end_id FROM brain_checks ORDER BY id DESC LIMIT 1")
+        kept = self._query("SELECT success FROM brain_checks WHERE verdict = 'kept' ORDER BY id DESC LIMIT ?",
+                           (kept_window,))
+        return {
+            "kept": int(counts["kept"] or 0),
+            "rolled_back": int(counts["rolled"] or 0),
+            "last_verdict": last[0]["verdict"] if last else None,
+            "last_end_id": int(last[0]["end_id"]) if last else 0,
+            "recent_kept": [float(r["success"]) for r in kept],
+        }
+
+    def forget_self_learning(self) -> None:
+        """Wipe only what the DJ taught itself; the listener's own ratings and crate training stay."""
+        self._exec("DELETE FROM feedback WHERE COALESCE(note, '') LIKE 'auto:%'")
+        self._exec("DELETE FROM brain_checks")
 
     def mine_sampler_bank(self, tracks: list[dict[str, Any]] | None = None, limit: int = 8) -> list[dict[str, Any]]:
         """Scan analysed tracks for their strongest vocal hooks, drum chops, and 4-bar mashup loops."""
@@ -399,9 +797,17 @@ class Database:
             vb = [float(x) for x in (t.get("vocal_bars") or [])]
             eb = [float(x) for x in (t.get("energy_bars") or [])]
             db_times = [float(x) for x in (t.get("downbeats") or [])]
+            from app.brain import genres
+
+            prof = genres.profile(t)
+            fam = prof.family if prof else ""
             genre = (t.get("genre") or "").lower()
             avg_v = (sum(vb) / len(vb)) if vb else 0.25
-            groove_bias = any(w in genre for w in ("amapiano", "gqom", "afro")) or (108.0 <= bpm <= 118.0 and avg_v < 0.35)
+            log_drum_style = fam in ("amapiano", "3-step", "afro house")
+            bass_heavy_style = fam in ("drum & bass", "dubstep", "gqom", "phonk", "big room")
+            groove_bias = (prof is not None and prof.kind in ("club", "bass")) or any(
+                w in genre for w in ("house", "techno", "amapiano", "gqom", "afro", "garage", "disco", "club")
+            )
             anchor = float(t.get("first_downbeat") if t.get("first_downbeat") is not None else (t.get("intro_end") or 0.0))
             n_bars = max(len(vb), len(eb))
             default_e = float(t.get("energy") or 0.55)
@@ -415,8 +821,8 @@ class Database:
             if n_bars == 0:
                 best_score = default_e * (1.2 - avg_v * 0.6)
                 if groove_bias:
-                    best_pad = "log_drum" if ("amapiano" in genre or "afro" in genre or 108.0 <= bpm <= 118.0) else "beat_chunk"
-                    best_mode = "chop" if default_e >= 0.70 or "gqom" in genre else "loop"
+                    best_pad = "log_drum" if log_drum_style else "sub_drop" if bass_heavy_style else "beat_chunk"
+                    best_mode = "chop" if default_e >= 0.70 or bass_heavy_style else "loop"
                 elif avg_v >= 0.5:
                     best_score = avg_v * 1.35 + default_e * 0.4
                     best_pad, best_mode = "vocal_chunk", "stutter"
@@ -437,11 +843,13 @@ class Database:
 
                     beat_s = e * (1.2 - v * 0.6)
                     beat_cmp = beat_s * (1.15 if (groove_bias and v < 0.45) else 1.0)
-                    if groove_bias:
-                        b_pad = "log_drum" if ("amapiano" in genre or "afro" in genre or 108.0 <= bpm <= 118.0) else "beat_chunk"
+                    if log_drum_style:
+                        b_pad = "log_drum"
+                    elif bass_heavy_style:
+                        b_pad = "sub_drop"
                     else:
                         b_pad = "beat_chunk"
-                    b_mode = "chop" if (e >= 0.70 or "gqom" in genre) else "loop"
+                    b_mode = "chop" if (e >= 0.70 or bass_heavy_style) else "loop"
                     if beat_cmp > best_cmp:
                         best_cmp, best_score, best_pad, best_mode, best_t = beat_cmp, beat_s, b_pad, b_mode, t_sec
 
@@ -484,13 +892,15 @@ class Database:
                     self.add_feedback(set_id, "sampler", 0.5, key, None, "sampler crate training prior")
                     existing.add(key)
 
-            has_groove = any(
-                any(w in (t.get("genre") or "").lower() for w in ("amapiano", "gqom", "afro"))
-                or (108.0 <= float(t["bpm"]) <= 118.0)
-                for t in tracks
-            )
-            if has_groove:
+            from app.brain import genres
+
+            has_log_drum = any(genres.family(t) in ("amapiano", "3-step", "afro house") for t in tracks)
+            has_bass_drop = any(genres.family(t) in ("drum & bass", "dubstep", "gqom", "phonk", "big room") for t in tracks)
+            if has_log_drum:
                 for key in ("log_drum", "beat_chunk", "mode:chop"):
+                    _seed(key)
+            if has_bass_drop:
+                for key in ("sub_drop", "beat_chunk", "mode:chop"):
                     _seed(key)
 
             vocal_led = sum(
@@ -590,19 +1000,41 @@ class Database:
 
         smooth_pct = round(100 * smooth_pairs / max(total_pairs, 1))
 
-        # 4. Seed gentle positive feedback priors for styles that naturally fit the user's crate
-        # if the user hasn't explicitly rated those styles yet
+        # 4. Incorporate EARS prelisten audio quality scores and natural crate suitability
+        ears_rows = self._query(
+            "SELECT answer, confidence FROM decisions WHERE kind = 'prelisten' ORDER BY id DESC LIMIT 120"
+        )
+        ears_by_style: dict[str, list[float]] = {}
+        for er in ears_rows:
+            raw_ans = er["answer"] or ""
+            try:
+                ans = str(json.loads(raw_ans))
+            except Exception:
+                ans = str(raw_ans)
+            m = re.match(r"^([a-z0-9_]+)\s+scored\s+([0-9.]+)/10", ans)
+            if m:
+                ears_by_style.setdefault(m.group(1), []).append(float(m.group(2)))
+
         existing_learned = self.learned_styles()
         set_id = self.latest_set()
         top_natural_styles = sorted(style_Suitability.items(), key=lambda kv: -kv[1])[:5]
         for st, count in top_natural_styles:
+            scores = ears_by_style.get(st, [])
+            if scores and (sum(scores) / len(scores)) < 5.5:
+                continue
             if st not in existing_learned and count >= 2:
                 self.add_feedback(set_id, "transition", 0.5, st, None, "crate training prior")
+        for st, scores in ears_by_style.items():
+            if st not in existing_learned and len(scores) >= 2 and (sum(scores) / len(scores)) >= 8.0:
+                self.add_feedback(set_id, "transition", 0.5, st, None, "EARS prelisten quality prior")
+                existing_learned[st] = {"up": 0.5, "down": 0.0, "n": 1, "bonus": 0.125}
 
         sampler_res = self.train_sampler()
+        album_count = len(self.list_albums())
+        genre_diversity = len({(t.get("genre") or "").strip().lower() for t in tracks if (t.get("genre") or "").strip()})
 
         summary = (
-            f"Trained on {len(tracks)} tracks ({local_n} local, {yt_n} YouTube/TikTok, {audius_n} Audius): "
+            f"Trained on {len(tracks)} tracks ({local_n} local, {yt_n} YouTube/TikTok, {audius_n} Audius, {album_count} albums): "
             f"BPM clusters {', '.join(f'{k} ({v})' for k, v in top_bpms[:3])}; "
             f"key centres {', '.join(f'{k} ({v})' for k, v in top_keys[:4])}; "
             f"genres {', '.join(f'{k} ({v})' for k, v in top_genres[:4])}; "
@@ -614,6 +1046,8 @@ class Database:
             "local_tracks": local_n,
             "youtube_tracks": yt_n,
             "audius_tracks": audius_n,
+            "album_count": album_count,
+            "genre_diversity": genre_diversity,
             "bpm_clusters": [{"band": k, "count": v} for k, v in top_bpms],
             "top_keys": [{"camelot": k, "count": v} for k, v in top_keys],
             "genres": [{"genre": k, "count": v} for k, v in top_genres],
