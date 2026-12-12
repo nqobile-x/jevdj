@@ -31,6 +31,7 @@ class Settings:
     watch_interval: float  # seconds between folder checks; 0 disables auto-detect
     listener_name: str = ""  # optional default for who the DJ greets (normally the DJ asks)
     frontend_dir: Path | None = None  # built UI (frontend/dist), served at / for the desktop app
+    transcode_cache_gb: float = 3.0  # playback cache limit; 0 keeps only the last half hour of tracks
 
 
 def _env(name: str, default: str | None = None) -> str | None:
@@ -65,6 +66,7 @@ def load_settings() -> Settings:
         watch_interval=float(_env("WATCH_INTERVAL") or "5"),
         listener_name=(os.getenv("LISTENER_NAME") or "").strip(),
         frontend_dir=Path(_env("FRONTEND_DIR") or PROJECT_DIR / "frontend" / "dist"),
+        transcode_cache_gb=max(0.0, float(_env("TRANSCODE_CACHE_GB") or "3")),
     )
 
 

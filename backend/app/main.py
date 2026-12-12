@@ -27,6 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.analysis.audio_io import NATIVE, NotAudioError, check_audio, sniff, to_flac
+from app.analysis import flac_cache
 from app.analysis.watcher import LibraryWatcher, snapshot
 from app.sources import audius, ytstream
 from app.analysis.scanner import find_audio, scan_library
@@ -326,6 +327,12 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
     crate_profile: dict[str, Any] = {"data": None}
     base_data_dir = settings.voice_dir.parent if str(settings.db_path) == ":memory:" else settings.db_path.parent
     transcode_dir = base_data_dir / "transcode"
+
+    def serve_flac(copy: Path, created: bool) -> FileResponse:
+        flac_cache.touch(copy)
+        if created:
+            flac_cache.prune(transcode_dir, int(settings.transcode_cache_gb * 1024**3))
+        return FileResponse(copy, media_type="audio/flac")
 
     def refresh_crate_profile(log_it: bool = False) -> dict[str, Any]:
         try:
@@ -1974,11 +1981,14 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
             raise HTTPException(404, "file missing on disk")
         kind = sniff(path)
         if kind == "aiff":
-            return FileResponse(_flac_copy(path, transcode_dir, track_id), media_type="audio/flac")
+            dst = transcode_dir / f"{track_id}-{int(path.stat().st_mtime)}.flac"
+            created = not dst.exists()
+            return serve_flac(_flac_copy(path, transcode_dir, track_id), created)
         if kind not in NATIVE:
             # AAC / Opus / video containers (often mislabelled downloads): decode once to FLAC.
             dst = transcode_dir / f"{track_id}-{int(path.stat().st_mtime)}.flac"
-            if not dst.exists():
+            created = not dst.exists()
+            if created:
                 transcode_dir.mkdir(parents=True, exist_ok=True)
                 # Decode to a temp file first: a failed or interrupted decode must not leave a
                 # truncated FLAC behind that would then be served forever.
@@ -1989,7 +1999,7 @@ def create_app(settings: Settings = default_settings, jev_client: Any = None) ->
                 except Exception as exc:
                     tmp.unlink(missing_ok=True)
                     raise HTTPException(415, f"audio could not be decoded: {exc}") from exc
-            return FileResponse(dst, media_type="audio/flac")
+            return serve_flac(dst, created)
         return FileResponse(path, media_type=MEDIA_TYPES[{"mp3": ".mp3", "wav": ".wav", "flac": ".flac", "ogg": ".ogg"}[kind]])
 
     # ------------------------------------------------------------ Music Video Mode (audio-locked VJ)
