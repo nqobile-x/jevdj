@@ -1,33 +1,21 @@
 /**
  * Smart DJ Soundboard & Stem/Chunk Mashup Sampler.
  *
- * 1. Trending SA & International Club FX Pads (synthesised sample-accurately in 32-bit float):
- *    - AIR HORN ("Prrr-papa-pa!" pitch-bent saw/square stack + dub delay)
- *    - DUB SIREN (Reggae/Amapiano LFO square/triangle siren through dub echo)
- *    - LOG DRUM (Signature SA Amapiano pitch-envelope sub-percussion slam)
- *    - WHISTLE (SA Kasi/Festival trill whistle)
- *    - LASER ZAP (Downward exponential FM synth laser)
- *    - SUB DROP (808/festival sub-bass boom 110 Hz -> 28 Hz)
- *    - YEBO! / EISH! (Vocal hype chop / crowd chant formant burst)
- *    - REWIND FX (Quick vinyl spin-back scratch sound)
- *
- * 2. Smart Chunk / Live Mashup Pads (beat-locked to the live deck):
- *    - VOCAL STAB: Slices the loudest vocal hook bar from the incoming/other deck (mid-band isolated)
- *      and stabs it rhythmically over the live track's beat grid!
- *    - DRUM CHUNK: Slices the peak percussive bar from the incoming/other deck and overlays a
- *      syncopated 1/2 + 1/4 beat stutter chunk.
- *
- * 3. AUTO SOUNDBOARD Mode:
- *    - When AUTO FX is ON, NQ DJ automatically fires tasteful, phrase-aligned soundboard hits and
- *      smart chunks from the incoming track (4 bars before a mix, on big drops, and during transitions)
- *      and logs every move to the AI Panel!
+ * 1. FX pads: real sounds from the pad kit (padKit.ts), several versions each, in time and in key.
+ *    The synthesised versions below only play when the kit has not loaded.
+ * 2. Song pads: VOX, BEAT and MASH cut from the decks; AD-LIB throws in the songs' own clean vocal
+ *    phrases (adlibs.ts), or a hype shout while those are being prepared.
+ * 3. AUTO: NQ DJ picks pads by moment, genre and taste, never the same few in a row, keeps voices off
+ *    a singing song, and logs every hit to the AI panel.
  */
 
 import { api } from "../api";
 import { Store } from "../store";
 import type { DeckId, SamplerBankItem, SamplerMode, TrackDetail } from "../types";
 import { type Deck, eqToDb } from "./deck";
+import { AdlibBook } from "./adlibs";
 import type { Engine } from "./engine";
+import { type Moment, PadKit } from "./padKit";
 
 export type SoundPadId =
   | "air_horn"
@@ -39,22 +27,23 @@ export type SoundPadId =
   | "vocal_chunk"
   | "beat_chunk"
   | "live_mashup"
-  | "song_adlib";
-
-export type AdlibStyle = "shout" | "chant" | "chop" | "echo" | "stutter";
-
-interface AdlibSlice {
-  startSec: number;
-  beats: number;
-  style: AdlibStyle;
-  score: number;
-}
+  | "song_adlib"
+  | "riser"
+  | "crash"
+  | "scratch"
+  | "claps"
+  | "shout"
+  | "reverse"
+  | "stab"
+  | "perc"
+  | "synth_drop"
+  | "crowd";
 
 export interface SoundPadMeta {
   id: SoundPadId;
   label: string;
   short: string;
-  key: string; // keyboard shortcut 1..9, 0
+  key: string; // keyboard shortcut: 1..0, then the Z and S rows
   kind: "fx" | "chunk";
   color: "amber" | "cyan" | "green" | "yellow";
   tip: string;
@@ -70,7 +59,17 @@ export const SOUND_PADS: SoundPadMeta[] = [
   { id: "vocal_chunk", label: "VOCAL CHUNK", short: "VOX", key: "7", kind: "chunk", color: "green", tip: "Smart Chunk: slices the best vocal hook from the other deck on-beat [Key 7]" },
   { id: "beat_chunk", label: "BEAT MASH", short: "BEAT", key: "8", kind: "chunk", color: "green", tip: "Smart Chunk: stutters the peak drum bar from the other deck on-beat [Key 8]" },
   { id: "live_mashup", label: "4-BAR MASHUP", short: "MASH", key: "9", kind: "chunk", color: "green", tip: "Smart Mashup: overlays a 4-bar vocal acapella from the other deck over the live instrumental [Key 9]" },
-  { id: "song_adlib", label: "SMART AD-LIB", short: "AD-LIB", key: "0", kind: "chunk", color: "green", tip: "Smart Ad-Lib: extracts & center-isolates vocal ad-libs from the active song [Key 0]" },
+  { id: "song_adlib", label: "SMART AD-LIB", short: "AD-LIB", key: "0", kind: "chunk", color: "green", tip: "The songs' own ad-libs: clean, whole vocal phrases thrown in with the singer's timing [Key 0]" },
+  { id: "riser", label: "RISER", short: "RISER", key: "z", kind: "fx", color: "cyan", tip: "Build-up that ends on the one, with a crash [Key Z]" },
+  { id: "crash", label: "CRASH", short: "CRASH", key: "x", kind: "fx", color: "yellow", tip: "Crash and impact hits [Key X]" },
+  { id: "scratch", label: "SCRATCH", short: "SCRTCH", key: "c", kind: "fx", color: "amber", tip: "Vinyl scratches on the beat [Key C]" },
+  { id: "claps", label: "CLAP BUILD", short: "CLAPS", key: "v", kind: "fx", color: "yellow", tip: "Claps that speed up into the next bar [Key V]" },
+  { id: "shout", label: "SHOUT", short: "SHOUT", key: "b", kind: "fx", color: "amber", tip: "Hype vocals: let's go, jump up, come on... [Key B]" },
+  { id: "reverse", label: "REVERSE", short: "REV", key: "s", kind: "fx", color: "cyan", tip: "Backwards swell that sucks into the one [Key S]" },
+  { id: "stab", label: "STAB", short: "STAB", key: "d", kind: "fx", color: "amber", tip: "Orchestra and brass stabs, tuned to the song [Key D]" },
+  { id: "perc", label: "PERC FILL", short: "PERC", key: "f", kind: "fx", color: "yellow", tip: "One bar of congas and bells, locked to the beat [Key F]" },
+  { id: "synth_drop", label: "SYNTH DROP", short: "DROP", key: "g", kind: "fx", color: "cyan", tip: "Big falling synths and spin-downs [Key G]" },
+  { id: "crowd", label: "CROWD", short: "CROWD", key: "h", kind: "fx", color: "amber", tip: "The crowd goes off [Key H]" },
 ];
 
 export const SAMPLER_MODES: { id: SamplerMode; label: string; tip: string }[] = [
@@ -114,6 +113,9 @@ export interface SoundboardState {
   bank: SamplerBankItem[];
 }
 
+/** Mixes that land with a bang: these can take a hit on the drop. */
+const HARD_MIXES = new Set(["quick_cut", "loop_roll", "brake", "rewind", "siren_spin", "double_drop", "chop", "word_play", "tease", "log_drum_swap"]);
+
 export class Soundboard {
   readonly store = new Store<SoundboardState>({
     autoEnabled: true,
@@ -132,8 +134,11 @@ export class Soundboard {
   private delayFb: GainNode;
   private delayWet: GainNode;
   private clearTimer: number | null = null;
-  private lastAutoAt = 0;
-  private adlibCache = new Map<number, AdlibSlice[]>();
+  private lastHitAt = 0; // any pad, whoever pressed it
+  private kit: PadKit;
+  private adlibs: AdlibBook;
+  private adlibTurn = 0;
+  private recentAuto: SoundPadId[] = [];
   private songBufferCache = new Map<number, { track: TrackDetail; buffer: AudioBuffer }>();
   private loadingPromises = new Map<number, Promise<{ track: TrackDetail; buffer: AudioBuffer } | null>>();
   private loadingTrackId: number | null = null;
@@ -155,6 +160,20 @@ export class Soundboard {
     this.fxBus.connect(this.delay);
     this.delay.connect(delayHp).connect(this.delayFb).connect(this.delay);
     delayHp.connect(this.delayWet).connect(engine.master);
+
+    this.kit = new PadKit(engine, this.fxBus);
+    this.adlibs = new AdlibBook(engine);
+    for (const d of Object.values(decks)) {
+      let seen: number | null = null;
+      d.store.subscribe(() => {
+        const id = d.track?.id ?? null;
+        if (id === seen) return;
+        seen = id;
+        if (id === null) return;
+        // Give the song itself a head start, then fetch its ad-libs if it stayed on the deck.
+        window.setTimeout(() => { if (d.track?.id === id) void this.adlibs.prepare(id, () => d.track?.id === id); }, 5000);
+      });
+    }
   }
 
   get state(): SoundboardState {
@@ -198,7 +217,7 @@ export class Soundboard {
         if (!res.ok) return null;
         const arr = await res.arrayBuffer();
         const buffer = await this.engine.ctx.decodeAudioData(arr);
-        while (this.songBufferCache.size >= 6) {
+        while (this.songBufferCache.size >= 1) { // a decoded song is about 85 MB of memory: keep just this one
           const oldestKey = this.songBufferCache.keys().next().value;
           if (oldestKey === undefined) break;
           this.songBufferCache.delete(oldestKey);
@@ -261,6 +280,12 @@ export class Soundboard {
 
   resolveMode(pad: SoundPadId, moment?: "pre_mix" | "peak_phrase" | "drop_hit"): Exclude<SamplerMode, "auto"> {
     if (this.state.samplerMode !== "auto") return this.state.samplerMode;
+    if (pad === "song_adlib") {
+      const modes = ["shot", "stutter", "chop", "loop"] as const;
+      const liked = [...modes].sort((a, b) => (this.state.learnedWeights[`mode:${b}`] ?? 0) - (this.state.learnedWeights[`mode:${a}`] ?? 0))[0];
+      // Mostly just say it: tricks are the spice. What the listener likes comes up more.
+      return (["shot", "stutter", "shot", "chop", liked, "loop"] as const)[this.adlibTurn++ % 6];
+    }
     const w = this.state.learnedWeights;
     const mw = (m: Exclude<SamplerMode, "auto">) => w[`mode:${m}`] ?? 0;
 
@@ -271,7 +296,7 @@ export class Soundboard {
 
     if (moment === "peak_phrase") {
       const base: Exclude<SamplerMode, "auto"> =
-        pad === "beat_chunk" || pad === "song_adlib"
+        pad === "beat_chunk"
           ? "chop"
           : pad === "live_mashup" || pad === "vocal_chunk"
             ? "loop"
@@ -285,7 +310,7 @@ export class Soundboard {
     }
 
     const base: Exclude<SamplerMode, "auto"> =
-      pad === "vocal_chunk" || pad === "song_adlib"
+      pad === "vocal_chunk"
         ? "stutter"
         : pad === "beat_chunk"
           ? "chop"
@@ -518,9 +543,11 @@ export class Soundboard {
     id: SoundPadId,
     source: "user" | "jev" = "user",
     reason?: string,
-    moment?: "pre_mix" | "peak_phrase" | "drop_hit",
+    moment?: Moment,
+    landAt?: number,
   ): void {
     void this.engine.resume();
+    this.lastHitAt = Date.now();
     const meta = SOUND_PADS.find((p) => p.id === id) ?? SOUND_PADS[0];
     const mode = this.resolveMode(id, moment);
     const live = this.liveDeck();
@@ -540,25 +567,8 @@ export class Soundboard {
     }
 
     let sliceMeta: { trackId: number; sliceSec: number } | null = null;
+    let played: string | null = null;
     switch (id) {
-      case "air_horn":
-        this.playAirHorn(at, beat);
-        break;
-      case "dub_siren":
-        this.playDubSiren(at, beat);
-        break;
-      case "log_drum":
-        this.playLogDrum(at, beat);
-        break;
-      case "whistle":
-        this.playWhistle(at, beat);
-        break;
-      case "laser":
-        this.playLaser(at, beat);
-        break;
-      case "sub_drop":
-        this.playSubDrop(at, beat);
-        break;
       case "vocal_chunk":
         sliceMeta = this.playSmartChunk(at, "vocal", mode, source);
         break;
@@ -569,16 +579,24 @@ export class Soundboard {
         sliceMeta = this.playLiveMashup(at, mode, source);
         break;
       case "song_adlib":
-        sliceMeta = this.playSongAdlib(at, mode, source);
+        sliceMeta = this.playSongAdlib(at, beat, mode, source);
+        if (!sliceMeta) {
+          // Not ready: a sample the listener asked for still comes from that song, else hype it by hand.
+          if (this.pinnedSampleTrackId !== null) sliceMeta = this.playSmartChunk(at, "vocal", mode, source);
+          else played = this.playFx("shout", at, beat, live, moment);
+        }
         break;
+      default:
+        played = this.playFx(id, at, beat, live, moment, landAt);
     }
+    const label = played ? `${meta.label}: ${played}` : meta.label;
 
     const logReason = reason ?? (source === "user" ? "manual soundboard hit" : "auto phrase hype");
     this.store.set({
       activePad: id,
       lastTriggered: {
         id,
-        label: meta.label,
+        label,
         at: Date.now(),
         source,
         reason: logReason,
@@ -593,7 +611,7 @@ export class Soundboard {
 
     void api.soundboardLog(
       id,
-      meta.label,
+      label,
       source,
       logReason,
       mode,
@@ -608,12 +626,10 @@ export class Soundboard {
     const weights = this.state.learnedWeights;
     const eligible = candidates.filter((c) => (weights[c.id] ?? 0) >= -0.25);
     if (eligible.length === 0) return null;
-    const rotCursor = this.adlibCursor + this.voxCursor + this.beatCursor;
-    const scored = eligible.map((c, idx) => {
-      const bonus = weights[c.id] ?? 0;
-      const base = c.baseWeight ?? 1.0;
-      const rot = idx === rotCursor % eligible.length ? 0.08 : 0;
-      return { ...c, score: Math.max(0.05, base + bonus * 1.4 + rot + Math.random() * 0.25) };
+    const scored = eligible.map((c) => {
+      const ago = this.recentAuto.indexOf(c.id); // 0 = the last one: a set needs variety
+      const tired = ago < 0 ? 0 : ago === 0 ? 0.7 : 0.4 - 0.08 * ago;
+      return { ...c, score: (c.baseWeight ?? 1) + (weights[c.id] ?? 0) * 1.4 - tired + Math.random() * 0.4 };
     });
     scored.sort((a, b) => b.score - a.score);
     return { id: scored[0].id, reason: scored[0].reason };
@@ -628,98 +644,134 @@ export class Soundboard {
     phase: string;
     flair: string;
     style?: string | null;
-    moment: "pre_mix" | "drop_hit" | "peak_phrase";
+    moment: Moment;
+    landAt?: number;
   }): void {
     const effFlair = opts.flair === "auto"
-      ? (opts.phase === "warm-up" || opts.phase === "cool-down" ? "smooth" : opts.phase === "peak" ? "turnt" : "creative")
+      ? (opts.phase === "warm-up" || opts.phase === "cool-down" ? "smooth" : "creative")
       : opts.flair;
     if (!this.state.autoEnabled || effFlair === "smooth") return;
-    const now = Date.now();
-    const minCooldownMs = effFlair === "turnt" ? 16_000 : 26_000;
-    if (now - this.lastAutoAt < minCooldownMs) return;
+    const turnt = effFlair === "turnt";
+    if (this.justHit(turnt ? 16 : opts.moment === "peak_phrase" ? 60 : 26)) return;
+    // One pad per mix, and the right one: a hard drop gets a hit, a blend gets a soft build, never both.
+    const hard = HARD_MIXES.has(opts.style ?? "");
+    if (opts.moment === "pre_mix" && hard && !turnt) return;
+    if (opts.moment === "drop_hit" && !hard && !turnt) return;
 
     const live = this.liveDeck();
     const other = this.otherDeck(live);
     const genre = `${live?.track?.genre ?? ""} ${other?.track?.genre ?? ""}`.toLowerCase();
-    const isPiano = /amapiano|piano|afro|3-step|house|gqom/i.test(genre);
+    const isPiano = this.isPiano(live, other);
+    const rap = /hip.?hop|rap|trap|drill|r&b|rnb|dancehall|reggae/i.test(genre);
+    const club = /house|techno|trance|edm|dance|electro|garage|bass|dubstep/i.test(genre);
+    // Never talk over a singer: voices wait for a gap.
+    const t = live?.track;
+    const bar = t && live ? Math.floor((live.position() - (t.first_downbeat || 0)) / (4 * live.beatPeriod)) : -1;
+    const singing = Math.max(t?.vocal_bars?.[bar] ?? 0, t?.vocal_bars?.[bar + 1] ?? 0) > 0.5;
+    const voice = singing ? -0.6 : 0;
 
     const candidates: { id: SoundPadId; reason: string; baseWeight?: number }[] = [];
+    const add = (id: SoundPadId, baseWeight: number, reason: string) => candidates.push({ id, reason, baseWeight });
+    const incoming = other && other !== live && other.buffer ? other.track : null;
 
-    if (opts.moment === "pre_mix") {
-      // 4 bars before the transition: tease a smart ad-lib, vocal/beat chunk, or 4-bar mashup from the incoming track
-      if (other && other !== live && other.buffer) {
-        const title = other.track?.title ?? "next track";
-        const hasVocals = (other.track?.vocal_bars ?? []).some((v) => v > 0.55);
-        if (hasVocals) {
-          candidates.push(
-            { id: "live_mashup", reason: `smart 4-bar acapella mashup from incoming '${title}' (4 bars to mix)`, baseWeight: effFlair === "turnt" ? 1.25 : 0.95 },
-            { id: "song_adlib", reason: `smart vocal ad-lib tease from '${title}' (4 bars to mix)`, baseWeight: 1.05 },
-            { id: "vocal_chunk", reason: `smart chunk tease from incoming '${title}' (4 bars to mix)`, baseWeight: 1.0 },
-            { id: "beat_chunk", reason: `smart beat tease from incoming '${title}' (4 bars to mix)`, baseWeight: 0.85 },
-          );
-        } else {
-          candidates.push(
-            { id: "beat_chunk", reason: `smart beat chunk tease from incoming '${title}' (4 bars to mix)`, baseWeight: 1.15 },
-            { id: isPiano ? "log_drum" : "dub_siren", reason: isPiano ? "amapiano log drum roll-in before transition" : "dub siren build before transition", baseWeight: 0.9 },
-          );
+    if (opts.moment === "pre_mix" && !turnt) {
+      add("riser", club ? 1.2 : 1, "riser that lands on the mix");
+      add("reverse", 1.05, "reverse swell into the mix");
+      if (isPiano) add("log_drum", 1, "log drum roll-in before the mix");
+      if (incoming && this.adlibs.has(incoming.id)) add("song_adlib", 1 + voice, `teasing the voice of '${incoming.title}'`);
+    } else if (opts.moment === "pre_mix") {
+      // The last four bars: build into the mix, or tease the voice that is coming.
+      const title = incoming?.title ?? "next track";
+      add("riser", club ? 1.25 : 1.05, `riser that lands on the mix into '${title}'`);
+      add("claps", isPiano || club ? 1.05 : 0.85, `clap build into '${title}'`);
+      add("reverse", 0.85, "reverse swell into the mix");
+      add("shout", 0.95 + voice, "hype call before the mix");
+      add(isPiano ? "log_drum" : "dub_siren", 0.9, isPiano ? "log drum roll-in before the mix" : "siren before the mix");
+      if (incoming) {
+        if (this.adlibs.has(incoming.id)) add("song_adlib", 1.2 + voice, `teasing the voice of '${title}'`);
+        if ((incoming.vocal_bars ?? []).some((v) => v > 0.55)) {
+          add("live_mashup", (effFlair === "turnt" ? 1.1 : 0.85) + voice, `4 bars of '${title}' over this one`);
+          add("vocal_chunk", 0.8 + voice, `vocal tease from '${title}'`);
         }
-      } else if (isPiano) {
-        candidates.push(
-          { id: "log_drum", reason: "amapiano log drum roll-in before transition", baseWeight: 1.1 },
-          { id: "whistle", reason: "whistle build before transition", baseWeight: 0.85 },
-        );
-      } else {
-        candidates.push(
-          { id: "dub_siren", reason: "dub siren build before transition", baseWeight: 1.1 },
-          { id: "laser", reason: "laser riser before transition", baseWeight: 0.85 },
-        );
+        add("beat_chunk", 0.8, `beat tease from '${title}'`);
       }
     } else if (opts.moment === "drop_hit") {
-      // Right as a high-energy transition lands on the drop
-      if (opts.style === "siren_spin" || opts.style === "rewind") {
-        candidates.push(
-          { id: "air_horn", reason: `club air horn on ${opts.style.replace("_", " ")} drop`, baseWeight: 1.2 },
-          { id: "sub_drop", reason: "808 sub impact on spin drop", baseWeight: 0.9 },
-        );
-      } else if (opts.style === "log_drum_swap") {
-        candidates.push(
-          { id: "whistle", reason: "festival whistle on log drum swap drop", baseWeight: 1.2 },
-          { id: "log_drum", reason: "amapiano log drum drop impact", baseWeight: 1.0 },
-        );
-      } else if (opts.phase === "peak") {
-        candidates.push(
-          { id: isPiano ? "whistle" : "air_horn", reason: `peak-hour drop hype (${opts.phase})`, baseWeight: 1.15 },
-          { id: "sub_drop", reason: `peak sub drop (${opts.phase})`, baseWeight: 0.95 },
-        );
-      } else {
-        candidates.push(
-          { id: "sub_drop", reason: "808 sub impact on the drop", baseWeight: 1.15 },
-          { id: isPiano ? "log_drum" : "laser", reason: "groove drop accent", baseWeight: 0.9 },
-        );
-      }
+      // The new song has just taken over: mark it.
+      const big = opts.style === "siren_spin" || opts.style === "rewind";
+      add("crash", 1.05, "crash as the new song lands");
+      add("shout", 1.05 + voice, "hype call on the drop");
+      add("sub_drop", rap || !isPiano ? 1 : 0.8, "808 on the drop");
+      add("air_horn", big ? 1.3 : rap ? 1.1 : isPiano ? 0.7 : 0.9, "air horn on the drop");
+      add("whistle", isPiano ? 1.15 : 0.5, "festival whistle on the drop");
+      if (isPiano || opts.style === "log_drum_swap") add("log_drum", 0.95, "log drums on the drop");
+      if (club) add("synth_drop", 0.95, "synth drop under the landing");
+      if (rap) add("scratch", 1, "scratch as the new song lands");
+      if (opts.phase === "peak") add("crowd", 0.9, "peak hour: the crowd goes off");
     } else {
-      // Mid-track peak phrase: fire a center-isolated ad-lib or vocal chunk from the active crate
-      if (other && other.buffer) {
-        const title = other.track?.title ?? "active track";
-        candidates.push(
-          { id: "song_adlib", reason: `smart song ad-lib overlay from '${title}'`, baseWeight: 1.1 },
-          { id: "vocal_chunk", reason: `live vocal mashup chunk from '${title}'`, baseWeight: 1.05 },
-          { id: "beat_chunk", reason: `live beat chop overlay from '${title}'`, baseWeight: 0.9 },
-          { id: isPiano ? "log_drum" : "laser", reason: "phrase boundary energy accent", baseWeight: 0.8 },
-        );
-      } else {
-        candidates.push(
-          { id: isPiano ? "log_drum" : "laser", reason: "phrase boundary energy accent", baseWeight: 1.1 },
-          { id: "whistle", reason: "phrase boundary whistle accent", baseWeight: 0.9 },
-        );
+      // Mid-song phrase turn: a little seasoning.
+      const from = this.adlibSource(live);
+      if (from !== null) add("song_adlib", 1.05 + voice, "the song's own ad-lib, thrown back in");
+      add("shout", 0.85 + voice, "hype call on the phrase");
+      add("perc", isPiano ? 1.15 : 0.9, isPiano ? "conga fill on the phrase" : "percussion fill on the phrase");
+      if (rap) add("scratch", 1.1, "scratch on the phrase");
+      if (club) add("stab", 0.95, "stab in the song's key");
+      add(isPiano ? "log_drum" : "laser", 0.8, "accent on the phrase");
+      add("crash", 0.7, "crash on the phrase");
+      if (isPiano) add("whistle", 0.85, "whistle on the phrase");
+      if (incoming && turnt) {
+        add("vocal_chunk", 0.8 + voice, `vocal chop from '${incoming.title}'`);
+        add("beat_chunk", 0.8, `beat chop from '${incoming.title}'`);
       }
     }
 
     const pick = this.pickWeightedPad(candidates);
     if (!pick) return;
 
-    this.lastAutoAt = now;
-    this.trigger(pick.id, "jev", pick.reason, opts.moment);
+    this.recentAuto = [pick.id, ...this.recentAuto.filter((x) => x !== pick.id)].slice(0, 5);
+    this.trigger(pick.id, "jev", pick.reason, opts.moment, opts.landAt);
+  }
+
+  /** A pad went off in the last so many seconds. */
+  justHit(seconds: number): boolean {
+    return Date.now() - this.lastHitAt < seconds * 1000;
+  }
+
+  private isPiano(live: Deck | null, other: Deck | null = null): boolean {
+    return /amapiano|piano|afro|3-step|gqom|kwaito/i.test(`${live?.track?.genre ?? ""} ${other?.track?.genre ?? ""}`);
+  }
+
+  /** The hit after a drop NQ DJ built itself. */
+  accent(deck: Deck): void {
+    if (!this.state.autoEnabled) return;
+    const why = "hit on the drop it just built";
+    const pick = this.pickWeightedPad([
+      { id: "crash", reason: why, baseWeight: 1.1 },
+      { id: "shout", reason: why, baseWeight: 1 },
+      { id: "sub_drop", reason: why, baseWeight: 1 },
+      { id: this.isPiano(deck) ? "whistle" : "air_horn", reason: why, baseWeight: 0.95 },
+    ]);
+    if (!pick) return;
+    this.recentAuto = [pick.id, ...this.recentAuto.filter((x) => x !== pick.id)].slice(0, 5);
+    this.trigger(pick.id, "jev", pick.reason, "drop_hit");
+  }
+
+  /** An FX pad from the kit, or the built-in synth version while the kit is not there. */
+  private playFx(id: SoundPadId, at: number, beat: number, live: Deck | null, moment?: Moment, landAt?: number): string | null {
+    if (live?.playing && (id === "sub_drop" || id === "log_drum")) {
+      // Two basslines at once is mud: the song's lows step back.
+      this.schedulePocketDuck(live.eqLow.gain, eqToDb(live.store.get().eq.low), at, id === "log_drum" ? 4 * beat : 1.4, -7);
+    }
+    const played = this.kit.play(id, { at, beat, live, moment, landAt, piano: this.isPiano(live) });
+    if (played) return played;
+    switch (id) {
+      case "air_horn": case "shout": case "crowd": case "stab": this.playAirHorn(at, beat); break;
+      case "dub_siren": case "riser": case "reverse": this.playDubSiren(at, beat); break;
+      case "log_drum": case "perc": this.playLogDrum(at, beat); break;
+      case "whistle": case "claps": this.playWhistle(at, beat); break;
+      case "laser": case "scratch": case "synth_drop": this.playLaser(at, beat); break;
+      default: this.playSubDrop(at, beat);
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------- Synth FX
@@ -1495,283 +1547,77 @@ export class Soundboard {
     return { trackId: track.id, sliceSec };
   }
 
-  /**
-   * Scans sub-beat windows (beats 0, 1, 2, 3) across high-vocal bars using Mid/Side vocal
-   * dominance, transient crest factor, high-frequency presence, and onset sample alignment
-   * to capture punchy shouts/chants even on off-beat pickups. Cached by track ID.
-   */
-  private extractSongAdlibs(buffer: AudioBuffer, track: TrackDetail): AdlibSlice[] {
-    const cached = this.adlibCache.get(track.id);
-    if (cached) return cached;
-
-    const sr = buffer.sampleRate;
-    const ch0 = buffer.getChannelData(0);
-    const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
-    const isStereo = buffer.numberOfChannels > 1;
-    const beatDur = track.beat_period > 0 ? track.beat_period : 0.5;
-    const barDur = 4 * beatDur;
-
-    const candidates: { start: number; idx: number }[] = [];
-    if (track.downbeats?.length && track.downbeats.length > 8) {
-      const lo = Math.max(2, Math.floor(track.downbeats.length * 0.12));
-      const hi = Math.min(track.downbeats.length - 1, Math.ceil(track.downbeats.length * 0.88));
-      for (let i = lo; i < hi; i++) {
-        candidates.push({ start: track.downbeats[i], idx: i });
-      }
-    } else {
-      const first = track.first_downbeat || track.first_beat || 0;
-      const usableDur = buffer.duration - first - 1;
-      const tMin = first + usableDur * 0.12;
-      const tMax = first + usableDur * 0.88 - barDur;
-      for (let t = Math.max(first + barDur * 2, tMin), idx = 2; t < tMax; t += barDur, idx++) {
-        candidates.push({ start: t, idx });
-      }
-    }
-
-    const subWinSec = Math.min(beatDur * 0.92, Math.max(0.28, beatDur));
-    const subSamples = Math.max(256, Math.floor(subWinSec * sr));
-    const stride = 4;
-    const vocals = track.vocal_bars ?? [];
-    const energies = track.energy_bars ?? [];
-    const scored: { startSec: number; score: number }[] = [];
-
-    for (const c of candidates) {
-      let bestSubScore = -1;
-      let bestSubS0 = -1;
-      let bestSubPeak = 0;
-
-      for (let beat = 0; beat < 4; beat++) {
-        const subStart = c.start + beat * beatDur;
-        const s0 = Math.floor(subStart * sr);
-        if (s0 < 0 || s0 + subSamples >= ch0.length) continue;
-
-        let midSq = 0;
-        let sideSq = 0;
-        let hfSq = 0;
-        let peak = 0;
-        let prevM = 0;
-        let count = 0;
-
-        for (let i = s0; i < s0 + subSamples; i += stride) {
-          const l = ch0[i];
-          const r = ch1[i];
-          const m = 0.5 * (l + r);
-          const side = isStereo ? 0.5 * (l - r) : 0;
-          const absM = Math.abs(m);
-          if (absM > peak) peak = absM;
-          const dm = m - prevM;
-          prevM = m;
-          midSq += m * m;
-          sideSq += side * side;
-          hfSq += dm * dm;
-          count++;
-        }
-        if (!count) continue;
-
-        const midRms = Math.sqrt(midSq / count);
-        const sideRms = Math.sqrt(sideSq / count);
-        if (midRms < 0.015) continue;
-
-        const midRatio = midRms / (sideRms + 0.004);
-        const midNorm = Math.min(1.5, midRatio / 2.2);
-        const crest = Math.min(8, peak / (midRms + 0.005));
-        const hfRatio = Math.min(1.0, Math.sqrt(hfSq / count) / (midRms + 0.005));
-        const vocalWeight = vocals[c.idx] ?? 0.4;
-        const energyWeight = energies[c.idx] ?? 0.5;
-        const score =
-          vocalWeight * 2.1 +
-          midNorm * 1.45 +
-          (crest / 8) * 0.75 +
-          hfRatio * 0.55 +
-          energyWeight * 0.35;
-
-        if (score > bestSubScore) {
-          bestSubScore = score;
-          bestSubS0 = s0;
-          bestSubPeak = peak;
-        }
-      }
-
-      if (bestSubS0 >= 0 && bestSubPeak > 0) {
-        // Snap start to the first sample frame reaching 25% of the sub-beat peak minus 12ms pre-roll
-        const thresh = bestSubPeak * 0.25;
-        let onsetSample = bestSubS0;
-        const endSearch = Math.min(ch0.length - 1, bestSubS0 + subSamples);
-        for (let i = bestSubS0; i < endSearch; i += 2) {
-          const m = 0.5 * (ch0[i] + ch1[i]);
-          if (Math.abs(m) >= thresh) {
-            onsetSample = Math.max(bestSubS0, i - Math.floor(0.012 * sr));
-            break;
-          }
-        }
-        scored.push({ startSec: onsetSample / sr, score: bestSubScore });
-      }
-    }
-
-    scored.sort((a, b) => b.score - a.score);
-    const styles: AdlibStyle[] = ["shout", "chant", "chop", "echo", "stutter"];
-    const picks: AdlibSlice[] = [];
-    for (const cand of scored) {
-      if (picks.some((p) => Math.abs(p.startSec - cand.startSec) < 7.0)) continue;
-      const style = styles[picks.length % styles.length];
-      picks.push({
-        startSec: cand.startSec,
-        beats: style === "chant" ? 2 : style === "shout" ? 1 : 2,
-        style,
-        score: cand.score,
-      });
-      if (picks.length >= 8) break;
-    }
-
-    if (picks.length === 0) {
-      picks.push({
-        startSec: Math.min(Math.max(0, buffer.duration * 0.25), Math.max(0, buffer.duration - barDur)),
-        beats: 1.5,
-        style: "shout",
-        score: 0.5,
-      });
-    }
-
-    if (this.adlibCache.size >= 24) {
-      const oldest = this.adlibCache.keys().next().value;
-      if (oldest !== undefined) this.adlibCache.delete(oldest);
-    }
-    this.adlibCache.set(track.id, picks);
-    return picks;
+  /** Whose ad-libs to use: the next song's when it is in key with this one, else the song's own. */
+  private adlibSource(live: Deck | null): number | null {
+    if (this.pinnedSampleTrackId !== null) return this.adlibs.has(this.pinnedSampleTrackId) ? this.pinnedSampleTrackId : null;
+    const other = this.otherDeck(live);
+    const mine = live?.track, next = other !== live ? other?.track : null;
+    if (next && this.adlibs.has(next.id) && (!mine || this.camelotDistance(mine.camelot, next.camelot) <= 1)) return next.id;
+    if (mine && this.adlibs.has(mine.id)) return mine.id;
+    return next && this.adlibs.has(next.id) ? next.id : null;
   }
 
   /**
-   * Center-isolates & RMS-normalizes the best sub-beat vocal ad-lib from the active/other deck,
-   * half/double-time syncs it to the beat grid, and performs SHOUT / CHANT / CHOP / ECHO / STUTTER.
+   * Throws in a whole vocal phrase lifted clean out of a song, as far behind the beat as the singer was.
+   * SHOT says it and lets it echo away; STUTTER and CHOP trip over the first syllable first; LOOP answers itself.
    */
   private playSongAdlib(
     at: number,
-    samplerMode: Exclude<SamplerMode, "auto"> = "stutter",
-    source: "user" | "jev" = "user",
+    beat: number,
+    mode: Exclude<SamplerMode, "auto">,
+    source: "user" | "jev",
   ): { trackId: number; sliceSec: number } | null {
     const live = this.liveDeck();
-    const src = this.resolveSampleSource(live);
-    if (!src) {
-      if (this.loadingTrackId === null) {
-        void this.sampleSongForPad("song_adlib", source, at);
-      } else {
-        this.playSynthFallbackForPad("song_adlib", at);
-      }
-      return null;
-    }
-
-    const { track, buffer, beatPeriod, rate: srcRate } = src;
-    const allSlices = this.extractSongAdlibs(buffer, track);
-    let pool = allSlices;
-    if (live?.playing && live.track?.id === track.id) {
-      const pos = live.position();
-      const safe = allSlices.filter((s) => Math.abs(s.startSec - pos) > 4.0);
-      if (safe.length > 0) pool = safe;
-    }
-    const slice = pool[this.adlibCursor++ % pool.length];
-
+    const id = this.adlibSource(live);
+    const own = live?.playing && live.track?.id === id;
+    const clip = id === null ? null : this.adlibs.next(id, own ? live.position() : null);
+    if (id === null || !clip) return null;
     const ctx = this.engine.ctx;
-    const srcBeat = beatPeriod > 0 ? beatPeriod : 0.5;
-    const rate = live && live.playing && live.track
-      ? this.syncPlaybackRate(live, track.bpm || 120)
-      : srcRate;
-    const liveBeat = live && live.playing ? live.beatPeriod / live.rate : srcBeat / rate;
 
-    const sliceDurSec = Math.min(2.6, Math.max(0.6, slice.beats * srcBeat + 0.15));
-    const isolated = this.extractProcessedSlice(buffer, slice.startSec, sliceDurSec, "mid_vocal");
-
-    const hp = new BiquadFilterNode(ctx, { type: "highpass", frequency: 310, Q: 0.85 });
-    const presence = new BiquadFilterNode(ctx, { type: "peaking", frequency: 1650, Q: 1.0, gain: 4.0 });
-    const lp = new BiquadFilterNode(ctx, { type: "lowpass", frequency: 4800, Q: 0.85 });
-    hp.connect(presence).connect(lp);
-
-    const delayBoost = new GainNode(ctx, {
-      gain: samplerMode === "loop" || samplerMode === "stutter" || samplerMode === "shot" ? 0.5 : 0.28,
-    });
-    lp.connect(this.fxBus);
-    lp.connect(delayBoost).connect(this.delay);
-
-    // Performance patterns shaped by active sampler mode: [offsetBeats, clipOffsetBeats, durBeats, gain, pitchMult]
-    let hits: [number, number, number, number, number][];
-    let styleLabel: string;
-    if (samplerMode === "shot") {
-      hits = [[0, 0, Math.min(1.5, Math.max(0.8, slice.beats)), 0.96, 1.0]];
-      styleLabel = "SHOUT";
-    } else if (samplerMode === "loop") {
-      hits = [
-        [0, 0, 0.95, 0.94, 1.0],
-        [2.0, 0, 0.95, 0.9, 1.0],
-        [4.0, 0, 0.95, 0.94, 1.0],
-        [6.0, 0, 0.95, 0.84, 1.0],
-      ];
-      styleLabel = "ECHO LOOP";
-    } else if (samplerMode === "chop") {
-      hits = [
-        [0, 0, 0.48, 0.92, 1.0],
-        [0.5, 0, 0.24, 0.88, 1.0],
-        [0.75, 0, 0.24, 0.92, 1.02],
-        [1.0, 0.25, 0.9, 0.96, 1.0],
-      ];
-      styleLabel = "CHOP";
-    } else {
-      hits = [
-        [0, 0, 0.24, 0.72, 1.0],
-        [0.25, 0, 0.24, 0.82, 1.02],
-        [0.5, 0, 0.24, 0.9, 1.04],
-        [0.75, 0, 1.1, 0.98, 1.0],
-      ];
-      styleLabel = "STUTTER";
+    // The singer's timing: first (half) beat from now that leaves room for the push or drag.
+    let start = at;
+    if (live?.playing && live.track) {
+      const step = live.beatPeriod * (source === "user" ? 0.5 : 1);
+      const from = live.track.first_beat + (clip.late % (source === "user" ? 0.5 : 1)) * live.beatPeriod;
+      start = live.timeAt(from + Math.ceil((live.position() + 0.02 - from) / step) * step);
     }
 
-    const totalCtxDur = Math.max(...hits.map(([bOff, _c, durB]) => (bOff + durB) * liveBeat));
+    const head = Math.min(0.24 * beat, clip.buffer.duration * 0.5);
+    const long = clip.buffer.duration;
+    const again = Math.ceil(long / beat / 2) * 2 + 2; // beats until it may answer
+    // [beats, seconds of the clip (0 = all), level, speed, pan]
+    const hits: [number, number, number, number, number][] =
+      mode === "stutter" ? [[0, head, 0.7, 1, -0.3], [0.25, head, 0.8, 1, 0.3], [0.5, head, 0.9, 1, 0], [1, 0, 1, 1, 0]]
+        : mode === "chop" ? [[0, head, 0.85, 1, -0.4], [0.75, head, 0.85, 1, 0.4], [1.5, 0, 1, 1, 0], [1.5 + again, 0, 0.8, 0.794, 0]]
+          : mode === "loop" ? [[0, 0, 1, 1, 0], [again, 0, 0.7, 1, -0.6], [2 * again, 0, 0.75, 1, 0.6]]
+            : [[0, 0, 1, 1, 0]];
 
-    if (live && live.playing) {
-      const baseMidDb = eqToDb(live.store.get().eq.mid);
-      this.schedulePocketDuck(live.eqMid.gain, baseMidDb, at, totalCtxDur, -4.5, 0.04, 0.1);
-    }
-
-    for (const [idx, [bOff, clipOffBeats, durBeats, peakGain, pitchMult]] of hits.entries()) {
-      const t0 = at + bOff * liveBeat;
-      const durCtx = Math.max(0.08, durBeats * liveBeat);
-      const clipOff = Math.max(0, Math.min(isolated.duration - 0.08, clipOffBeats * srcBeat));
-      const clipDur = Math.min(isolated.duration - clipOff, durBeats * srcBeat + 0.03);
-
-      const src = new AudioBufferSourceNode(ctx, { buffer: isolated, playbackRate: rate * pitchMult });
+    const bus = new GainNode(ctx, { gain: 1.2 });
+    const throwIn = new GainNode(ctx, { gain: 0.35 });
+    bus.connect(this.fxBus);
+    bus.connect(throwIn).connect(this.delay);
+    let over = start;
+    hits.forEach(([b, sec, level, rate, pan], i) => {
+      const t0 = start + b * beat;
+      const dur = (sec || long) / rate;
+      const src = new AudioBufferSourceNode(ctx, { buffer: clip.buffer, playbackRate: rate });
       const env = new GainNode(ctx, { gain: 0 });
-      src.connect(env).connect(hp);
-
-      env.gain.setValueAtTime(0, t0);
-      env.gain.linearRampToValueAtTime(peakGain, t0 + 0.01);
-      env.gain.setValueAtTime(peakGain, Math.max(t0 + 0.02, t0 + durCtx - 0.022));
-      env.gain.linearRampToValueAtTime(0, t0 + durCtx);
-
-      src.start(t0, clipOff, clipDur);
-      const isLast = idx === hits.length - 1;
+      const side = new StereoPannerNode(ctx, { pan });
+      src.connect(env).connect(side).connect(bus);
+      env.gain.setValueAtTime(level, t0);
+      env.gain.setValueAtTime(level, Math.max(t0, t0 + dur - 0.012));
+      env.gain.linearRampToValueAtTime(0, t0 + dur);
+      src.start(t0, 0, sec || long);
+      over = Math.max(over, t0 + dur);
+      if (!sec && live?.playing) this.schedulePocketDuck(live.eqMid.gain, eqToDb(live.store.get().eq.mid), t0, dur, -4.5, 0.04, 0.1);
       src.onended = () => {
-        src.disconnect();
-        env.disconnect();
-        if (isLast) {
-          window.setTimeout(() => {
-            hp.disconnect();
-            presence.disconnect();
-            lp.disconnect();
-            delayBoost.disconnect();
-          }, 1600);
-        }
+        src.disconnect(); env.disconnect(); side.disconnect();
+        if (i === hits.length - 1) window.setTimeout(() => { bus.disconnect(); throwIn.disconnect(); }, 200);
       };
-    }
-
-    const sliceSec = Math.round(slice.startSec * 10) / 10;
-    this.store.set({
-      lastAdlib: {
-        padLabel: "AD-LIB",
-        trackTitle: track.title || "Track",
-        style: styleLabel,
-        sliceSec,
-        mode: samplerMode,
-        trackId: track.id,
-      },
     });
-    return { trackId: track.id, sliceSec };
+
+    const title = [this.decks.A.track, this.decks.B.track].find((x) => x?.id === id)?.title ?? "Track";
+    this.store.set({ lastAdlib: { padLabel: "AD-LIB", trackTitle: title, style: mode.toUpperCase(), sliceSec: clip.start, mode, trackId: id } });
+    return { trackId: id, sliceSec: clip.start };
   }
 }

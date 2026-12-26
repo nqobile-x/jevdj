@@ -30,6 +30,8 @@ const SAMPLER_KEY_LABEL: Record<string, string> = {
   air_horn: "AIR HORN", dub_siren: "DUB SIREN", log_drum: "LOG DRUM", whistle: "WHISTLE",
   laser: "LASER", sub_drop: "808 DROP", vocal_chunk: "VOX CHUNK", beat_chunk: "BEAT CHOP",
   live_mashup: "4B MASHUP", song_adlib: "SONG AD-LIB",
+  riser: "RISER", crash: "CRASH", scratch: "SCRATCH", claps: "CLAP BUILD", shout: "SHOUT", reverse: "REVERSE",
+  stab: "STAB", perc: "PERC FILL", synth_drop: "SYNTH DROP", crowd: "CROWD",
   "mode:shot": "MODE: SHOT", "mode:loop": "MODE: LOOP", "mode:stutter": "MODE: STUTTER", "mode:chop": "MODE: CHOP",
 };
 
@@ -59,6 +61,7 @@ interface Props {
   onSwitch: () => void;
   radio: RadioStatus | null;
   onRate: (v: 1 | -1) => void;
+  onRateMove: (value: 1 | -1) => void;
   playedTick: number; // bumps when a track starts, so the set list refreshes
   onCommand: (text: string) => Promise<CommandResult>;
   canTranscribe: boolean;
@@ -267,7 +270,7 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
       {mastery && (
         <div className="mastery-card">
           <div className="mastery-head">
-            <span className="lbl">UNBIASED 37-GENRE MASTERY</span>
+            <span className="lbl">{`${mastery.total_genres}-GENRE MASTERY`}</span>
             <span className="mono small ok">
               {mastery.perfect_genres}/{mastery.total_genres} PERFECT · {mastery.overall_score}% AVG · {mastery.cross_genre_score}% BRIDGE
             </span>
@@ -275,9 +278,9 @@ function Learned({ soundboard, onClose }: { soundboard: Soundboard; onClose: () 
               className="btn tiny go"
               disabled={trainingAll}
               onClick={() => void runTrainAll()}
-              title="Run unbiased training & evaluation loop across all 37 global genres"
+              title="Run unbiased training & evaluation loop across every genre it knows"
             >
-              {trainingAll ? "TRAINING..." : "TRAIN ALL 37 GENRES"}
+              {trainingAll ? "TRAINING..." : `TRAIN ALL ${mastery.total_genres} GENRES`}
             </button>
           </div>
         </div>
@@ -398,7 +401,7 @@ const TUNERS: [QueueTuner, string][] = [["balanced", "BAL"], ["familiar", "FAM"]
 const PERSONAS: [DJPersona, string][] = [["auto", "AUTO"], ["mc", "MC"], ["host", "HOST"], ["crate_digger", "DIG"], ["chill", "CHILL"]];
 
 export function AIPanel({
-  auto, decisions, soundboard, onVeto, onPickAnother, onMixNow, onSwitch, radio, onRate, playedTick,
+  auto, decisions, soundboard, onVeto, onPickAnother, onMixNow, onSwitch, radio, onRate, onRateMove, playedTick,
   onCommand, canTranscribe, listener, onRename, onListening, tuner = "balanced", onTuner, persona = "auto", onPersona,
   chatMessages = [], onClearChat, momentum = null, choices = [], onPickChoice, onHypeTap, onReload, onRoulette, rouletteSpinning = false,
 }: Props) {
@@ -469,6 +472,14 @@ export function AIPanel({
             <span className="lbl">{auto.enabled ? "waiting for a plan" : "AUTO is off"}</span>
           )}
           {auto.lastVoice && <span className="voice-line ellipsis">“{auto.lastVoice.text}”</span>}
+        </div>
+        <div className="rate-row" title="What NQ DJ does to the song by itself, between mixes. FLAIR sets how wild it gets">
+          <span className="lbl">LIVE MOVE</span>
+          <span className="val ellipsis">
+            {auto.move ? <><span className="hot">{auto.move.label}</span> {auto.move.reason}</> : "-"}
+          </span>
+          <button className={`btn tiny ${auto.move?.rated === 1 ? "on-fire" : ""}`} disabled={!auto.move} onClick={() => onRateMove(1)} aria-label="More moves like that" title="More of that move">🔥</button>
+          <button className={`btn tiny ${auto.move?.rated === -1 ? "on-nah" : ""}`} disabled={!auto.move} onClick={() => onRateMove(-1)} aria-label="Fewer moves like that" title="Less of that move">👎</button>
         </div>
         <div className="rate-row">
           <span className="lbl">LAST MIX</span>

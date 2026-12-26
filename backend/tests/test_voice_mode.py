@@ -108,7 +108,7 @@ def test_play_requests_find_tracks():
     assert act("play some gqom")["track_id"] == 2
     assert act("can you play mnike")["track_id"] == 4
     assert act("play soweto sunrise", current=TRACKS[0])["action"] == "not_found"  # already playing
-    assert act("play despacito")["action"] == "not_found"
+    assert act("play despacito") == {"action": "station", "query": "despacito"}  # not in the crate: go and find it
     assert act("what's playing", current=TRACKS[2]) == {"action": "now_playing", "title": "Water", "artist": "Tyla"}
     assert act("what song is this")["action"] == "nothing_playing"
 
@@ -170,8 +170,8 @@ def test_template_lines_have_variety_and_no_blank_name(tmp_path):
     # the same text is spoken from the cache (no second synthesis)
     calls = []
     named.allow_robot = True  # the OS voice is opt-in
-    named._speak_groq = lambda text, out: False
-    named._speak_edge = lambda text, out: False
+    named._speak_groq = lambda text, out, how=None: False
+    named._speak_edge = lambda text, out, how=None: False
     named._speak_kokoro = lambda text, out: False
     import app.voice.local_tts as lt
     orig = lt.speak_to_file
@@ -206,11 +206,11 @@ def test_lines_are_spoken_like_a_dj_not_a_spec_sheet(tmp_path):
     # A model that reads out numbers anyway is overruled by a built-in line; with no natural
     # voice available the line is shown, not read by the robot voice.
     v._groq_line = lambda c: "We're at 117 BPM in 8A, so here comes Water."
-    v._speak_groq = lambda text, out: False
-    v._speak_edge = lambda text, out: False
+    v._speak_groq = lambda text, out, how=None: False
+    v._speak_edge = lambda text, out, how=None: False
     v._speak_kokoro = lambda text, out: False
     res = asyncio.run(v.line(ctx))
-    assert res["source"] == "template" and "BPM" not in res["text"] and "Water" in res["text"]
+    assert res["source"] == "template" and "BPM" not in res["text"] and ("Water" in res["text"] or "Tyla" in res["text"])
     assert res["audio_url"] is None and res["silent"] is True
 
 
@@ -221,10 +221,10 @@ def test_technical_filter_and_rate_limit_fallback(tmp_path):
         assert TECHNICAL.search(bad), bad
 
     v = DJVoice("key", "m", tmp_path, listener="Thandi")
-    v._speak_groq = lambda text, out: False
+    v._speak_groq = lambda text, out, how=None: False
     edge_calls = []
 
-    def fake_edge(text, out):
+    def fake_edge(text, out, how=None):
         edge_calls.append(text)
         out.write_bytes(b"RIFF" + b"0" * 100)
         return True

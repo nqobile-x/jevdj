@@ -4,7 +4,7 @@ import { AutoDJ } from "./audio/autodj";
 import { BeatLock } from "./audio/beatlock";
 import { Deck } from "./audio/deck";
 import { Engine, type SoundProfile } from "./audio/engine";
-import { MixRecorder } from "./audio/recorder";
+import { MixRecorder, readTape, type MixTape } from "./audio/recorder";
 import { SOUND_PADS, Soundboard } from "./audio/soundboard";
 import { AIPanel, EVOLUTION_EVENT } from "./components/AIPanel";
 import { DeckView } from "./components/DeckView";
@@ -98,6 +98,8 @@ export default function App() {
   const [boothMode, setBoothMode] = useState<BoothMode>("dj");
   const [videoReadyTick, setVideoReadyTick] = useState(0);
   const stationKey = useRef<string>("");
+  const pendingAsk = useRef<string | null>(null); // a requested artist whose first song is still downloading
+  const [tape, setTape] = useState<MixTape | null>(null); // the last recording, not taught yet
   const toastTimer = useRef<number | null>(null);
   const appRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -190,7 +192,11 @@ export default function App() {
           const { type: _t, ...status } = e;
           void _t;
           setRadio((prev) => {
-            if ((prev?.ready ?? 0) === 0 && status.ready > 0) {
+            const asked = status.ready_ids?.[0];
+            if (pendingAsk.current && pendingAsk.current === status.query && asked) {
+              pendingAsk.current = null; // what the listener asked for has arrived: bring it in now
+              setTimeout(() => void auto.mixInTrack(asked), 50);
+            } else if ((prev?.ready ?? 0) === 0 && status.ready > 0) {
               setTimeout(() => void auto.replan(), 50);
             }
             return status;
@@ -292,7 +298,7 @@ export default function App() {
     return () => clearInterval(id);
   }, [rec.on, recorder]);
 
-  // Keyboard: space = play/pause live deck, Q/W = cue A/B, 1..9 = Soundboard & Smart Chunks,
+  // Keyboard: space = play/pause live deck, Q/W = cue A/B, 1..0, Z..B and S..H = soundboard pads,
   // Shift+A = AUTO, M = mix now, N = pick another, ? = shortcut list.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -328,7 +334,7 @@ export default function App() {
       else if (k === "n") void auto.veto("pick_another");
       else if (k === "r") triggerReload();
       else {
-        const pad = SOUND_PADS.find((p) => p.key === e.key);
+        const pad = SOUND_PADS.find((p) => p.key === k);
         if (pad) {
           e.preventDefault();
           soundboard.trigger(pad.id, "user");
@@ -488,8 +494,60 @@ export default function App() {
   const toggleAuto = async () => {
     if (autoState.enabled) auto.disable();
     else {
-      if (!tracks.length && !radio?.active) return notify("Library is empty - add music or open the AUDIUS tab");
-      await auto.enable();
+      // Nothing chosen yet: open on new music. FAMILIAR is the way to ask for the songs you know.
+      const fresh = !radio?.active && !order?.active && !album?.active && !moodMode?.active && tuner !== "familiar";
+      if (!tracks.length && !radio?.active) {
+        notify("Finding new music to open with...");
+        if (!(await startFresh())) return notify("Library is empty - add music or open the AUDIUS tab");
+        await auto.enable();
+        return;
+      }
+      await auto.enable(); // the first song starts straight away, the new music lines up behind it
+      if (fresh && await startFresh()) notify("FRESH SESSION: new music is lined up");
+    }
+  };
+
+  /** Fill the session with new music. False when it is offline: the crate carries on. */
+  const startFresh = async (): Promise<boolean> => {
+    try {
+      const res = await api.startFresh();
+      setRadio(res.radio);
+      setOrder(res.order);
+      stationKey.current = "stream|fresh|";
+      if (res.radio.ready > 0) void auto.replan();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  /** "Play some John Legend": their music (new included) and artists next to them, not one old track. */
+  const playRequest = async (query: string) => {
+    notify(`DIGGING FOR ${query.toUpperCase()}...`);
+    try {
+      const res = await api.requestStation(query);
+      setMoodMode(null);
+      stationKey.current = `stream|${res.label}|`;
+      pendingAsk.current = res.first_track_id ? null : res.radio.query;
+      setAlbum(null);
+      auto.setAlbum(null);
+      setRadio(res.radio);
+      setOrder(res.order);
+      if (res.first_track_id) await auto.mixInTrack(res.first_track_id);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  /** Teach NQ DJ from a recording: the one just made, or any earlier one from disk. */
+  const learnTape = async (t: MixTape | null) => {
+    if (!t) return notify("That file was not recorded with NQ DJ, so it has no mixes to learn from");
+    try {
+      const r = await api.learnTape(t);
+      setTape(null);
+      notify(r.already ? "I already learned from that recording" : `LEARNED ${r.mixes} MIXES: more like that from now on`);
+    } catch (e) {
+      notify((e as Error).message);
     }
   };
   toggleAutoRef.current = () => void toggleAuto();
@@ -502,7 +560,7 @@ export default function App() {
     const r = await api.command(text, deck?.track?.id ?? null, false, st.next?.track.id ?? null);
     // Act first, talk second: the request takes effect now, the spoken answer follows when its
     // audio is ready (or straight away through the browser's own voice if the voice API is down).
-    void api.say(r.reply.text).then((line) => auto.say(line)).catch(() => auto.say(r.reply));
+    r.spoken = api.say(r.reply.text).catch(() => r.reply).then((line) => auto.say(line)).catch(() => undefined);
     const needsAuto = () => {
       if (!st.enabled) notify("AUTO is off - say \"auto on\" or press AUTO first");
       return st.enabled;
@@ -564,6 +622,7 @@ export default function App() {
       case "smart_order": void setSmartOrder(true, (r.shape as OrderShape) ?? "auto"); break;
       case "smart_order_off": void setSmartOrder(false); break;
       case "play_track": if (r.track_id) mixIn(r.track_id); break;
+      case "station": if (r.query) void playRequest(r.query); break;
       case "set_name": if (r.name) setListener(r.name); break;
       case "steer":
       case "steer_clear":
@@ -822,8 +881,13 @@ export default function App() {
   const toggleRec = async () => {
     await engine.resume();
     if (recorder.recording) {
-      const blob = await recorder.stop();
+      const made = await api.tape(recorder.startedAt / 1000, Date.now() / 1000).catch(() => null);
+      const blob = await recorder.stop(made);
       setRec({ on: false, s: 0, bytes: 0 });
+      if (made?.mixes.length) {
+        setTape(made);
+        notify(`Saved with ${made.mixes.length} mixes. Liked it? Press TEACH and I'll mix like that`);
+      }
       if (blob) {
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -896,6 +960,8 @@ export default function App() {
         voice={autoState.voiceOn} onVoice={() => auto.setVoice(!autoState.voiceOn)}
         masterBpm={masterBpm} jevOnline={!!health?.jev_online} wsUp={wsUp}
         recording={rec.on} recSeconds={rec.s} recBytes={rec.bytes} onRecord={toggleRec}
+        tapeMixes={tape?.mixes.length ?? 0} onTeach={() => void learnTape(tape)}
+        onTeachFile={(f) => void readTape(f).then(learnTape)}
         sampleRate={engine.ctx.sampleRate}
         mixStyle={autoState.mixStyle} onMixStyle={(m) => void auto.setMixStyle(m)}
         autoMatch={autoMatch} onAutoMatch={() => setAutoMatch((v) => !v)}
@@ -917,7 +983,7 @@ export default function App() {
           videoReadyTick={videoReadyTick}
           dj={
             <Mascot mood={mood} bpm={masterBpm} line={null} crossfader={autoState.live === "B" ? 1 : autoState.live === "A" ? 0 : crossfader}
-              analyser={engine.analyser} onAir={autoState.fm} name={listener} momentum={momentum} barsToMix={autoState.barsToMix} />
+              analyser={engine.analyser} onAir={autoState.fm} name={listener} momentum={momentum} barsToMix={autoState.barsToMix} genre={liveTrack?.genre} />
           }
           onError={notify}
         />
@@ -933,7 +999,7 @@ export default function App() {
           autoMatch={autoMatch}
         />
         <Mascot mood={mood} bpm={masterBpm} line={autoState.lastVoice?.text ?? null} crossfader={autoState.live === "B" ? 1 : autoState.live === "A" ? 0 : crossfader}
-          analyser={engine.analyser} onAir={autoState.fm} name={listener} momentum={momentum} barsToMix={autoState.barsToMix} />
+          analyser={engine.analyser} onAir={autoState.fm} name={listener} momentum={momentum} barsToMix={autoState.barsToMix} genre={liveTrack?.genre} />
         <DeckView
           deck={decks.B} other={decks.A} color={CYAN} live={liveId === "B"}
           mixOut={liveId === "B" ? plan?.mix_out_s ?? null : null}
@@ -1019,9 +1085,11 @@ export default function App() {
           onSwitch={() => void auto.switchItUp()}
           radio={radio}
           onRate={(v) => void auto.rate(v)}
+          onRateMove={(v) => void auto.rateMove(v)}
           playedTick={playedTick}
           onCommand={runCommand} canTranscribe={!!health?.voice?.stt} listener={listener}
-          onRename={() => setAskName(true)} onListening={setListening}
+          onRename={() => setAskName(true)}
+          onListening={(on) => { setListening(on); if (on) engine.duckOn(); else engine.duckOff(); }}
           tuner={tuner} onTuner={(t) => void changeTuner(t)}
           persona={persona} onPersona={(p) => void changePersona(p)}
           chatMessages={chatMessages} onClearChat={() => void clearChat()}

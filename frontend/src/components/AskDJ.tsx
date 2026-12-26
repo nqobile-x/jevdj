@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type CommandResult } from "../api";
+import { listenOnce } from "../audio/listen";
 import type { ChatMessage } from "../types";
 
 interface Props {
@@ -23,6 +24,10 @@ function browserRecognizer(): SpeechRec | null {
   return Ctor ? new Ctor() : null;
 }
 
+/** The whole sentence means "stop listening", not a request with one of these words in it. */
+const ENOUGH = /^(?:ok(?:ay)?[ ,]+)?(?:that'?s all|that is all|stop listening|never ?mind|bye(?: bye)?|goodbye|we'?re done|end (?:the )?(?:chat|conversation))[.! ]*$/i;
+const TALK_LABEL = { off: "HANDS-FREE", listening: "● LISTENING", thinking: "THINKING", answering: "ANSWERING" } as const;
+
 /**
  * Voice mode: talk to NQ DJ (hold the mic) or type. "switch it up", "mix now", "play some gqom",
  * "turn it up", "louder", "radio mode", "what's playing", "call me Thandi"...
@@ -31,6 +36,8 @@ export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListenin
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [rec, setRec] = useState(false);
+  const [talk, setTalk] = useState<"off" | "listening" | "thinking" | "answering">("off");
+  const session = useRef<AbortController | null>(null); // the hands-free conversation, while there is one
   const [last, setLast] = useState<{ heard: string; reply: string; ok: boolean } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -59,6 +66,7 @@ export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListenin
   }, []);
 
   useEffect(() => () => {
+    session.current?.abort();
     media.current?.stream.getTracks().forEach((t) => t.stop());
     speech.current?.stop();
   }, []);
@@ -78,10 +86,55 @@ export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListenin
     }
   };
 
+  /** Hands-free: listen, answer out loud, listen again, until the listener stops it or goes quiet. */
+  const converse = async () => {
+    if (session.current) return session.current.abort();
+    const stop = new AbortController();
+    session.current = stop;
+    let mic: MediaStream | null = null;
+    try {
+      mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    } catch {
+      session.current = null;
+      return fail("Microphone blocked - allow it for NQ DJ, or type your request");
+    }
+    let misses = 0;
+    try {
+      while (!stop.signal.aborted) {
+        setTalk("listening");
+        onListening(true);
+        const said = await listenOnce(mic, stop.signal);
+        onListening(false);
+        if (!said) break;
+        setTalk("thinking");
+        const { text: words } = await api.transcribe(said);
+        if (stop.signal.aborted) break;
+        if (!words.trim()) {
+          if (++misses >= 3) break; // music or noise keeps setting it off
+          continue;
+        }
+        misses = 0;
+        if (ENOUGH.test(words.trim())) break;
+        const r = await onCommand(words);
+        setLast({ heard: r.heard, reply: r.reply.text, ok: r.action !== "unknown" && r.action !== "not_found" });
+        setTalk("answering");
+        // Wait for the answer to finish, so the DJ never hears itself. Stopping does not wait.
+        await Promise.race([r.spoken, new Promise<void>((res) => stop.signal.addEventListener("abort", () => res(), { once: true }))]);
+      }
+    } catch (e) {
+      fail((e as Error).message);
+    } finally {
+      onListening(false);
+      mic.getTracks().forEach((t) => t.stop());
+      session.current = null;
+      setTalk("off");
+    }
+  };
+
   const fail = (msg: string) => setLast({ heard: "", reply: msg, ok: false });
 
   const startTalk = async () => {
-    if (rec || busy) return;
+    if (rec || busy || session.current) return;
     if (canRecord) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
@@ -168,7 +221,7 @@ export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListenin
       )}
       <div className="ask-row">
         <button
-          className={`btn tiny mic ${rec ? "rec" : ""}`} disabled={!(canRecord || canSpeech) || busy} title={micTitle}
+          className={`btn tiny mic ${rec ? "rec" : ""}`} disabled={!(canRecord || canSpeech) || busy || talk !== "off"} title={micTitle}
           aria-label="Hold to talk to NQ DJ" aria-pressed={rec}
           onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); void startTalk(); }}
           onPointerUp={stopTalk} onPointerCancel={stopTalk}
@@ -176,6 +229,13 @@ export function AskDJ({ onCommand, canTranscribe, listener, onRename, onListenin
           onKeyUp={(e) => { if (e.key === " " || e.key === "Enter") stopTalk(); }}
         >
           {rec ? "● LISTENING" : "🎙 TALK"}
+        </button>
+        <button
+          type="button" className={`btn tiny mic live ${talk}`} disabled={!canRecord || rec} aria-pressed={talk !== "off"}
+          aria-label="Hands-free conversation with NQ DJ" onClick={() => void converse()}
+          title={'Talk back and forth without holding a button. It listens, answers out loud, then listens again. Press again or say "that\'s all" to stop; it also stops after 12 quiet seconds.'}
+        >
+          {TALK_LABEL[talk]}
         </button>
         <input
           ref={input} className="search ask-input" value={text} maxLength={300} disabled={busy}

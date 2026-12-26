@@ -16,8 +16,17 @@ log = logging.getLogger("nqdj.cache")
 KEEP_RECENT_S = 30 * 60
 
 
+_played: dict[str, float] = {}  # this session: file -> when the DJ last used it
+
+
+def last_used(path: Path, saved: float) -> float:
+    """When the DJ itself last used a file. Access times lie: indexing and virus scans read everything."""
+    return max(saved, _played.get(str(path.resolve()), 0.0))
+
+
 def touch(path: Path) -> None:
     """Mark as just played. Only atime moves: mtime feeds the ETag, which must stay stable mid-play."""
+    _played[str(path.resolve())] = time.time()
     try:
         os.utime(path, ns=(time.time_ns(), path.stat().st_mtime_ns))
     except OSError:
@@ -33,7 +42,7 @@ def prune(folder: Path, max_bytes: int, keep_recent_s: float = KEEP_RECENT_S) ->
             st = p.stat()
         except OSError:
             continue  # removed by a parallel request
-        entries.append((max(st.st_atime, st.st_mtime), st.st_size, p))
+        entries.append((last_used(p, st.st_mtime), st.st_size, p))
     total = sum(size for _, size, _ in entries)
     freed = 0
     # Abandoned .part files are never useful, so they go first and regardless of the limit.

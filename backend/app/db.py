@@ -134,6 +134,7 @@ _MIGRATIONS = {"source": "TEXT", "source_id": "TEXT", "permalink": "TEXT", "artw
 SAMPLER_PADS = (
     "air_horn", "dub_siren", "log_drum", "whistle", "laser",
     "sub_drop", "vocal_chunk", "beat_chunk", "live_mashup", "song_adlib",
+    "riser", "crash", "scratch", "claps", "shout", "reverse", "stab", "perc", "synth_drop", "crowd",
 )
 SAMPLER_MODES = ("auto", "shot", "loop", "stutter", "chop")
 
@@ -141,6 +142,7 @@ SAMPLER_MODES = ("auto", "shot", "loop", "stutter", "chop")
 # Feedback the booth writes for itself before any real mix: useful for style learning,
 # but never evidence of how a real mix went.
 PRIOR_NOTES = ("crate training prior", "EARS prelisten quality prior")
+TAPE_NOTE = "listener: mix it like this recording"  # a lesson, not a mix that was just scored
 EARS_SELF_NOTE = "auto: ears "  # self-graded pre-listen verdicts (evolve.learn_from_ears)
 
 
@@ -208,8 +210,15 @@ class Database:
         return {r["path"]: r["mtime"] for r in self._query("SELECT path, mtime FROM tracks WHERE source IS NULL")}
 
     def source_ids(self, source: str) -> dict[str, int]:
-        rows = self._query("SELECT id, source_id FROM tracks WHERE source = ? AND error IS NULL", (source,))
+        rows = self._query("SELECT id, source_id FROM tracks WHERE source = ? AND error IS NULL AND hidden = 0", (source,))
         return {r["source_id"]: r["id"] for r in rows}
+
+    def heard_source_ids(self, *sources: str) -> set[str]:
+        """Online ids of everything already played in any set, cleared from disk or not."""
+        marks = ", ".join("?" * len(sources))
+        return {r["source_id"] for r in self._query(
+            "SELECT DISTINCT t.source_id FROM tracks t JOIN history h ON h.track_id = t.id "
+            f"WHERE t.source IN ({marks}) AND t.source_id IS NOT NULL", tuple(sources))}
 
     def upsert_track(self, analysis: dict[str, Any], mtime: float) -> int:
         row = {k: (json.dumps(v) if k in _JSON_COLS else v) for k, v in analysis.items()}
@@ -251,6 +260,15 @@ class Database:
             else:
                 self._exec("UPDATE tracks SET hidden = 1 WHERE id = ?", (track_id,))
             return True
+
+    def hide_track(self, track_id: int) -> None:
+        """Take a track out of the crate but keep its analysis, plays and hearts (its file was cleared)."""
+        self._exec("UPDATE tracks SET hidden = 1 WHERE id = ?", (track_id,))
+
+    def last_played(self) -> dict[int, float]:
+        """When each track was last played, in any set."""
+        return {r["track_id"]: r["ts"] for r in
+                self._query("SELECT track_id, MAX(started_at) AS ts FROM history GROUP BY track_id")}
 
     def update_genres(self, updates: list[tuple[int, str]]) -> int:
         """Batch-update track genres in a single transaction."""
@@ -752,9 +770,10 @@ class Database:
         if scored_only:
             # The DJ's own pre-listen verdicts are not evidence of how a mix landed: counting them would let
             # the EARS loop vote to keep the settings it just tuned itself.
-            sql += f" AND COALESCE(f.note, '') NOT IN ({', '.join('?' * len(PRIOR_NOTES))})"
+            skip = (*PRIOR_NOTES, TAPE_NOTE)
+            sql += f" AND COALESCE(f.note, '') NOT IN ({', '.join('?' * len(skip))})"
             sql += f" AND COALESCE(f.note, '') NOT LIKE '{EARS_SELF_NOTE}%'"
-            params.extend(PRIOR_NOTES)
+            params.extend(skip)
         return [dict(r) for r in self._query(sql + " ORDER BY f.id", tuple(params))]
 
     def add_check(self, start_id: int, end_id: int, n: int, success: float, verdict: str, note: str | None) -> int:

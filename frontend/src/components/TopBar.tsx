@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { SOUND_PROFILES, type SoundProfile } from "../audio/engine";
 import type { AlbumSessionStatus, BoothMode, Flair, MixStyle, MoodStatus, Phase, Vibe } from "../types";
 
@@ -11,9 +12,9 @@ const MIX_STYLES: [MixStyle, string, string][] = [
 ];
 const FLAIRS: [Flair, string, string][] = [
   ["auto", "AUTO", "Smart flair: adapts routines (smooth, creative, turnt) to the set phase and track energy"],
-  ["smooth", "SMOOTH", "Classic blends and cuts only"],
-  ["creative", "CREATIVE", "Adds chops, teases and the odd run-it-back, when they suit the music"],
-  ["turnt", "TURNT", "Routines first: chops, teases, rewinds, edits"],
+  ["smooth", "SMOOTH", "Classic blends, with a gentle touch now and then"],
+  ["creative", "CREATIVE", "Works the song live: bass drops, builds, chops and teases when they suit the music"],
+  ["turnt", "TURNT", "Goes wild: a move on almost every phrase, plus rewinds and edits"],
 ];
 
 interface Props {
@@ -31,6 +32,10 @@ interface Props {
   recSeconds: number;
   recBytes: number;
   onRecord: () => void;
+  /** Mixes in the recording just made that NQ DJ has not learned yet. */
+  tapeMixes: number;
+  onTeach: () => void;
+  onTeachFile: (file: File) => void;
   sampleRate: number;
   mixStyle: MixStyle;
   onMixStyle: (m: MixStyle) => void;
@@ -53,6 +58,7 @@ interface Props {
 }
 
 export function TopBar(p: Props) {
+  const tapeFile = useRef<HTMLInputElement>(null);
   const mm = Math.floor(p.recSeconds / 60);
   const ss = Math.floor(p.recSeconds % 60).toString().padStart(2, "0");
   return (
@@ -151,6 +157,23 @@ export function TopBar(p: Props) {
       <button className={`btn rec ${p.recording ? "on" : ""}`} onClick={p.onRecord} title="Record the master output to a 24-bit WAV">
         ● REC {p.recording ? `${mm}:${ss} · ${(p.recBytes / 1e6).toFixed(0)} MB` : ""}
       </button>
+      <button
+        type="button" className={`btn teach ${p.tapeMixes ? "ready" : ""}`}
+        onClick={() => (p.tapeMixes ? p.onTeach() : tapeFile.current?.click())}
+        title={p.tapeMixes
+          ? "Learn from the recording you just made: the same moves and the same feel, more often"
+          : "Give NQ DJ one of its recordings (WAV) and it learns to mix that way again"}
+      >
+        TEACH{p.tapeMixes ? ` ${p.tapeMixes} MIXES` : ""}
+      </button>
+      <input
+        ref={tapeFile} type="file" accept=".wav,audio/wav" hidden aria-label="Recording to learn from"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (f) p.onTeachFile(f);
+        }}
+      />
       <div className="spacer" />
       <label className="vol" title={`SOUND - tune the output for your device (recordings are never affected).\n${SOUND_PROFILES.map((s) => `${s.label}: ${s.tip}`).join("\n")}`}>
         <span className="lbl">SOUND</span>

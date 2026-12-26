@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { onFrame } from "../frames";
 import type { Deck } from "../audio/deck";
 import { useStore } from "../store";
 import { Waveform } from "./Waveform";
@@ -27,13 +28,7 @@ export function DeckView({ deck, color, other, live, mixOut, mixIn, onDropTrack,
   const [over, setOver] = useState(false);
 
   useEffect(() => {
-    let raf = 0;
-    const loop = () => {
-      setPos(deck.position());
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return onFrame(() => setPos(deck.position()), 20);
   }, [deck]);
 
   const t = st.track;

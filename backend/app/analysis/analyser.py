@@ -191,38 +191,60 @@ def fit_grid(beat_times: np.ndarray, tempo_hint: float) -> tuple[float, float]:
 FINE_HOP = 128  # ~5.8 ms at 22.05 kHz
 
 
-def refine_grid(y: np.ndarray, sr: int, period: float, first_beat: float, duration: float) -> tuple[float, float]:
-    """Sub-frame grid refinement: search tempo (+-0.15 BPM) and phase (+-40 ms) that put the grid
-    right on the kick attacks. Beat trackers quantise to ~23 ms frames; a blend needs < 5 ms."""
+KICK_REACH = 0.21  # of a beat: a sixteenth is 0.25, and a log drum there must not pull the grid over
+KICK_SURE = 1.25  # how much louder the kick must be to move the grid further than the tracker's own error
+
+
+def kick_envelope(y: np.ndarray, sr: int) -> np.ndarray:
     import librosa
 
-    env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=FINE_HOP, n_fft=2048, n_mels=24, fmax=180)
-    if not len(env) or not np.any(env):
-        return period, first_beat
+    return librosa.onset.onset_strength(y=y, sr=sr, hop_length=FINE_HOP, n_fft=2048, n_mels=24, fmax=180)
+
+
+def lock_to_kick(env: np.ndarray, sr: int, period: float, first_beat: float, duration: float) -> tuple[float, float, float]:
+    """(period, first beat, kick strength) of the grid that sits best on the kick attacks.
+
+    Tempo (+-0.15 BPM) and phase are searched together, turning around the MIDDLE of the song: a tempo that
+    is 0.04 BPM out slides 130 ms over a six minute song, and seen from the first beat that looks like a
+    phase error too big to be true. A move past +-40 ms needs clearly louder kicks as proof."""
+    n = int((duration - 0.05 - first_beat) / period)
+    if n < 16 or not len(env) or not np.any(env):
+        return period, first_beat, 0.0
     env = env / (np.max(env) + 1e-9)
+    mid = n // 2
+    centre = first_beat + mid * period
+    steps = np.arange(-mid, n - mid)
+    offsets = np.arange(-KICK_REACH * period, KICK_REACH * period, 0.002)
+    near = np.abs(offsets) <= 0.040
     bpm0 = 60.0 / period
-    offsets = np.arange(-0.040, 0.0401, 0.002)
-    best = (-1.0, period, first_beat)
-    scores_by_bpm: dict[float, tuple[float, float]] = {}
-    for bpm in bpm0 + np.arange(-0.15, 0.151, 0.01):
-        p = 60.0 / bpm
-        beats = np.arange(first_beat, duration - 0.05, p)
-        if len(beats) < 16:
-            return period, first_beat
-        frames = np.round((beats[None, :] + offsets[:, None]) * sr / FINE_HOP).astype(int)
-        frames = np.clip(frames, 0, len(env) - 1)
-        s = env[frames].mean(axis=1)
-        i = int(np.argmax(s))
-        scores_by_bpm[round(float(bpm), 2)] = (float(s[i]), float(offsets[i]))
-        if s[i] > best[0]:
-            best = (float(s[i]), p, first_beat + float(offsets[i]))
+    whole = round(bpm0)
+    tempos = bpm0 + np.arange(-0.15, 0.1501, 0.005)
+    if abs(whole - bpm0) <= 0.15:
+        tempos = np.append(tempos, whole)
+    rows = []
+    for bpm in tempos:
+        frames = np.round((centre + steps[None, :] * 60.0 / bpm + offsets[:, None]) * sr / FINE_HOP).astype(int)
+        score = env[np.clip(frames, 0, len(env) - 1)].mean(axis=1)
+        a, b = int(np.argmax(np.where(near, score, -1))), int(np.argmax(score))
+        rows.append((float(bpm), float(score[a]), a, float(score[b]), b))
+    close, far = max(rows, key=lambda r: r[1]), max(rows, key=lambda r: r[3])
+    # A peak at the very edge belongs to something further out: a sixteenth, not this beat.
+    use_far = far[3] > KICK_SURE * close[1] and 0 < far[4] < len(offsets) - 1
+    bpm, best, at = (far[0], far[3], far[4]) if use_far else close[:3]
     # Dance music usually sits on an integer BPM: prefer it when it scores within 1% of the best.
-    int_bpm = float(round(60.0 / best[1]))
-    if int_bpm in scores_by_bpm and scores_by_bpm[int_bpm][0] >= best[0] * 0.99:
-        s, off = scores_by_bpm[int_bpm]
-        best = (s, 60.0 / int_bpm, first_beat + off)
-    _score, p, fb = best
-    return p, fb % p
+    if tempos[-1] == whole:
+        r = rows[-1]
+        score, i = (r[3], r[4]) if use_far else (r[1], r[2])
+        if score >= best * 0.99:
+            bpm, best, at = r[0], score, i
+    p = 60.0 / bpm
+    return p, (centre + float(offsets[at])) % p, best
+
+
+def refine_grid(y: np.ndarray, sr: int, period: float, first_beat: float, duration: float) -> tuple[float, float]:
+    """Sub-frame grid refinement on the kick attacks. Beat trackers quantise to ~23 ms frames; a blend needs < 5 ms."""
+    p, first, _strength = lock_to_kick(kick_envelope(y, sr), sr, period, first_beat, duration)
+    return p, first
 
 
 def fold_period(period: float, genre: str | None = None) -> float:
@@ -382,6 +404,57 @@ def mix_windows(vocal: np.ndarray, downbeats: np.ndarray, duration: float) -> tu
 
 # ---------------------------------------------------------------- main
 
+def split_hits(mag: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Magnitudes of the harmonic and percussive parts. The same numbers as librosa.decompose.hpss, but its
+    two median filters (half of all analysis time) are cut into strips and run on all cores."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scipy.ndimage import median_filter
+
+    n = max(1, min(4, (os.cpu_count() or 2) // 2))
+    harm, perc = np.empty_like(mag), np.empty_like(mag)
+
+    def across_time(rows: slice) -> None:
+        harm[rows] = median_filter(mag[rows], size=(1, 31), mode="reflect")
+
+    def across_pitch(cols: slice) -> None:
+        perc[:, cols] = median_filter(mag[:, cols], size=(31, 1), mode="reflect")
+
+    def strips(length: int) -> list[slice]:
+        edges = np.linspace(0, length, n + 1).astype(int)
+        return [slice(a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+
+    with ThreadPoolExecutor(n) as pool:
+        list(pool.map(across_time, strips(mag.shape[0])))
+        list(pool.map(across_pitch, strips(mag.shape[1])))
+    # Wiener mask: the two shares add up to 1, so the second is what the first leaves over.
+    harm *= harm
+    perc *= perc
+    perc += harm
+    share = np.divide(harm, perc, out=np.full_like(mag, 0.5), where=perc > np.finfo(mag.dtype).tiny)
+    mag_h = mag * share
+    return mag_h, mag - mag_h
+
+
+_warm = False
+
+
+def warm() -> None:
+    """Load and compile the audio tools once, while the app opens, so the first song does not wait for it."""
+    global _warm
+    if _warm:
+        return
+    _warm = True
+    import librosa
+
+    y = np.random.default_rng(1).normal(0, 0.1, SR * 4).astype(np.float32)
+    mag = np.abs(librosa.stft(y, hop_length=HOP))
+    split_hits(mag)
+    onset = librosa.onset.onset_strength(y=y, sr=SR, hop_length=HOP)
+    librosa.beat.beat_track(onset_envelope=onset, sr=SR, hop_length=HOP, start_bpm=113, units="time")
+    librosa.feature.chroma_stft(S=mag ** 2, sr=SR, hop_length=HOP)
+
+
 def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
     import librosa
 
@@ -394,8 +467,7 @@ def analyse_file(path: str | os.PathLike) -> TrackAnalysis:
         raise ValueError("track shorter than 20s")
 
     stft = librosa.stft(y, hop_length=HOP)
-    harm, perc = librosa.decompose.hpss(stft)
-    mag_h, mag_p = np.abs(harm), np.abs(perc)
+    mag_h, mag_p = split_hits(np.abs(stft))
     freqs = librosa.fft_frequencies(sr=sr)
 
     # Tempo and beat grid from mel onsets of the full mix.

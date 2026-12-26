@@ -240,6 +240,8 @@ input[type="range"] { accent-color: var(--text); height: 4px; cursor: pointer; }
 .deck input[type="range"] { accent-color: var(--deck); }
 
 /* ------------------------------------------------------------ mascot booth */
+.mascot-3d { flex: 1 1 150px; width: 100%; min-height: 60px; height: 0; display: block; }
+.booth.solid { padding: 2px 4px 6px; }
 .booth {
   background: radial-gradient(circle at 50% 28%, #1e2736 0%, #0b0e13 72%);
   border: 1px solid var(--line);
@@ -916,6 +918,13 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
 .ask-input { flex: 1; min-width: 0; }
 .btn.mic { white-space: nowrap; }
 .btn.mic.rec { color: #fff; background: #b3142a; border-color: #ff3b4d; box-shadow: 0 0 10px rgba(255, 59, 77, 0.5); }
+.btn.mic.live { min-width: 86px; }
+.btn.mic.live.listening { color: #fff; background: #b3142a; border-color: #ff3b4d; box-shadow: 0 0 10px rgba(255, 59, 77, 0.5); }
+.btn.mic.live.thinking { color: var(--amber); border-color: var(--amber); }
+.btn.mic.live.answering { color: var(--cyan); border-color: var(--cyan); }
+.btn.teach.ready { color: #050709; background: var(--amber); border-color: var(--amber); }
+/* Minimised desktop window: nothing to see, so nothing moves (see frames.ts). */
+:root[data-minimised="1"] *, :root[data-minimised="1"] *::before, :root[data-minimised="1"] *::after { animation-play-state: paused !important; }
 .ask-last { font-size: 11px; color: var(--text); }
 .ask-last.bad { color: #ff8a96; }
 .btn.fm.on { color: #fff; background: #b3142a; border-color: #ff3b4d; box-shadow: 0 0 10px rgba(255, 59, 77, 0.45); }
@@ -949,6 +958,7 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
 @media (max-width: 760px) {
   html, body, #root { height: auto; min-height: 100%; }
   .app { height: auto; min-height: 100vh; display: flex; flex-direction: column; }
+  .app > .video-stage:not(.cinema) { min-height: 320px; }
   .app > .splitter-y, .bottom .splitter-x { display: none; }
   .decks, .mixer { display: flex; flex-direction: column; overflow: visible; }
   .decks > *, .mixer > * { min-width: 0; }
@@ -979,6 +989,7 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
   html, body, #root { height: auto; min-height: 100%; }
   body { overflow-x: hidden; overflow-y: auto; }
   .app { height: auto; min-height: 100vh; grid-template-rows: auto auto auto 6px max(440px, var(--bottom-h, 480px)); }
+  .app > .video-stage:not(.cinema) { min-height: 320px; }
   .decks, .deck { overflow: visible; }
   .wave-zoom { min-height: 54px; }
 }
@@ -1488,7 +1499,7 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
   border-color: var(--cyan); color: var(--cyan); background: rgba(0, 229, 255, 0.14);
 }
 .video-stage {
-  display: flex; flex-direction: column; min-height: 220px; height: 320px;
+  display: flex; flex-direction: column; min-height: 0; /* fills its row: the controls are never cut off */
   background: #070a0e; border: 1px solid var(--line); overflow: hidden;
 }
 .video-stage.cinema {
@@ -1518,7 +1529,7 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
 .video-hud-left, .video-hud-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .video-hud-center { flex: 1; text-align: center; font-weight: 600; font-size: 12px; }
 .video-controls {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0;
   padding: 6px 10px; background: rgba(11, 14, 18, 0.94); border-top: 1px solid var(--line);
 }
 .video-monitors { display: flex; align-items: center; gap: 6px; margin-right: 4px; }
@@ -1635,3 +1646,8 @@ td.row-actions { max-width: none; overflow: visible; white-space: nowrap; }
 }
 .video-stage { --deck: var(--cyan); } /* tiny "on" buttons take their colour from --deck, which only decks set */
 .video-el.portrait { object-fit: contain; background: radial-gradient(ellipse at center, #10151c 0%, #050709 75%); }
+
+/* 3D Nqobo talks in a caption under his face, not a bubble over it */
+.booth.solid .bubble { top: auto; bottom: 52px; left: 8px; right: 8px; background: rgba(5, 7, 9, 0.86); color: var(--text); border: 1px solid var(--amber); text-align: center; }
+.booth.solid .bubble::after { display: none; }
+.booth.solid .bubble.listen { border-color: var(--red); color: #fff; }

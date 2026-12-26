@@ -8,6 +8,7 @@ today's taste leads while long-term favorites stay remembered.
 from __future__ import annotations
 
 import math
+import random
 import re
 import time
 from typing import Any
@@ -293,6 +294,20 @@ def suggested_queries(profile: dict[str, Any] | None, limit: int = 8) -> list[st
             break
         _add(fallback)
     return out[:limit]
+
+
+def fresh_seed_queries(profile: dict[str, Any] | None, rng: random.Random, year: int) -> list[str]:
+    """Searches that open a new session: the listener's lanes, but this year's music, and a different
+    mix of lanes every time so two sessions never start from the same place."""
+    prof = profile or {}
+    top_g = list((prof.get("genre_weights") or {}).keys())[:5] or ["amapiano", "afro house", "deep house", "hip hop"]
+    top_a = list((prof.get("artist_weights") or {}).keys())[:10]
+    lanes = rng.sample(top_g, min(2, len(top_g)))
+    seeds = [f"new {lanes[0]} {year}"]
+    if top_a:
+        seeds.append(f"{rng.choice(top_a).title()} new {year}")
+    seeds += [f"new {g} {year}" for g in lanes[1:]]
+    return seeds[:3]
 
 
 def for_you_seed_queries(profile: dict[str, Any] | None) -> list[str]:

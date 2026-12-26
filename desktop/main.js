@@ -6,7 +6,7 @@
  * Everything stays on this machine: the window only ever loads http://127.0.0.1:<port>.
  */
 
-const { app, BrowserWindow, dialog, screen, session, shell } = require("electron");
+const { app, BrowserWindow, dialog, powerSaveBlocker, screen, session, shell } = require("electron");
 const { spawn, execFile } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -26,6 +26,8 @@ let backend = null;
 let win = null;
 let origin = "";
 let quitting = false;
+let started = false; // the booth is up: from here on a backend crash must not end the music
+const crashes = [];
 const backendLog = [];
 
 // A DJ app must be able to make sound without a click first (voice greeting, AUTO resume).
@@ -86,7 +88,19 @@ function startBackend(port) {
   backend.stderr.on("data", keep);
   backend.on("exit", (code) => {
     backend = null;
-    if (!quitting && win && !win.isDestroyed()) {
+    if (quitting) return;
+    // The page does the mixing, so the song plays on while the backend comes back. Give up only when it
+    // keeps falling over.
+    const now = Date.now();
+    crashes.push(now);
+    if (started && crashes.filter((t) => now - t < 10 * 60_000).length <= 3) {
+      console.log(`backend stopped (code ${code}): starting it again`);
+      setTimeout(() => {
+        if (!quitting && !backend) startBackend(port);
+      }, 1500);
+      return;
+    }
+    if (win && !win.isDestroyed()) {
       dialog.showErrorBox("NQ DJ", `The backend stopped (code ${code}).\n\n${backendLog.slice(-12).join("")}`);
       app.quit();
     }
@@ -111,7 +125,7 @@ const SPLASH = "data:text/html;charset=utf-8," + encodeURIComponent(`<!doctype h
 .s{margin-top:14px;color:#7f8c9b;letter-spacing:.18em;font-size:11px}
 .r{width:54px;height:54px;margin:26px auto 0;border-radius:50%;border:3px solid #212934;border-top-color:#ffb000;border-right-color:#00e5ff;animation:t 1s linear infinite}
 @keyframes t{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.r{animation:none}}</style></head>
-<body><div class="b"><div class="l">NQ<span>DJ</span></div><div class="s">OPEN-FORMAT AI DJ &middot; VIDEO MIX &middot; 37-GENRE BRAIN</div><div class="r"></div></div></body></html>`);
+<body><div class="b"><div class="l">NQ<span>DJ</span></div><div class="s">OPEN-FORMAT AI DJ &middot; VIDEO MIX &middot; WORLD-GENRE BRAIN</div><div class="r"></div></div></body></html>`);
 
 function createWindow() {
   win = new BrowserWindow({
@@ -143,7 +157,25 @@ function createWindow() {
       if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     }
   });
+  // Minimised, the page must keep running (the mix plays on) but it has nothing to draw: tell it so.
+  const setMinimised = (on) => {
+    if (win && !win.isDestroyed()) void win.webContents.executeJavaScript(`document.documentElement.dataset.minimised = "${on ? 1 : 0}"`).catch(() => undefined);
+  };
+  win.on("minimize", () => setMinimised(true));
+  win.on("hide", () => setMinimised(true));
+  win.on("restore", () => setMinimised(false));
+  win.on("show", () => setMinimised(false));
+  // While music sounds, the computer does not fall asleep, minimised or not. The screen may still go dark.
+  let awake = null;
+  win.webContents.on("audio-state-changed", ({ audible }) => {
+    if (audible && awake === null) awake = powerSaveBlocker.start("prevent-app-suspension");
+    if (!audible && awake !== null) {
+      powerSaveBlocker.stop(awake);
+      awake = null;
+    }
+  });
   win.on("closed", () => {
+    if (awake !== null) powerSaveBlocker.stop(awake);
     win = null;
   });
   return win;
@@ -178,6 +210,7 @@ async function main() {
         win.focus();
       }
     }
+    started = true;
     console.log(`NQ DJ ready at ${origin}`);
     // Support aid: NQDJ_SCREENSHOT=<file.png> saves what the window shows a few seconds after start.
     const shot = process.env.NQDJ_SCREENSHOT;

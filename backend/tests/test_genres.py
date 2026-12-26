@@ -193,10 +193,11 @@ def test_playbook_teaches_the_cut_on_the_first_vocal():
 # ---------------------------------------------------------------- no home genre
 
 def test_every_major_genre_has_its_own_craft():
-    for tag, fam in [("Salsa", "latin"), ("Bachata", "latin"), ("Indie Rock", "rock"), ("Heavy Metal", "rock"),
+    for tag, fam in [("Salsa", "latin"), ("Bachata", "latin"), ("Indie Rock", "rock"), ("Heavy Metal", "metal"),
                      ("Neo Soul", "r&b"), ("Funk", "soul & funk"), ("Smooth Jazz", "jazz"), ("Gospel", "gospel"),
                      ("Country", "country"), ("UK Garage", "uk garage"), ("Baile Funk", "baile funk"),
-                     ("K-Pop", "pop"), ("Reggaeton", "dancehall"), ("Techno", "techno"), ("Amapiano", "amapiano")]:
+                     ("K-Pop", "k-pop"), ("Reggaeton", "reggaeton"), ("Dancehall", "dancehall"),
+                     ("Soukous", "soukous"), ("Bossa Nova", "brazilian"), ("Lekompo", "lekompo"), ("Techno", "techno"), ("Amapiano", "amapiano")]:
         assert genres.profile_for_genre(tag).family == fam, tag
 
 
@@ -204,7 +205,7 @@ def test_untagged_tracks_are_not_assumed_to_be_amapiano():
     # A 112 BPM pop song with some bass but no log-drum percussion
     assert infer_genre(112.0, 0.6, 0.20, 0.6, 0.36, "Bad Guy", "Billie Eilish") != "amapiano"
     # Specific genre names in the title or artist work for every genre
-    assert infer_genre(95.0, 0.7, 0.3, 0.6, 0.3, "Gasolina (Reggaeton Classic)", "Daddy Yankee") == "dancehall"
+    assert infer_genre(95.0, 0.7, 0.3, 0.6, 0.3, "Gasolina (Reggaeton Classic)", "Daddy Yankee") == "reggaeton"
     assert infer_genre(174.0, 0.8, 0.4, 0.2, 0.3, "Liquid Funk Session", "") == "drum & bass"
     # Everyday words in titles do not decide: "Country Grammar" is a rap record
     assert infer_genre(81.0, 0.7, 0.3, 0.7, 0.3, "Country Grammar", "Nelly") != "country"
@@ -223,7 +224,7 @@ def test_rock_and_jazz_never_get_long_beat_blends():
 def test_hardstyle_and_maskandi_have_their_own_playbooks():
     assert genres.profile_for_genre("Rawstyle").family == "hardstyle"
     assert genres.profile_for_genre("Maskanda").family == "maskandi"
-    assert genres.profile_for_genre("Highlife").family == "afrobeats"
+    assert genres.profile_for_genre("Highlife").family == "highlife"
     assert genres.profile_for_genre("Bongo Flava").family == "afrobeats"
     assert genres.fold_bpm(76, "hardstyle") == 152.0
 

@@ -167,7 +167,9 @@ def extend_queries(mood: dict[str, Any], profile: dict[str, Any] | None, genre: 
     genres = [genre] if genre else listener_genres(profile, limit=4)
     out = [tpl.format(g=g) for g in genres for tpl in mood["seeds"]]
     out += mood["evergreen"]
-    out += [f"{q} {suffix}" for q in mood["evergreen"] for suffix in ("new", "remix", "2025")]
+    year = time.localtime().tm_year
+    out += [f"{q} {suffix}" for q in mood["evergreen"] for suffix in ("new", "remix", str(year), str(year - 1))]
+    out += [f"{tpl.format(g=g)} {suffix}" for suffix in ("new", str(year), str(year - 1)) for g in genres for tpl in mood["seeds"]]
     return list(dict.fromkeys(out))
 
 

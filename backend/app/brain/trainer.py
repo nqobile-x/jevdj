@@ -1,6 +1,6 @@
-"""Unbiased 37-genre DJ craft trainer and perfection evaluator.
+"""Unbiased DJ craft trainer for every genre family and perfection evaluator.
 
-Tests every single genre family in genres.PROFILES equally (plus 12 cross-genre
+Tests every single genre family in genres.PROFILES equally (plus cross-genre
 bridges) across 6 craft dimensions:
 1. Genre Authenticity (25 pts): picks moves from the genre's signature craft.
 2. Harmonic Clash Safety (20 pts): never loops clashing keys (kd > 2) or double-drops kd > 1.
@@ -31,6 +31,12 @@ _CROSS_GENRE_BRIDGES: tuple[tuple[str, str], ...] = (
     ("desi", "hip hop"),
     ("arabic", "house"),
     ("maskandi", "afro house"),
+    ("soukous", "afro house"),
+    ("reggaeton", "baile funk"),
+    ("k-pop", "house"),
+    ("lekompo", "amapiano"),
+    ("reggae", "hip hop"),
+    ("synthwave", "melodic"),
 )
 
 
@@ -158,7 +164,7 @@ def evaluate_genre(fam: str, learned_bonus: dict[str, float] | None = None) -> d
 
 
 def evaluate_cross_genre() -> dict[str, Any]:
-    """Evaluate all 12 cross-genre bridge pairs."""
+    """Evaluate every cross-genre bridge pair."""
     passed = 0
     details: list[dict[str, Any]] = []
     for f1, f2 in _CROSS_GENRE_BRIDGES:
@@ -215,11 +221,15 @@ def _seed_unbiased_genre_priors(db: Any) -> int:
     }
     set_id = db.latest_set()
     added = 0
+    by_family: dict[str, int] = {}
+    for t in db.list_tracks():
+        by_family.setdefault(genres.family(t), t["id"])
     for fam, prof in genres.PROFILES.items():
-        # Ensure a representative track exists in DB?feedback left join uses tracks, or note+style suffices.
-        # We find or create no dummy tracks; we attach to any track in this family if present, else None.
-        tracks_in_fam = [t for t in db.list_tracks() if genres.family(t) == fam]
-        tid = tracks_in_fam[0]["id"] if tracks_in_fam else None
+        # A rating learns its genre from the track it is about. Without a track of this genre it would count
+        # for every genre, and be added again on each run, so the genre waits until the crate has one.
+        tid = by_family.get(fam)
+        if tid is None:
+            continue
         for idx, style in enumerate(prof.signature[:3]):
             if (fam, style) in existing:
                 continue
@@ -231,7 +241,7 @@ def _seed_unbiased_genre_priors(db: Any) -> int:
 
 
 def run_training_loop(db: Any, max_rounds: int = 3, target_score: float = 95.0) -> dict[str, Any]:
-    """Run an unbiased training loop across all 37 genres until target perfection is reached."""
+    """Run an unbiased training loop across every genre until target perfection is reached."""
     rounds = 0
     report = evaluate_all_genres(db, target_score=target_score)
     for _ in range(max_rounds):

@@ -6,6 +6,7 @@
 
 import { api } from "../api";
 import { Store } from "../store";
+import { barAt, MOVE_LABEL, phraseOffset, moodFor, type MoveId, Performer } from "./performer";
 import type { AlbumSessionStatus, DeckId, Flair, MixStyle, NextResponse, TrackSummary, TransitionPlan, TransitionStyle, Vibe, VoiceLine } from "../types";
 import type { Deck } from "./deck";
 import type { Engine } from "./engine";
@@ -38,6 +39,7 @@ export interface AutoState {
   voiceLine: VoiceLine | null;
   lastVoice: VoiceLine | null;
   history: number[];
+  move: LiveMove | null;
   album: AlbumSessionStatus | null;
 }
 
@@ -46,12 +48,20 @@ const TICK_MS = 100;
 const STALL_MS = 60_000; // a pick / load that has made no progress for this long is treated as hung
 const PAUSED_MSG = "paused - press play to carry on";
 
+/** How often a song gets a guest voice, by mood. */
+const MASHUP_CHANCE = { gentle: 0, creative: 0.6, turnt: 0.8 };
+
+/** The last thing NQ DJ did to the song by itself (see performer.ts). */
+export interface LiveMove { id: MoveId; label: string; reason: string; rated: 1 | -1 | null }
+
 export class AutoDJ {
   readonly store = new Store<AutoState>({
     enabled: false, status: "off", message: "", live: null, next: null, nextManual: false, plan: null,
     scheduled: null, barsToMix: null, mixProgress: null, vibe: "auto", mixStyle: "auto", flair: "auto", manualMix: false, lastMix: null, editArmed: null, ears: null, voiceOn: true, voiceLine: null,
-    lastVoice: null, history: [], fm: false, album: null,
+    lastVoice: null, history: [], fm: false, album: null, move: null,
   });
+  private performer: Performer;
+  private mashFor: number[] = []; // songs a mashup was already considered for
   private timer: number | null = null;
   private finishTimer: number | null = null;
   private pendingFinish: (() => void) | null = null; // completes the transition in flight, if any
@@ -73,6 +83,51 @@ export class AutoDJ {
 
   constructor(private engine: Engine, private decks: Record<DeckId, Deck>, private soundboard?: Soundboard) {
     for (const d of Object.values(decks)) d.onEnded = () => this.onDeckEnded(d);
+    this.performer = new Performer(engine, {
+      onMove: (m, deck) => {
+        this.store.set({ move: { id: m.id, label: MOVE_LABEL[m.id], reason: m.reason, rated: null } });
+        void api.soundboardLog(`move:${m.id}`, MOVE_LABEL[m.id], "jev", m.reason, "auto", deck.track?.id ?? null).catch(() => undefined);
+      },
+      layer: (reason) => this.soundboard?.trigger("live_mashup", "jev", reason),
+      padBusy: () => this.soundboard?.justHit(8) ?? false,
+      accent: (deck) => this.soundboard?.accent(deck),
+    });
+    void api.samplerStatus().then((r) => {
+      for (const id of Object.keys(MOVE_LABEL) as MoveId[]) this.performer.learned[id] = r.sampler?.[`move:${id}`]?.bonus ?? 0;
+    }).catch(() => undefined);
+  }
+
+  /** A few times a set: have another song's voice ready to sing over this one. */
+  private async prepareMashup(deck: Deck, mixOutS: number): Promise<void> {
+    const t = deck.track!;
+    const s = this.s;
+    if (s.flair !== "turnt") return; // the listener found them too much for a normal set: TURNT only
+    const mood = moodFor(s.flair, s.next?.phase ?? "build", t.genre); // soft music still goes without
+    if (Math.random() >= MASHUP_CHANCE[mood]) return;
+    const after = deck.playing ? barAt(t, deck.position()) + Math.ceil(60 / Math.max(1, deck.barLength())) : 24;
+    const out = Math.min(mixOutS, t.outro_start || Infinity, deck.state.duration - 30);
+    const still = () => deck.track?.id === t.id;
+    // Never the song on the other deck, or the one queued next: that would give the game away.
+    const other = deck === this.decks.A ? this.decks.B : this.decks.A;
+    const next = [other.track?.id, s.next?.track.id].find((id) => id && id !== t.id) ?? 0;
+    try {
+      let m = await api.mashupPrepare(t.id, after, Math.max(0, barAt(t, out) - 14), next);
+      while (m.status === "preparing" && still()) {
+        await new Promise((r) => window.setTimeout(r, 3000));
+        m = await api.mashupStatus(t.id);
+      }
+      if (m.status !== "ready" || !still()) return;
+      const [voice, bed] = await Promise.all([m.voice_url, m.bed_url].map((u) => (u ? this.clip(u) : null)));
+      if (voice && still()) this.performer.offer({ ...m, trackId: t.id, voice, bed });
+    } catch {
+      /* no mashup this time: the song plays on */
+    }
+  }
+
+  private async clip(url: string): Promise<AudioBuffer> {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`clip ${r.status}`);
+    return this.engine.ctx.decodeAudioData(await r.arrayBuffer());
   }
 
   get s(): AutoState {
@@ -169,6 +224,7 @@ export class AutoDJ {
 
   disable(): void {
     this.generation++;
+    this.performer.cancel();
     if (this.timer !== null) clearInterval(this.timer);
     if (this.finishTimer !== null) clearTimeout(this.finishTimer);
     this.timer = null;
@@ -206,6 +262,15 @@ export class AutoDJ {
     if (!last) return;
     this.store.set({ lastMix: { ...last, rated: value } });
     await api.feedback(value, last.style, `into ${last.into}`).catch(() => undefined);
+  }
+
+  /** 🔥 / 👎 on the last live move: it plays that one more, or less. */
+  async rateMove(value: 1 | -1): Promise<void> {
+    const m = this.s.move;
+    if (!m) return;
+    this.store.set({ move: { ...m, rated: value } });
+    const r = await api.samplerFeedback(value, `move:${m.id}`, m.reason).catch(() => null);
+    if (r) this.performer.learned[m.id] = r.sampler?.[`move:${m.id}`]?.bonus ?? 0;
   }
 
   async setMixStyle(mixStyle: MixStyle): Promise<void> {
@@ -325,11 +390,11 @@ export class AutoDJ {
     if (on && this.s.status === "ready" && this.s.next && !this.s.voiceLine) this.prefetchVoice(this.s.next.track);
   }
 
-  /** Say a ready-made line right now (voice-mode answers, greetings), ducking the music. */
+  /** Say a ready-made line right now (voice-mode answers, greetings), ducking the music. Resolves when it has been said. */
   async say(line: VoiceLine): Promise<void> {
     await this.engine.resume();
-    void speak(this.engine, line, this.engine.now + 0.05);
     this.store.set({ lastVoice: { ...line } });
+    await speak(this.engine, line, this.engine.now + 0.05);
   }
 
   /** Something the DJ decided by itself (reading the room): said on the mic when the voice is on. */
@@ -355,6 +420,7 @@ export class AutoDJ {
   reloadLive(): boolean {
     const deck = this.liveDeck() ?? (this.decks.A.playing ? this.decks.A : this.decks.B.playing ? this.decks.B : null);
     if (!deck?.track || !deck.playing) return false;
+    this.performer.cancel();
     const now = this.engine.now;
     const beat = deck.barLength() / 4;
     const pos = deck.position(now);
@@ -701,6 +767,7 @@ export class AutoDJ {
 
     // Watchdog 1: the live deck is silent and no transition is running.
     if (!live || (!live.playing && s.status !== "mixing")) {
+      this.performer.cancel(); // a pause must not leave a build or a mute hanging
       if (working) return;
       const inc = this.idleDeck();
       if (live && inc.playing) {
@@ -746,6 +813,19 @@ export class AutoDJ {
         this.store.set({ editArmed: null, message: "edit: skipped the quiet part" });
       }
     }
+    if (live.playing && live.track && !s.album?.active && !s.editArmed) {
+      // The show starts before the next song is lined up: until there is a plan, stay clear of the outro.
+      const mixOut = s.plan?.mix_out_s ?? Math.min(live.track.outro_start || Infinity, live.state.duration - 30);
+      // The next song's guest is found while this one still plays: searching and cutting takes a minute.
+      for (const d of [live, this.idleDeck()]) {
+        if (!d.track || d.state.loading || this.mashFor.includes(d.track.id)) continue;
+        // Wait a moment to know what plays next, so the guest is somebody else.
+        if (d === live && (this.idleDeck().track?.id ?? live.track.id) === live.track.id && live.position() < 40) continue;
+        this.mashFor = [...this.mashFor, d.track.id].slice(-20);
+        void this.prepareMashup(d, d === live ? mixOut : Infinity);
+      }
+      this.performer.tick(live, this.idleDeck(), mixOut, s.flair, s.next?.phase ?? "build");
+    }
     if (s.status === "ready" && s.plan && live.playing) {
       const pos = live.position();
       const barLen = live.barLength() * live.rate;
@@ -759,12 +839,14 @@ export class AutoDJ {
           flair: s.flair,
           style: s.plan.style,
           moment: "pre_mix",
+          landAt: live.timeAt(s.plan.mix_out_s),
         });
       }
-      const phraseBar = live.track
-        ? Math.floor(Math.max(0, pos - (live.track.first_downbeat || 0)) / Math.max(0.2, live.barLength()))
-        : 0;
-      if (phraseBar >= 16 && phraseBar % 16 === 0 && phraseBar !== this.lastPhraseBar && barsToMix > 8) {
+      // One pad on a phrase turn, where the song itself leaves room and no live move is near.
+      const phraseBar = live.track ? barAt(live.track, pos) : 0;
+      const onTurn = live.track ? (phraseBar - phraseOffset(live.track)) % 8 === 0 : false;
+      if (onTurn && phraseBar !== this.lastPhraseBar && barsToMix > 12
+        && this.performer.hasRoom(live, s.plan.mix_out_s, s.flair, s.next?.phase ?? "build")) {
         this.lastPhraseBar = phraseBar;
         this.soundboard?.maybeAutoTrigger({
           barsToMix,
@@ -789,6 +871,7 @@ export class AutoDJ {
     const plan = this.s.plan;
     if (!out?.track || !inc.track || !plan || this.busy || this.s.status === "mixing") return;
     this.busy = true;
+    this.performer.cancel();
     try {
       let sched: ScheduledTransition;
       let mixOut = plan.mix_out_s;
@@ -1004,7 +1087,7 @@ export class AutoDJ {
   }
 }
 
-/** Play a DJ voice line at context time `at`, ducking the music by 8 dB while it speaks. */
+/** Play a DJ voice line at context time `at`, ducking the music by 8 dB while it speaks. Resolves when it ends. */
 async function speak(engine: Engine, line: VoiceLine, at: number): Promise<void> {
   if (line.audio_url) {
     try {
@@ -1013,22 +1096,28 @@ async function speak(engine: Engine, line: VoiceLine, at: number): Promise<void>
       src.connect(engine.master);
       const start = Math.max(at, engine.now + 0.05);
       engine.duck(start - 0.25, buf.duration);
+      const ended = new Promise<void>((resolve) => {
+        src.onended = () => resolve();
+        setTimeout(resolve, (start - engine.now + buf.duration + 1) * 1000); // a paused audio context never ends it
+      });
       src.start(start);
-      return;
+      return await ended;
     } catch {
       /* fall through to browser speech */
     }
   }
   if (line.silent || !("speechSynthesis" in window)) return;
   const delay = Math.max(0, (at - engine.now) * 1000);
-  setTimeout(() => {
+  return new Promise<void>((resolve) => setTimeout(() => {
     const u = new SpeechSynthesisUtterance(line.text);
     const voices = speechSynthesis.getVoices();
     u.voice = voices.find((v) => v.lang === "en-ZA") ?? voices.find((v) => v.lang.startsWith("en-GB")) ?? null;
     u.rate = 1.02;
     u.onstart = () => engine.duckOn();
-    u.onend = () => engine.duckOff();
-    u.onerror = () => engine.duckOff();
+    u.onend = u.onerror = () => {
+      engine.duckOff();
+      resolve();
+    };
     speechSynthesis.speak(u);
-  }, delay);
+  }, delay));
 }

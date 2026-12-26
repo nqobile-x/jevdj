@@ -49,6 +49,40 @@ export interface TrackDetail extends TrackSummary {
   hot_cues?: (number | null)[] | null;
 }
 
+/** Eight bars of another song's voice, ready to land on this one (backend mashup.py). */
+export interface Mashup {
+  status: "preparing" | "ready" | "none";
+  reason?: string;
+  bar: number;
+  bars: number;
+  pre: number; // seconds of run-up before the one, at the live song's own tempo
+  voice_url: string;
+  bed_url: string | null; // the live song without its singer, when it needs to step aside
+  guest_id: number;
+  title: string;
+  artist: string;
+  real_voice: boolean;
+  real_bed: boolean;
+}
+
+/** One sound behind a soundboard pad. */
+export interface PadClip {
+  name: string;
+  url: string;
+  seconds: number;
+  when: string[] | null; // moments AUTO may use it in (null = any)
+  root: number | null; // pitch class it is built on, for sounds that follow the key
+}
+
+/** One of a song's own vocal phrases, lifted clean out of it. */
+export interface AdlibClip {
+  url: string;
+  start: number; // where it is in the song, seconds
+  seconds: number;
+  late: number; // 0..1 of a beat after the beat: the singer's own timing
+  real: boolean; // from a real acapella
+}
+
 export interface NextResponse {
   track: TrackSummary;
   source: "jev" | "rules" | "order" | "album";
@@ -402,6 +436,8 @@ export interface VideoStatus {
   upgrading?: boolean; // an HD copy is downloading while the current one plays
   quality?: number | null; // height being served (null = your own video file)
   requested_quality?: number;
+  video_id?: string | null;
+  sync?: [number, number][]; // [song second, offset]: video time = song time + offset from that second on
 }
 
 /** Music video heights the stage can ask for. */
@@ -466,6 +502,8 @@ export interface RadioStatus {
   query: string | null;
   genre: string | null;
   ready: number;
+  /** The first station tracks that can play right now, in station order. */
+  ready_ids?: number[];
   total: number;
   adding: number;
 }

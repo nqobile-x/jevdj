@@ -22,29 +22,55 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from app.voice import local_tts
+from app.brain import genres
+from app.voice import local_tts, mc_lines
 
 log = logging.getLogger("nqdj.voice")
 
 SYSTEM = (
-    "You are NQ DJ, a world-class open-format DJ, MC, and music curator live on the mic. You sound like a real "
-    "person: sharp, warm, tapped into global music culture (from hip hop, R&B, house, techno, and UK garage to "
-    "amapiano, afrobeats, latin, rock, jazz, and beyond).\n"
-    "Say ONE short line, 8 to 20 words, the way a great radio host or selector (Soulection, NTS, Rinse FM, Zane Lowe) "
-    "talks to a friend in the booth.\n"
-    "How real DJs talk: they react to what just played (back-anchor), shout out the producer or artist, notice the shift "
-    "in mood, or speak to the listener directly. Short sentences. Rhythm. Contractions. Plain everyday words.\n"
-    "NEVER sound technical. Never say BPM, beats per minute, tempo numbers, musical keys or key codes, energy "
-    "levels, phases, transitions, track counts or the clock time. No numbers and no statistics.\n"
+    "You are NQ DJ, the MC on the mic at a live set. You are a person with taste and a big personality, talking over "
+    "the record while it plays. You know every scene: hip hop, R&B, amapiano, gqom, afrobeats, house, garage, "
+    "dancehall, latin, rock, all of it. You are from Johannesburg and it shows now and then, lightly.\n"
+    "Say 6 to 24 words out loud, the way it would really come out of your mouth: fragments, contractions, a reaction, "
+    "then the record. A drawn-out word or a shout is fine when the room is up. One thought, not a speech.\n"
+    "Usually name the artist or the song, and the album when the notes give you one. Only use facts from the notes: "
+    "never make up an album, a year, a producer, a chart position or a story.\n"
+    "Change shape every time. Sometimes a shout, sometimes a quiet aside, sometimes a question, sometimes just the "
+    "name and a reaction.\n"
+    "Match the scene of the song in your slang, and never force slang from another one.\n"
+    "Start with ONE delivery word in square brackets for how you say it, one of: "
+    "[hyped] [excited] [warm] [playful] [smooth] [laid back] [cool] [low and slow]. Nothing else in brackets.\n"
+    "NEVER sound technical: no BPM, tempo numbers, keys, energy levels, phases, transitions, track counts or clock "
+    "times. No statistics.\n"
     "NEVER sound like an announcer or an AI. Banned: next up, coming up, keep it locked, get ready, buckle up, "
     "vibes, without further ado, sonic, journey, soundscape, tapestry, elevate, groove intact.\n"
-    "Use the listener's name only when the ANGLE tells you to. No hashtags, emojis, quotes, brackets, em dashes, or stage directions.\n"
-    "Lines in the right voice (examples only - never reuse them):\n"
-    "- That last joint set the table right. Sliding straight into Kaytranada now.\n"
-    "- Late night energy. Let this D'Angelo record breathe for a second.\n"
-    "- Thandi, I know this one's in your heavy rotation. Turn it up.\n"
-    "- Left turn coming, trust the selector on this."
+    "Use the listener's name only when the ANGLE tells you to. No hashtags, emojis, quotes, em dashes.\n"
+    "Do not describe the night, the city, the lights, the air, the room or how the music feels. No poetry, no lists of "
+    "adjectives. Talk about the record and the person like you would to a mate.\n"
+    "Lines with the right feel (never reuse them or their names):\n"
+    + "\n".join(f"- [{how}] {line}" for how, line in (*mc_lines.LOUD[:3], *mc_lines.MID[:4], *mc_lines.QUIET[:3])).replace(
+        "{artist}", "ARTIST").replace("{title}", "SONG").replace("{album}", "ALBUM").replace("{name}", "NAME")
+    + "\nWrite THREE different options, one per line, nothing else."
 )
+
+# How each delivery sounds on each voice: a direction for the expressive one, speed and pitch for the other.
+DELIVERY = {
+    "hyped": ("excited", "+14%", "+10Hz"), "excited": ("excited", "+10%", "+6Hz"),
+    "playful": ("cheerful", "+6%", "+4Hz"), "warm": ("warm", "+0%", "+0Hz"),
+    "smooth": ("smooth", "-4%", "-3Hz"), "laid back": ("casual", "-4%", "-2Hz"),
+    "cool": ("casual", "+2%", "-2Hz"), "low and slow": ("breathy", "-10%", "-6Hz"),
+}
+_DELIVERY_TAG = re.compile(r"^\s*\[([a-z -]{2,24})\]\s*", re.I)
+_BRACKETS = re.compile(r"\[[^\]]*\]")
+TTS_MAX_CHARS = 200  # the expressive voice refuses anything longer
+
+
+def split_delivery(text: str) -> tuple[str | None, str]:
+    """"[hyped] That's Drake!" -> ("hyped", "That's Drake!"). Brackets are never shown or read out."""
+    m = _DELIVERY_TAG.match(text or "")
+    how = m.group(1).lower().strip() if m else None
+    return (how if how in DELIVERY else None), _BRACKETS.sub("", text or "").strip()
+
 
 PERSONA_NOTES = {
     "auto": "adapt your tone naturally to the genre and moment",
@@ -55,12 +81,14 @@ PERSONA_NOTES = {
 }
 
 ANGLES = [
-    "hype the artist, producer, or song by name",
+    "shout the artist and the record by name, and the album if you have it",
     "shout the listener by name, like a friend across the booth",
-    "paint the moment: the day, the time of day, the mood in the room",
+    "nod to the time of day in three words at most, then the record",
     "back-anchor: react briefly to the song that just played, then lead into this one",
-    "react to how this song feels after the last one, in feeling words only",
-    "talk to the room: set the mood for what is landing now",
+    "say what changes when this one lands, in plain words",
+    "dare them, or ask them something, about this record",
+    "keep it tiny: just the name and one reaction",
+    "tease it: make them want it before you say who it is",
 ]
 
 TEMPLATES = [
@@ -107,6 +135,12 @@ PHASE_LINES = {
 BANNED = re.compile(r"\b(next up|coming up|keep it locked|get ready|buckle up|without further ado)\b[,:!. ]*", re.I)
 # A line that reads out numbers is not a DJ line. If the model does it anyway, the line is dropped.
 TECHNICAL = re.compile(r"\bbpm\b|beats per minute|\bcamelot\b|\b\d{1,2}[AB]\b|\b\d{1,2}:\d{2}\b|\bkey of\b|\btempo of\b|\benergy level", re.I)
+# What a hype-man bot says. One of these in a line and the model is asked again, once.
+CLICHE = re.compile(
+    r"\bvibes?\b|\bon fire\b|dropping (?:that|the) (?:fire|heat)|flying high|through the speakers|shook the walls|"
+    r"\bheart'?s? racing\b|feel (?:that|the) (?:\w+ )?(?:lift|heat|pulse|energy|groove|rhythm|beat|bass)|\bsonic\b|\bjourney\b|"
+    r"\bcity\b|\bglow\b|\bmoon(?:light)?\b|\bmelt|\bunfold|\bunwind\b|\bbreathe\b|\blet (?:it|that \w+) (?:ride|wash|settle)\b|"
+    r"\belevate|\bunleash|\bsoulful\b|\bpure (?:magic|fire)\b|take (?:us|you) (?:higher|away)", re.I)
 KEEP_FILES = 60  # spoken lines kept on disk (the cache); older ones are deleted
 _JUNK_TITLE = re.compile(r"\d{4,}|^(download|track|audio|untitled|unknown)\b|^[\W\d_]+$", re.I)
 _TITLE_NOISE = re.compile(
@@ -166,6 +200,8 @@ class DJVoice:
         self.listener = clean_name(listener)
         self.groq_key = groq_key
         self.groq_model = groq_model
+        self.line_model = os.getenv("GROQ_LINE_MODEL", "openai/gpt-oss-120b").strip() or groq_model
+        self.written_share = 0.35
         self.tts_model = tts_model
         self.tts_voice = tts_voice
         self.out_dir = out_dir
@@ -182,8 +218,9 @@ class DJVoice:
         # by default NQ DJ speaks in a natural voice or shows the line without speaking it.
         self.allow_robot = os.getenv("ALLOW_ROBOT_VOICE", "").strip().lower() in ("1", "true", "yes", "on")
         self.stt_model = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
-        self._recent: deque[str] = deque(maxlen=4)  # last lines spoken, so the next one differs
+        self._recent: deque[str] = deque(maxlen=8)  # last lines spoken, so the next one differs
         self._angles: list[str] = []
+        self._used: deque[str] = deque(maxlen=24)  # book lines said lately
 
     @property
     def status(self) -> dict[str, Any]:
@@ -250,69 +287,109 @@ class DJVoice:
     def _prompt(self, ctx: dict[str, Any]) -> str:
         """Notes for the line, in feeling words only: no number ever reaches the model, so none comes back."""
         f = self._fields(ctx)
-        played = int(ctx.get("played") or 0)
-        depth = "just getting started" if played < 2 else "a few songs in" if played < 6 else "deep into the set"
         angle = self._next_angle()
         # The name is only handed over when this line should use it; otherwise every line opens with it.
         named = self.listener and ("by name" in angle or ctx.get("mode") == "intro")
         persona = str(ctx.get("persona") or "auto")
-        notes = [
-            f"Listener: {self.listener if named else 'do not use any name in this line'}",
-            f"Moment: {time.strftime('%A')} {f['daypart_l']}",
-            f"Set: {depth}, {f['phase_line']}",
-            f"Persona style: {PERSONA_NOTES.get(persona, PERSONA_NOTES['auto'])}",
-            f"Next song: {f['track']} ({ctx.get('next_genre') or 'music'})",
-        ]
+        # Same shape as EXAMPLES, and little else: every extra note about mood comes back as bad poetry.
+        notes = [f"Listener: {self.listener}"] if named else []
+        genre = str(ctx.get("next_genre") or "").strip()
+        notes.append(f"Next song: {f['track']}" + (f" ({genre})" if genre else ""))
         if ctx.get("next_album"):
-            notes.append(f"Album: {ctx['next_album']}")
+            notes.append(f"It is off the album: {ctx['next_album']}")
         current = spoken_title(ctx.get("current_title"))
-        if current:
-            notes.append(f"Playing now: {current}")
-        feel = []
-        cur_bpm, nxt_bpm = ctx.get("current_bpm"), ctx.get("next_bpm")
-        if cur_bpm and nxt_bpm:
-            r = float(nxt_bpm) / float(cur_bpm)
-            feel.append("picks up the pace" if r > 1.04 else "slows things down" if r < 0.96 else "stays in the same pocket")
-        if ctx.get("energy_delta") is not None:
-            d = float(ctx["energy_delta"])
-            feel.append("lifts the room" if d > 0.06 else "brings it down a notch" if d < -0.06 else "holds the mood")
-        if feel:
-            notes.append("How the next song feels after this one: " + ", ".join(feel))
+        if current and "just played" in angle:
+            notes.append(f"Just played: {current}")
+        if "time of day" in angle:
+            notes.append(f"Right now: {time.strftime('%A')} {f['daypart_l']}")
+        energy = ctx.get("next_energy")
+        quiet = (energy is not None and energy < 0.45) or ctx.get("phase") == "cool-down"
+        loud = energy is not None and energy > 0.62 and ctx.get("phase") in ("build", "peak")
+        notes.append("Delivery that fits this record: " + (
+            "quiet and close" if quiet else "loud and up" if loud else "relaxed and sure of itself"))
+        if persona != "auto":
+            notes.append(f"Tonight you are the {PERSONA_NOTES.get(persona, PERSONA_NOTES['auto'])}")
         if self._recent:
             notes.append("Your recent lines (do not open the same way): " + " | ".join(self._recent))
         mode = MODE_PROMPTS.get(ctx.get("mode", "next"), "")
         return "\n".join(notes) + f"\nANGLE: {angle}." + (f"\n{mode}" if mode else "")
 
     def _groq_line(self, ctx: dict[str, Any]) -> str:
-        extra: dict[str, Any] = {}
-        if "gpt-oss" in self.groq_model or "qwen3" in self.groq_model:
-            extra["reasoning_effort"] = "low"  # reasoning models: keep it fast
-        resp = self._client().chat.completions.create(
-            model=self.groq_model,
-            messages=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": self._prompt(ctx)}],
-            max_completion_tokens=300,
-            temperature=1.0,
-            **extra,
-        )
-        return resp.choices[0].message.content or ""
+        """The best of the lines the model offers, still carrying its [delivery] tag."""
+        messages = [{"role": "system", "content": SYSTEM}]
+        messages.append({"role": "user", "content": self._prompt(ctx)})
+        last: Exception | None = None
+        for model in dict.fromkeys((self.line_model, self.groq_model)):  # the stronger writer, then the usual one
+            extra: dict[str, Any] = {"reasoning_effort": "low"} if "gpt-oss" in model or "qwen3" in model else {}
+            try:
+                resp = self._client().chat.completions.create(
+                    model=model, messages=messages, max_completion_tokens=1200, temperature=0.8, **extra)
+                return self.best_line(resp.choices[0].message.content or "", self._facts(ctx), self.listener)
+            except Exception as exc:
+                last = exc
+        raise last or RuntimeError("no model answered")
+
+    @staticmethod
+    def _facts(ctx: dict[str, Any], listener: str = "") -> dict[str, str]:
+        """What is really known about the song. Anything missing stays empty, and is then never mentioned."""
+        artist = spoken_artist(ctx.get("next_artist"))
+        return {"title": spoken_title(ctx.get("next_title")) or "", "artist": artist or "",
+                "album": str(ctx.get("next_album") or ""), "name": listener}
+
+    def _feel(self, ctx: dict[str, Any]) -> str:
+        energy, phase = ctx.get("next_energy"), ctx.get("phase")
+        if phase == "cool-down" or (energy is not None and energy < 0.45) or ctx.get("persona") == "chill":
+            return "quiet"
+        loud = energy is not None and energy > (0.5 if ctx.get("persona") == "mc" else 0.62)
+        return "loud" if loud and phase in ("build", "peak") else "mid"
+
+    def _book_line(self, ctx: dict[str, Any]) -> tuple[str, str] | None:
+        """A line from the MC's own book. The listener is named now and then, not every time."""
+        mode = str(ctx.get("mode") or "next")
+        if mode not in ("next", "intro", "switch"):
+            return None
+        use_name = self.listener if mode == "intro" or random.random() < 0.3 else ""
+        prof = genres.profile_for_genre(ctx.get("next_genre"))
+        return mc_lines.pick(self._facts(ctx, use_name), feel=self._feel(ctx), family=prof.family if prof else None,
+                             mode=mode, used=self._used)
+
+    @classmethod
+    def best_line(cls, raw: str, facts: dict[str, str] | None = None, listener: str = "") -> str:
+        """An option a person would say and that claims nothing we did not tell it. Empty if there is none."""
+        options = [re.sub(r"^\s*(?:[-*]|\d[.)])\s*", "", ln).strip() for ln in raw.splitlines() if ln.strip()]
+        good = []
+        for option in options:
+            text = cls.clean(split_delivery(option)[1])
+            if cls.sayable(text) and (facts is None or mc_lines.claims_only_facts(text, facts, listener)):
+                good.append(option)
+        return random.choice(good) if good else ""
+
+    @staticmethod
+    def sayable(text: str) -> bool:
+        words = text.split()
+        # "Smooth, mellow, lingering, midnight": a list of moods is not something anyone says
+        return 2 <= len(words) <= 28 and text.count(",") < max(3, len(words) / 3) and not (
+            CLICHE.search(text) or TECHNICAL.search(text))
 
     @staticmethod
     def clean(text: str) -> str:
         text = text.strip().replace("—", " - ").replace("–", "-")
         text = text.translate(str.maketrans({"“": "", "”": "", "‘": "'", "’": "'", '"': "", "*": ""}))
+        text = re.sub(r"[\u2010\u2011]", "-", text)
+        text = re.sub(r"[^\x20-\u024f]", "", text)  # emojis and symbols: nobody can say them
         text = BANNED.sub("", text)
         text = re.sub(r"\s+", " ", text).strip(" ,:-")
         if text:
             text = text[0].upper() + text[1:]
         words = text.split(" ")
-        if len(words) > 22:
-            text = " ".join(words[:22]).rstrip(",;:") + "."
+        if len(words) > 30:
+            text = " ".join(words[:30]).rstrip(",;:") + "."
         return text
 
     # ------------------------------------------------------------ audio
 
-    def _cache_name(self, text: str) -> str:
-        key = f"{self.tts_model}|{self.tts_voice}|{self.edge_voice}|{self.local_voice}|{text}".encode()
+    def _cache_name(self, text: str, how: str | None = None) -> str:
+        key = f"{how or ''}|{self.tts_model}|{self.tts_voice}|{self.edge_voice}|{self.local_voice}|{text}".encode()
         return hashlib.sha1(key).hexdigest()[:24] + ".wav"
 
     def _prune(self) -> None:
@@ -323,9 +400,9 @@ class DJVoice:
         except OSError:
             pass
 
-    def _speak(self, text: str) -> str | None:
+    def _speak(self, text: str, how: str | None = None) -> str | None:
         """Best voice available: cache -> Groq -> Edge neural -> Kokoro -> OS voice."""
-        name = self._cache_name(text)
+        name = self._cache_name(text, how)
         path = self.out_dir / name
         try:
             if path.is_file() and path.stat().st_size > 44:
@@ -336,7 +413,7 @@ class DJVoice:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.stem}.{os.getpid()}.part.wav")
         try:
-            ok = (self._speak_groq(text, tmp) or self._speak_edge(text, tmp)
+            ok = (self._speak_groq(text, tmp, how) or self._speak_edge(text, tmp, how)
                   or self._speak_kokoro(text, tmp)
                   or (self.allow_robot and local_tts.speak_to_file(text, tmp, self.local_voice)))
             if not ok or not tmp.is_file() or tmp.stat().st_size <= 44:
@@ -347,7 +424,7 @@ class DJVoice:
         self._prune()
         return name
 
-    def _speak_edge(self, text: str, out: Path) -> bool:
+    def _speak_edge(self, text: str, out: Path, how: str | None = None) -> bool:
         """Free neural TTS (South African voice) when Groq TTS is unavailable or rate-limited."""
         if not self.allow_edge or not (self.groq_key or os.getenv("NQDJ_EDGE_TTS") == "1"):
             return False
@@ -357,7 +434,8 @@ class DJVoice:
             import edge_tts
             import miniaudio
 
-            comm = edge_tts.Communicate(text, self.edge_voice, rate="+4%", connect_timeout=10)
+            _, rate, pitch = DELIVERY.get(how or "", ("", "+4%", "+0Hz"))
+            comm = edge_tts.Communicate(text, self.edge_voice, rate=rate, pitch=pitch, connect_timeout=10)
             mp3 = b"".join(ch["data"] for ch in comm.stream_sync() if ch.get("type") == "audio")
             if not mp3:
                 return False
@@ -377,13 +455,18 @@ class DJVoice:
             log.warning("Edge neural TTS failed, falling back: %s", str(exc)[:160])
             return False
 
-    def _speak_groq(self, text: str, out: Path) -> bool:
+    def _speak_groq(self, text: str, out: Path, how: str | None = None) -> bool:
         """Groq-hosted Orpheus TTS: no local model needed."""
         if not self.groq_key or not self.tts_model or self._groq_tts_failed or time.time() < self._groq_tts_until:
             return False
+        directed = f"[{DELIVERY[how][0]}] {text}" if how in DELIVERY and "orpheus-v1-english" in self.tts_model else text
+        if len(directed) > TTS_MAX_CHARS:
+            directed = text
+        if len(directed) > TTS_MAX_CHARS:
+            return False
         try:
             audio = self._client().audio.speech.create(
-                model=self.tts_model, voice=self.tts_voice, input=text, response_format="wav",
+                model=self.tts_model, voice=self.tts_voice, input=directed, response_format="wav",
             )
             out.write_bytes(audio.read())
             return True
@@ -429,21 +512,27 @@ class DJVoice:
         """A DJ line for a track change. Station idents are templates only (no text-model call)."""
         source = "template"
         text = ""
-        if self.groq_key and ctx.get("mode") != "ident":
+        how: str | None = None
+        # Most lines come from the MC's own book (instant, free, works offline); the model writes the rest,
+        # and its line is only used if it sounds like a person and every name in it is real.
+        written = self.groq_key and ctx.get("mode") != "ident" and (
+            str(ctx.get("mode") or "").startswith("album") or random.random() < self.written_share)
+        if written:
             try:
-                text = self.clean(await asyncio.to_thread(self._groq_line, ctx))
+                how, raw = split_delivery(await asyncio.to_thread(self._groq_line, ctx))
+                text = self.clean(raw)
                 source = "groq"
             except Exception as exc:
                 log.warning("Groq failed: %s", exc)
-        if len(text.split()) < 3 or TECHNICAL.search(text):
-            # empty, cut off, or it read out numbers like a spec sheet: a built-in line beats a bad one
-            text, source = self._template(ctx), "template"
+        if not self.sayable(text):
+            how, text = self._book_line(ctx) or (None, self._template(ctx))
+            source = "template"
         self._recent.append(text)
-        return await self.say(text, source)
+        return await self.say(text, source, how)
 
-    async def say(self, text: str, source: str = "template") -> dict[str, Any]:
+    async def say(self, text: str, source: str = "template", how: str | None = None) -> dict[str, Any]:
         """Speak a ready-made line (command replies, greetings)."""
-        audio = await asyncio.to_thread(self._speak, text)
+        audio = await asyncio.to_thread(self._speak, text, how)
         # silent: no natural voice right now. The app shows the line instead of reading it in a robot voice.
         return {"text": text, "source": source, "audio_url": f"/voice/audio/{audio}" if audio else None,
                 "silent": audio is None and not self.allow_robot}

@@ -1,4 +1,4 @@
-"""Unbiased 37-genre craft perfection and self-training loop tests."""
+"""Unbiased all-genre craft perfection and self-training loop tests."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from app.brain import genres, trainer
 from tests.test_api import FakeJev, make_client
 
 
-def test_all_37_genres_achieve_perfection():
+def test_all_genres_achieve_perfection():
     rep = trainer.evaluate_all_genres()
     assert rep["total_genres"] == len(genres.PROFILES)
     assert rep["perfect_genres"] == len(genres.PROFILES), f"Lowest: {rep['lowest_genre']}"

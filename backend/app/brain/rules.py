@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -111,10 +112,12 @@ def _primary_artist(cleaned_artist: str) -> str:
 
 def song_keys(t: Track | None) -> set[str]:
     """Canonical normalized keys for duplicate-upload song detection across YouTube/local metadata."""
-    if not t:
-        return set()
-    raw_title = (t.get("title") or "").strip()
-    raw_artist = (t.get("artist") or "").strip()
+    return set(_song_keys((t.get("title") or "").strip(), (t.get("artist") or "").strip())) if t else set()
+
+
+@lru_cache(maxsize=8192)
+def _song_keys(raw_title: str, raw_artist: str) -> frozenset[str]:
+    """Remembered per name: a long set compares every candidate with every song it has played."""
     stripped_title = re.sub(r"(?<=\w)['\u2019](?=\w)", "", _strip_yt_noise(raw_title))
     stripped_artist = re.sub(r"(?<=\w)['\u2019](?=\w)", "", _strip_yt_noise(raw_artist))
 
@@ -186,7 +189,7 @@ def song_keys(t: Track | None) -> set[str]:
         for f_clean in feats:
             keys.add(f"tfeat:{primary_song}|{f_clean}")
 
-    return keys
+    return frozenset(keys)
 
 
 def same_song(a: Track | None, b: Track | None) -> bool:
@@ -653,7 +656,9 @@ def style_options(a: Track, b: Track, phase: str, mix_style: str = "club", flair
     extra = [s for s in ("stem_mashup", "log_drum_swap", "word_play", "double_drop", "tease", "chop")
              if s not in routines and synced_ok and (s not in ("tease", "log_drum_swap", "double_drop", "stem_mashup") or kd <= 2)]
     if sig_allowed:
-        if is_auto or bpm_gap > 0.03 or vocal_overlap:
+        if pa and pa.blend_bars <= 4:
+            lead_sig = list(sig_allowed)  # live-band music: its own cuts and fades, no beat blend to lead with
+        elif is_auto or bpm_gap > 0.03 or vocal_overlap:
             lead_sig = (["smart_transition"] if "smart_transition" in routines else []) + sig_allowed
         elif mix_style == "radio" or delta < -0.1:
             lead_sig = (["smart_fade"] if "smart_fade" in routines else []) + sig_allowed
@@ -802,6 +807,12 @@ _PRIORS_PATH = Path(__file__).with_name("mix_priors.json")
 _priors_cache: dict[str, dict[str, float]] | None = None
 
 
+def crosses_genre(a: Track, b: Track) -> bool:
+    """The mix leaves one kind of music for another (amapiano into hip hop)."""
+    fa, fb = genres.family(a), genres.family(b)
+    return bool(fa and fb and fa != fb)
+
+
 def mix_context(a: Track, b: Track, phase: str) -> str:
     """The situation a transition is in, as the mix craft trainer sees it."""
     kd = key_distance(a, b)
@@ -815,6 +826,7 @@ def mix_context(a: Track, b: Track, phase: str) -> str:
         "dual" if va and vb else "one" if va or vb else "none",
         "up" if delta > 0.12 else "down" if delta < -0.12 else "flat",
         "hip" if _hip(a) or _hip(b) else "cut" if cuts_fit(a, b) else (prof.kind if prof else "club"),
+        "cross" if crosses_genre(a, b) else "home",
         phase,
     ))
 

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { onFrame } from "../frames";
 
 import type { BoothMomentum } from "../types";
+import type { Mascot3D, MascotState } from "./mascot3d";
 
 export type MascotMood = "sleep" | "idle" | "thinking" | "mixing" | "talking" | "listening" | "hype";
 
@@ -14,7 +16,19 @@ interface Props {
   name: string; // who NQ DJ is playing for
   momentum?: BoothMomentum | null;
   barsToMix?: number | null;
+  genre?: string | null; // colours the light behind him
 }
+
+/** Light behind the avatar for each scene; anything else gets the booth amber. */
+const SCENE_LIGHT: [RegExp, string][] = [
+  [/gqom|techno|hard|metal|drill|gabber/i, "#ff3b4d"],
+  [/r&b|soul|jazz|blues|gospel/i, "#ff7a45"],
+  [/deep|afro house|progressive|trance|ambient|synth/i, "#00e5ff"],
+  [/afrobeat|highlife|reggae|dancehall|soca|dub/i, "#39ff88"],
+  [/latin|salsa|cumbia|samba|brazil|baile|kizomba|flamenco/i, "#ffe14d"],
+  [/drum|jungle|garage|breakbeat|electro|house/i, "#4db8ff"],
+];
+const lightFor = (genre?: string | null) => SCENE_LIGHT.find(([re]) => genre && re.test(genre))?.[1] ?? "#ffb000";
 
 const CUSTOM = ["/mascot.svg", "/mascot.png", "/mascot.gif", "/mascot.webp"];
 const BANDS = [2, 4, 8, 16, 32, 64, 128, 256]; // FFT bin edges: sub, bass, low-mid ... air (7 bars)
@@ -38,8 +52,15 @@ const TAIL_SPOTS: [number, number][] = [[95, 104], [100, 96], [104, 87], [106, 7
  * beat and flicks through a transition, the eyes blink, look around while thinking and close for a
  * nap when nothing plays. Drop your own art at frontend/public/mascot.(svg|png|gif|webp) to replace it.
  */
-export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name, momentum, barsToMix }: Props) {
+export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name, momentum, barsToMix, genre }: Props) {
   const [custom, setCustom] = useState<string | null>(null);
+  const [solid, setSolid] = useState(true); // 3D; false when this machine cannot draw it (the flat Nqobo steps in)
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const state = useRef<MascotState>(null!);
+  state.current = {
+    mood, bpm, crossfader, onAir, accent: lightFor(genre),
+    calm: typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches,
+  };
   const bars = useRef<(SVGRectElement | null)[]>([]);
   const halo = useRef<SVGCircleElement>(null);
   const mouth = useRef<SVGEllipseElement>(null);
@@ -63,8 +84,36 @@ export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name, mom
     };
   }, []);
 
+  // The 3D avatar loads on its own after the booth is up, and draws at 30 fps (6 while he naps).
+  useEffect(() => {
+    if (!solid || custom) return;
+    let nqobo: Mascot3D | null = null;
+    let stop = () => {};
+    let gone = false;
+    const lost = () => setSolid(false);
+    const el = canvas.current;
+    import("./mascot3d").then((m) => {
+      if (gone || !el) return;
+      nqobo = new m.Mascot3D(el);
+      el.addEventListener("webglcontextlost", lost);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      let napFrame = 0;
+      stop = onFrame((t) => {
+        if (state.current.mood === "sleep" && ++napFrame % 5) return;
+        analyser.getByteFrequencyData(data);
+        nqobo?.draw(t, data, state.current);
+      });
+    }).catch(() => { if (!gone) setSolid(false); });
+    return () => {
+      gone = true;
+      stop();
+      el?.removeEventListener("webglcontextlost", lost);
+      nqobo?.dispose();
+    };
+  }, [analyser, custom, solid]);
+
   // Audio-reactive parts are written straight to the SVG (no React re-render per frame).
-  const live = mood !== "sleep" && !custom;
+  const live = mood !== "sleep" && !custom && !solid;
   useEffect(() => {
     if (!live) return;
     const data = new Uint8Array(analyser.frequencyBinCount);
@@ -72,15 +121,14 @@ export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name, mom
     let bass = 0;
     let talk = 0;
     let energy = 0;
-    let raf = 0;
-    const frame = () => {
+    return onFrame(() => {
       analyser.getByteFrequencyData(data);
       let total = 0;
       for (let b = 0; b < BANDS.length - 1; b++) {
         let sum = 0;
         for (let i = BANDS[b]; i < BANDS[b + 1]; i++) sum += data[i];
         const v = Math.min(1, (sum / (BANDS[b + 1] - BANDS[b]) / 255) * (1 + b * 0.12));
-        smooth[b] = v > smooth[b] ? v : smooth[b] * 0.86 + v * 0.14; // fast attack, slow release
+        smooth[b] = v > smooth[b] ? v : smooth[b] * 0.74 + v * 0.26; // fast attack, slow release
         total += smooth[b];
         const h = 1.5 + smooth[b] * (PLATE.h - 3);
         const el = bars.current[b];
@@ -90,25 +138,22 @@ export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name, mom
         }
       }
       const kick = (data[1] + data[2] + data[3] + data[4]) / (4 * 255);
-      bass = kick > bass ? kick : bass * 0.9;
+      bass = kick > bass ? kick : bass * 0.81;
       if (halo.current) {
         halo.current.setAttribute("r", (40 + bass * 9).toFixed(1));
         halo.current.setAttribute("opacity", (0.06 + bass * 0.45).toFixed(2));
       }
-      energy = energy * 0.97 + (total / (BANDS.length - 1)) * 0.03; // slow: notes follow the vibe, not each hit
+      energy = energy * 0.94 + (total / (BANDS.length - 1)) * 0.06; // slow: notes follow the vibe, not each hit
       if (notes.current) notes.current.setAttribute("opacity", Math.min(1, Math.max(0, (energy - 0.18) * 3)).toFixed(2));
       if (mouth.current) {
         let voice = 0;
         for (let i = 14; i < 90; i++) voice += data[i];
         voice = voice / (76 * 255);
-        talk = talk * 0.55 + voice * 0.45;
+        talk = talk * 0.3 + voice * 0.7;
         const ry = mood === "talking" ? 0.8 + Math.min(1, talk * 2.4) * 3.6 : 0.8;
         mouth.current.setAttribute("ry", ry.toFixed(2));
       }
-      raf = requestAnimationFrame(frame);
-    };
-    raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
+    });
   }, [analyser, live, mood]);
 
   const beat = bpm > 0 ? 60 / bpm : 0.5;
@@ -118,12 +163,13 @@ export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name, mom
   const red = onAir || mood === "listening";
 
   return (
-    <div className={`booth mood-${mood} ${onAir ? "on-air" : ""}`} style={style}>
+    <div className={`booth mood-${mood} ${onAir ? "on-air" : ""} ${solid && !custom ? "solid" : ""}`} style={style}>
       {onAir && <div className="air-badge" title="Radio mode: NQ DJ talks every track and drops station idents">ON AIR · NQ FM</div>}
       {line && mood === "talking" && <div className="bubble">{line}</div>}
       {mood === "thinking" && <div className="bubble think"><i /><i /><i /></div>}
       {mood === "listening" && <div className="bubble listen">I'm listening{name ? `, ${name}` : ""}...</div>}
-      <div className="mascot mascot-v3">
+      {solid && !custom && <canvas ref={canvas} className="mascot-3d" role="img" aria-label={`Nqobo the cheetah DJ, ${mood}`} />}
+      {(!solid || custom) && <div className="mascot mascot-v3">
         {custom ? (
           <img src={custom} alt="NQ DJ" className="mascot-img" draggable={false} />
         ) : (
@@ -224,16 +270,18 @@ export function Mascot({ mood, bpm, line, crossfader, analyser, onAir, name, mom
             )}
           </svg>
         )}
-      </div>
-      <div className="hands">
-        <span className="hand left" />
-        <span className="hand right" />
-      </div>
-      <div className="booth-desk">
-        <span className="jog a" />
-        <span className="booth-name">NQ DJ</span>
-        <span className="jog b" />
-      </div>
+      </div>}
+      {(!solid || custom) && <>
+        <div className="hands">
+          <span className="hand left" />
+          <span className="hand right" />
+        </div>
+        <div className="booth-desk">
+          <span className="jog a" />
+          <span className="booth-name">NQ DJ</span>
+          <span className="jog b" />
+        </div>
+      </>}
       {barsToMix != null && barsToMix > 0 && barsToMix <= 8 && (
         <div className="drop-pulse mono">DROP IN {Math.ceil(barsToMix)} BARS</div>
       )}

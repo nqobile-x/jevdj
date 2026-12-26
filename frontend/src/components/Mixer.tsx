@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { onFrame } from "../frames";
 import type { LockState } from "../audio/beatlock";
 import { KILL_DB, type Deck } from "../audio/deck";
 import { SAMPLER_MODES, SOUND_PADS, type Soundboard } from "../audio/soundboard";
@@ -36,18 +37,10 @@ function readAuto(d: Deck): AutoView {
 function useAutoView(deck: Deck): AutoView {
   const [v, setV] = useState<AutoView>(() => readAuto(deck));
   useEffect(() => {
-    let raf = 0;
-    let last = 0;
-    const loop = (t: number) => {
-      if (t - last > 33) {
-        last = t;
-        const n = readAuto(deck);
-        setV((o) => (JSON.stringify(o) === JSON.stringify(n) ? o : n));
-      }
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return onFrame(() => {
+      const n = readAuto(deck);
+      setV((o) => (JSON.stringify(o) === JSON.stringify(n) ? o : n));
+    });
   }, [deck]);
   return v;
 }
@@ -98,20 +91,16 @@ function Channel({ deck, color, auto, automating }: { deck: Deck; color: string;
 function Meter({ level }: { level: () => number }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    let raf = 0;
     let shown = 0;
-    const loop = () => {
+    return onFrame(() => {
       const v = level();
-      shown = Math.max(v, shown * 0.92);
+      shown = Math.max(v, shown * 0.85);
       if (ref.current) {
         const dbfs = 20 * Math.log10(shown + 1e-6);
         ref.current.style.setProperty("--lvl", `${Math.max(0, Math.min(1, (dbfs + 48) / 48)) * 100}%`);
         ref.current.classList.toggle("clip", shown > 0.98);
       }
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    });
   }, [level]);
   return <div className="meter" ref={ref}><div className="meter-fill" /></div>;
 }
@@ -300,7 +289,7 @@ export function Mixer({ a, b, crossfader, onCrossfader, level, mixProgress, lock
               onClick={() => soundboard.trigger(p.id, "user")}
               title={p.tip}
             >
-              <span className="sb-key">{p.key}</span>
+              <span className="sb-key">{p.key.toUpperCase()}</span>
               <span className="sb-lbl">{p.short}</span>
             </button>
           ))}

@@ -19,7 +19,7 @@ import json
 import threading
 from typing import Any, Iterable
 
-from app.db import PRIOR_NOTES
+from app.db import PRIOR_NOTES, TAPE_NOTE
 
 from app.brain import genres
 
@@ -49,6 +49,7 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
 _PARAMS_KEY = "evolved_params"
 _PARAMS_BASE_KEY = "evolved_params_baseline"
 _EARS_STATS_KEY = "ears_stats"
+_TAPES_KEY = "learned_tapes"
 
 _check_lock = threading.Lock()  # one window closes at a time
 
@@ -100,7 +101,7 @@ def learned_for(db: Any, incoming: dict[str, Any] | None) -> tuple[dict[str, dic
     learned = blend(overall, bonus_table((r["style"], r["value"]) for r in fam_rows))
     if mode(db) == "cautious":
         return learned, EXPLORE["cautious"]
-    scored = [r for r in fam_rows if r.get("note") not in PRIOR_NOTES]
+    scored = [r for r in fam_rows if r.get("note") not in (*PRIOR_NOTES, TAPE_NOTE)]
     return learned, EXPLORE["learning" if len(scored) < STEADY_AFTER else "steady"]
 
 
@@ -316,6 +317,42 @@ def learn_from_ears(
     return {"genre": fam, "params": updated, "adjustments": adjustments, "ears": public_stats}
 
 
+def learn_from_tape(db: Any, set_id: int | None, tape: dict[str, Any]) -> dict[str, Any]:
+    """The listener handed back a recording: rate every move on it as a hit in its genre and pull the
+    feel (blend length, bass swap, echo) halfway toward how it was mixed. Each recording counts once,
+    and because the listener chose it, a self-check never rolls it back."""
+    from app.brain import rules
+
+    done = json.loads(db.get_setting(_TAPES_KEY) or "[]")
+    if tape["id"] in done:
+        return {"mixes": 0, "styles": [], "already": True}
+    by_name = {((t.get("title") or "").lower(), (t.get("artist") or "").lower()): t["id"] for t in db.list_tracks()}
+    by_genre: dict[str, int] = {}
+    for t in db.list_tracks():
+        by_genre.setdefault(genres.family(t), t["id"])
+    styles: list[str] = []
+    for m in tape["mixes"]:
+        if m["style"] not in rules.TRANSITION_BARS:
+            continue
+        fam = genres.family({"genre": m.get("genre")})
+        # A rating learns its genre from a track: this one, or any of the same genre if it has been cleared.
+        tid = by_name.get(((m.get("title") or "").lower(), (m.get("artist") or "").lower())) or (by_genre.get(fam) if fam else None)
+        db.add_feedback(set_id, "transition", 1.0, m["style"], tid, TAPE_NOTE)
+        styles.append(m["style"])
+    if not styles:
+        return {"mixes": 0, "styles": [], "already": False}
+    with _check_lock:
+        for key in (_PARAMS_KEY, _PARAMS_BASE_KEY):  # the baseline too, so a rollback keeps the lesson
+            stored = _load_params_map(db, key)
+            for fam, want in (tape.get("params") or {}).items():
+                if fam in genres.PROFILES:
+                    cur, goal = stored.get(fam) or params_for(db, family=fam), clamp_params(want)
+                    stored[fam] = clamp_params({k: (cur[k] + goal[k]) / 2 for k in goal})
+            db.set_setting(key, json.dumps(stored))
+        db.set_setting(_TAPES_KEY, json.dumps((done + [tape["id"]])[-500:]))
+    return {"mixes": len(styles), "styles": sorted(set(styles), key=lambda s: -styles.count(s)), "already": False}
+
+
 def self_check(db: Any) -> dict[str, Any] | None:
     """Close a window once WINDOW mixes have been scored: keep what it learned, or roll it back.
     The window is bounded by feedback ids, so a rating that lands while it closes waits for the next one."""
@@ -343,7 +380,7 @@ def status(db: Any) -> dict[str, Any]:
     rows = db.transition_signals()
     by_fam: dict[str, list[tuple[str, float]]] = {}
     for r in rows:
-        if r.get("note") in PRIOR_NOTES:
+        if r.get("note") in (*PRIOR_NOTES, TAPE_NOTE):
             continue
         fam = family_of(r)
         if fam:

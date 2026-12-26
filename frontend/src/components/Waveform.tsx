@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { onFrame } from "../frames";
 import WaveSurfer from "wavesurfer.js";
 import RegionsPlugin from "wavesurfer.js/dist/plugins/regions.esm.js";
 import type { Deck } from "../audio/deck";
@@ -137,18 +138,14 @@ export function Waveform({ deck, color, zoomed = false, mixOut = null, mixIn = n
 
   // Follow the deck clock.
   useEffect(() => {
-    let raf = 0;
-    const loop = () => {
+    return onFrame(() => {
       const w = ws.current;
       if (w && st.duration) {
         const pos = deck.position();
         w.setTime(pos);
         if (zoomed && el.current) w.setScroll(Math.max(0, pos * pxPerSec - el.current.clientWidth / 2));
       }
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    }, zoomed ? 60 : 10);
   }, [deck, zoomed, pxPerSec, st.duration]);
 
   return (

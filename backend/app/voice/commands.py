@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import random
 import re
+import unicodedata
 from typing import Any
 
 from app.brain import genres, moods, rules
@@ -46,6 +47,9 @@ REPLIES: dict[str, list[str]] = {
     "adlib": ["Say less{c}. Dropping a vocal ad-lib from the track.", "Yebo{c}, listen to this ad-lib.",
               "On it{c}. Live vocal chop coming in."],
     "play_track": ["Good ear{c}. {title} coming in.", "{title}? Lekker choice{c}. Mixing it in.", "You got it{c}: {title}."],
+    "station": ["Say less{c}. Digging up {query} now, new stuff included.",
+                "{query}? Good call{c}. Pulling their records and a few that sit right next to them.",
+                "On it{c}. {query} coming up, give me a second to dig."],
     "not_found": ["Eish{c}, I can't find {query} in the crate. Add it and ask me again.",
                   "Nothing like {query} in the crate yet{c}."],
     "now_playing": ["That's {title}{by}{c}.", "You're hearing {title}{by}{c}."],
@@ -127,6 +131,16 @@ def _tokens(text: str) -> list[str]:
     return [t for t in re.split(r"[^\w&]+", _norm(text)) if t and t not in STOP_WORDS]
 
 
+def name_key(text: str) -> str:
+    """One spelling for a name: "party next door" = PARTYNEXTDOOR, "beyonce" = Beyoncé."""
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text.casefold()) if ch.isalnum())
+
+
+def _as_name(q: str) -> str:
+    """People type "john legend"; the DJ says and shows John Legend."""
+    return q.title() if q != "that" and q == q.lower() else q
+
+
 def find_track(query: str, tracks: list[Track], current_id: int | None = None) -> Track | None:
     """Best library match for a spoken request: title / artist words first, then genre."""
     want = _tokens(query)
@@ -158,6 +172,69 @@ def find_track(query: str, tracks: list[Track], current_id: int | None = None) -
         if score > best_score + 1e-9 or fit > best_fit:
             best, best_score, best_fit = t, score, fit
     return best if best_score >= 0.5 else None
+
+
+_ASK = re.compile(
+    r"^(?:(?:hey|yo|ok|okay|please|nq|dj|can you|could you|will you|just|now|then)\s+)*"
+    r"(?:play|put on|queue(?: up)?|i want to hear|i wanna hear|let me hear|give me|mix in)\s+(?:me\s+|us\s+)?(.+)$")
+_ASK_LEAD = re.compile(
+    r"^(?:(?:some|more|a|the|any)\s+)*(?:(?:new\s+|latest\s+)?(?:songs?|tracks?|music|tunes?|something|anything|stuff)\s+(?:by|from)\s+|by\s+)?")
+_ASK_TAIL = re.compile(r"\s+(?:please|for me|for us|right now|now|songs?|tracks?|music|next)$")
+# "play" followed by one of these is a booth command or an open request, not a name.
+_NOT_A_NAME = re.compile(
+    r"^(?:it|this|that|these|those|something|anything|whatever|music|songs?|tracks?|tunes?|again|next|another|more|less|"
+    r"louder|softer|faster|slower|on|the next|next one|a sample|samples?|ad ?-?libs?|hits|bangers?|mix|a mix|my \w+|"
+    r"album\b.*|(?:something|anything|another|next|more|sample|song sample)\b.*|energy|vibes?|recap|"
+    r"(?:it|this|that)(?: (?:one|song|track|tune))?(?: (?:again|back|now))?|(?:last|same|first) (?:one|song|track|tune)(?: again)?)$")
+# "give me a minute" asks for a thing, not a record.
+_GIVE_ME_A = re.compile(r"\bgive (?:me|us)\s+(?:an?|your|my)\s")
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _norm(text))
+
+
+def wanted_name(t: str) -> str | None:
+    """The artist or song in "play party next door", or None when it is not a request by name."""
+    m = _ASK.match(t)
+    if not m or _GIVE_ME_A.search(t):
+        return None
+    name = _ASK_LEAD.sub("", m.group(1).strip(), count=1).strip()
+    if len(name.split()) > 1 and not _has(name, "next door"):
+        name = _ASK_TAIL.sub("", name).strip()
+    if len(name) < 2 or _NOT_A_NAME.match(name):
+        return None
+    fam = genres.genre_in_text(name)
+    if fam and (name == fam or genres.profile_for_genre(name) and len(name.split()) <= 2):
+        return None  # "play some amapiano" is a direction, not a name
+    if any(name in words for words in VIBE_WORDS.values()):
+        return None
+    return name
+
+
+def request(query: str, tracks: list[Track], current: Track | None = None) -> dict[str, Any]:
+    """Play what was asked for by name. A song we have: play_track. An artist, or anything we do not
+    have: station, which finds their music (new included) instead of settling for a wrong match."""
+    want = _tokens(query) or _norm(query).split()
+    key = _squash(query)
+    if current and key and key == _squash(current.get("title") or ""):
+        return {"action": "not_found", "query": query.strip()}  # it is already playing
+    usable = [t for t in tracks if not t.get("error") and t.get("id") != (current or {}).get("id")]
+    if len(key) >= 3 and any(key == _squash(a) for t in usable
+                             for a in re.split(r",|&| x | feat\.? | ft\.? ", _norm(t.get("artist") or "") + ",")):
+        return {"action": "station", "query": query.strip()}
+    full = []
+    for t in usable:
+        title = _norm(t.get("title") or "")
+        words = set(_tokens(title)) | set(_tokens(t.get("artist") or ""))
+        in_title = any(w in _tokens(title) for w in want) or (len(key) >= 4 and key in _squash(title))
+        if in_title and (all(w in words for w in want) or (len(key) >= 4 and key in _squash(title))):
+            full.append(t)
+    hit = find_track(query, full, (current or {}).get("id")) or (full[0] if full else None)
+    if hit:
+        return {"action": "play_track", "track_id": hit["id"], "title": hit.get("title") or "that one",
+                "artist": hit.get("artist") or ""}
+    return {"action": "station", "query": query.strip()}
 
 
 def _sampler_mode(text: str) -> str:
@@ -221,7 +298,8 @@ def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[
         return {"action": "sample_now"}
     if _has(t, "auto off", "stop auto", "manual mode", "i'll mix", "let me mix", "take over"):
         return {"action": "auto_off"}
-    if _has(t, "wheel up", "reload", "pull it up", "run it back", "rewind that"):
+    if _has(t, "wheel up", "reload", "pull it up", "run it back", "rewind that",
+               "play that again", "play it again", "play this again", "play that song again", "play this song again"):
         return {"action": "reload"}
     if _has(t, "roulette", "spin the wheel", "vibe roulette", "challenge me"):
         return {"action": "roulette"}
@@ -251,6 +329,9 @@ def parse(text: str, tracks: list[Track], current: Track | None = None) -> dict[
     if m_alb:
         return {"action": "play_album", "query": m_alb.group(1).strip(),
                 "mode": "party" if _has(t, "party", "talk") else "purist"}
+    name = wanted_name(t)
+    if name:
+        return request(name, tracks, current)
     if _has(t, "auto on", "start auto", "auto mode", "take the decks", "you mix", "start the set", "start the mix",
             "start mixing", "start the party", "let's go", "lets go"):
         return {"action": "auto_on"}
@@ -405,7 +486,7 @@ def reply(cmd: dict[str, Any], listener: str = "", rng: random.Random | None = N
     return pick.format(
         c=f", {listener}" if listener else "",
         title=spoken_title(cmd.get("title")) or "that one", by=f" by {artist}" if artist else "", name=cmd.get("name", listener),
-        query=cmd.get("query", "that"), vibe_line=VIBE_LINES.get(cmd.get("vibe", ""), "On it"),
+        query=_as_name(cmd.get("query", "that")), vibe_line=VIBE_LINES.get(cmd.get("vibe", ""), "On it"),
         shape=cmd.get("shape", "auto"), mode=cmd.get("mode", "auto"), mix_style=cmd.get("mix_style", "sample"),
         genre=cmd.get("genre", "that"), reason=cmd.get("reason") or "it fit the key, the tempo and the energy",
         minutes=cmd.get("minutes", 0), played=cmd.get("played", 0), recap=cmd.get("text") or "Nothing to recap yet, we are just getting started.",

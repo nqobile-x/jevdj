@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { onFrame } from "../frames";
 import { api } from "../api";
 import type { AutoState } from "../audio/autodj";
 import type { Deck } from "../audio/deck";
@@ -42,9 +43,10 @@ const QUALITIES: { q: VideoQuality; label: string; tip: string }[] = [
 
 const PREF_Q = "nqdj.videoQuality";
 const PREF_DJ = "nqdj.videoDjCam";
-const PREF_OFFSETS = "nqdj.videoOffsets";
+const PREF_OFFSETS = "nqdj.videoNudges"; // per track and video; replaces videoOffsets from before sound matching
 const CAPTION_MS = 7000;
 const TITLE_MS = 8000;
+const DEMO_MS = 1800; // how long a pressed FX button shows its effect
 
 function fxForAudioStyle(style?: TransitionStyle | null): Fx {
   if (!style) return "fade";
@@ -67,6 +69,15 @@ const smooth = (x: number) => { const t = clamp(x, 0, 1); return t * t * (3 - 2 
 function loadOffsets(): Record<string, number> {
   try { return JSON.parse(localStorage.getItem(PREF_OFFSETS) || "{}") as Record<string, number>; } catch { return {}; }
 }
+
+/** Where the song sits in its video right now (the server matched them by sound). */
+function matchedOffset(st: VideoStatus | null, pos: number): number {
+  let off = 0;
+  for (const [from, o] of st?.sync ?? []) if (from === 0 || pos >= from) off = o;
+  return off;
+}
+
+const nudgeKey = (st: VideoStatus | null) => (st ? `${st.track_id}:${st.video_id ?? ""}` : "");
 
 /** One deck's picture. Holds the current video and quietly preloads an HD copy, swapping only once it can play. */
 function DeckVideo({ url, register, onDims }: {
@@ -132,6 +143,7 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
 
   const trackAId = decks.A.track?.id ?? null;
   const trackBId = decks.B.track?.id ?? null;
+  const demo = useRef<{ fx: Fx; at: number } | null>(null); // a pressed FX button plays once, right away
   const activeFx: Fx = fxMode === "auto" ? fxForAudioStyle(auto.plan?.style) : fxMode;
 
   // Everything the frame loop reads lives in a ref, so the loop never restarts and React never re-renders per frame.
@@ -197,8 +209,8 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
 
   // The frame loop: blend, beat FX, audio-locked sync, visualizer. Writes straight to the DOM.
   useEffect(() => {
-    let raf = 0;
     let shownMix = 0; // smoothed 0 = A .. 1 = B (AutoDJ reports progress every 100 ms: we glide between)
+    const inVideo: Record<DeckId, boolean> = { A: true, B: true }; // the song is at a part the video has
     let established: DeckId = "A"; // the deck the picture is resting on; the other one comes in over it
     let bassSmooth = 0;
     let bassAvg = 0;
@@ -280,9 +292,19 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
       if (Math.abs(target - shownMix) < 0.002) shownMix = target;
       if (shownMix <= 0.01) established = "A";
       else if (shownMix >= 0.99) established = "B";
-      const top: DeckId = established === "A" ? "B" : "A";
-      const base: DeckId = established;
-      const w = top === "B" ? shownMix : 1 - shownMix; // how far the incoming deck has come in
+      let top: DeckId = established === "A" ? "B" : "A";
+      let base: DeckId = established;
+      let w = top === "B" ? shownMix : 1 - shownMix; // how far the incoming deck has come in
+      // A pressed FX button brings the current picture back in with that effect. A real blend always wins.
+      if (demo.current && (now - demo.current.at > DEMO_MS || (w > 0.01 && w < 0.99))) {
+        demo.current = null;
+        cutAt = crossedAt = null;
+      }
+      const demoFx = demo.current?.fx ?? null;
+      if (demoFx) {
+        [top, base] = [base, top];
+        w = clamp((now - demo.current!.at) / DEMO_MS, 0, 1);
+      }
 
       // 2) Bass energy, and a kick detector for beat-landed cuts.
       if (bins.length !== engine.analyser.frequencyBinCount) bins = new Uint8Array(engine.analyser.frequencyBinCount);
@@ -297,16 +319,19 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
 
       // 3) Keep every video locked to its deck's audio.
       for (const id of ["A", "B"] as DeckId[]) {
-        const tid = id === "A" ? L.trackAId : L.trackBId;
-        const off = tid != null ? L.offsets[String(tid)] ?? 0 : 0;
+        const st = L.vStatus[id];
+        const off = matchedOffset(st, decks[id].position()) + (L.offsets[nudgeKey(st)] ?? 0);
+        const el = els.current[id].main;
+        const at = decks[id].position() + off;
+        inVideo[id] = at >= -0.05 && (!el || !(el.duration > 0) || at <= el.duration);
         sync(decks[id], els.current[id].main, off);
         sync(decks[id], els.current[id].pending, off);
       }
 
       // 4) Blend the two layers. The incoming deck always sits on top, so nothing dips to grey.
-      const fx = L.activeFx;
+      const fx = demoFx ?? L.activeFx;
       const k = L.fxIntensity;
-      const hasVid = (id: DeckId) => !!L.vStatus[id]?.ready;
+      const hasVid = (id: DeckId) => !!L.vStatus[id]?.ready && inVideo[id]; // else the visualizer
       const zoomBeat = 1 + bassSmooth * 0.04 * k;
       const topEl = layers.current[top];
       const baseEl = layers.current[base];
@@ -384,7 +409,7 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
         topClip = w >= 0.99 ? "none" : `polygon(evenodd, ${pts.join(", ")})`;
       }
       // An incoming deck with no video shows the visualizer: fade the outgoing picture away instead.
-      const baseOpacity = hasVid(top) ? 1 : 1 - smooth(w);
+      const baseOpacity = demoFx ? 0 : hasVid(top) ? 1 : 1 - smooth(w); // the demo plays over the visualizer
 
       if (topEl) {
         topEl.style.zIndex = "2";
@@ -412,22 +437,25 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
 
       // 5) Visualizer under the videos when a deck has none.
       const dominant: DeckId = shownMix > 0.5 ? "B" : "A";
-      if (!hasVid(dominant) || !hasVid(top)) drawVisualizer(now, bassSmooth, shownMix);
+      if (demoFx || !hasVid(dominant) || !hasVid(top)) drawVisualizer(now, bassSmooth, shownMix);
 
-      raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return onFrame(tick, 60);
   }, [decks, engine]);
 
+  const pressFx = (id: VideoFxMode) => {
+    setFxMode(id);
+    demo.current = { fx: id === "auto" ? fxForAudioStyle(auto.plan?.style) : id, at: performance.now() };
+  };
+
   const nudge = (id: DeckId, delta: number) => {
-    const tid = id === "A" ? trackAId : trackBId;
-    if (tid == null) return;
+    const key = nudgeKey(vStatus[id]);
+    if (!key) return;
     setOffsets((o) => {
-      const v = Math.round(((o[String(tid)] ?? 0) + delta) * 100) / 100;
+      const v = Math.round(((o[key] ?? 0) + delta) * 100) / 100;
       const next = { ...o };
-      if (Math.abs(v) < 0.001) delete next[String(tid)];
-      else next[String(tid)] = clamp(v, -30, 30);
+      if (Math.abs(v) < 0.001) delete next[key];
+      else next[key] = clamp(v, -30, 30);
       return next;
     });
   };
@@ -455,7 +483,7 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
 
   const next = auto.next?.track;
   const upNext = next && auto.barsToMix !== null && auto.barsToMix <= 16 && auto.status !== "mixing" ? next : null;
-  const offsetOf = (tid: number | null) => (tid != null ? offsets[String(tid)] ?? 0 : 0);
+  const offsetOf = (id: DeckId) => offsets[nudgeKey(vStatus[id])] ?? 0;
 
   return (
     <section className={`video-stage panel ${cinema ? "cinema" : ""}`}>
@@ -527,13 +555,12 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
         <div className="video-monitors">
           {(["A", "B"] as DeckId[]).map((id) => {
             const b = badge(id);
-            const tid = id === "A" ? trackAId : trackBId;
-            const off = offsetOf(tid);
+            const off = offsetOf(id);
             return (
               <span key={id} className="v-deck">
                 <span className={`v-badge ${b.cls}`}>DECK {id}: {b.text}</span>
                 {vStatus[id]?.ready && (
-                  <span className="v-sync" title="Video sync: nudge the picture if the music video runs ahead or behind the audio. Saved per track.">
+                  <span className="v-sync" title="Matched to the song by sound. Nudge the picture if it still runs ahead or behind. Saved per video.">
                     <button type="button" className="btn tiny" onClick={() => nudge(id, -0.25)} aria-label={`Deck ${id} video earlier`}>-</button>
                     <span className="mono small">{off === 0 ? "SYNC" : `${off > 0 ? "+" : ""}${off.toFixed(2)}s`}</span>
                     <button type="button" className="btn tiny" onClick={() => nudge(id, 0.25)} aria-label={`Deck ${id} video later`}>+</button>
@@ -565,7 +592,8 @@ export function VideoStage({ decks, engine, auto, crossfader, videoReadyTick, dj
 
         <div className="seg" role="group" aria-label="Video transition FX">
           {FX_MODES.map((m) => (
-            <button key={m.id} type="button" className={`seg-btn ${fxMode === m.id ? "on" : ""}`} title={m.tip} onClick={() => setFxMode(m.id)}>
+            <button key={m.id} type="button" className={`seg-btn ${fxMode === m.id ? "on" : ""}`} title={`${m.tip}. Press to see it now; it also plays in the next mix`}
+              aria-pressed={fxMode === m.id} onClick={() => pressFx(m.id)}>
               {m.label}
             </button>
           ))}

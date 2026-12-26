@@ -1,12 +1,17 @@
 import type {
-  AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, GenreMasteryReport, Health, MixCraftReport, HistoryRow, LearnedStyle, MixStyle, MoodOption, MoodOptions, MoodStartResult, MoodStatus, NextChoiceCard, NextResponse, OnlineCollection, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TasteSuggestions, TrackDetail, TrackSummary, TransitionPlan, Vibe, VideoStatus, VoiceLine,
+  AdlibClip, PadClip, AlbumGroup, AlbumSessionStatus, BoothMomentum, ChatMessage, CrateProfile, Decision, DJPersona, EvolutionStatus, Flair, GenreMasteryReport, Health, Mashup, MixCraftReport, HistoryRow, LearnedStyle, MixStyle, MoodOption, MoodOptions, MoodStartResult, MoodStatus, NextChoiceCard, NextResponse, OnlineCollection, OrderShape, OrderStatus, ProactiveReply, QueueTuner, RadioStatus, RouletteResult, SamplerBankItem, SamplerMode, ServerEvent, SessionPreset, SongSamplePick, TasteDNA, TasteSuggestions, TrackDetail, TrackSummary, TransitionPlan, Vibe, VideoStatus, VoiceLine,
 } from "./types";
+
+import type { MixTape } from "./audio/recorder";
 
 export const API = "/api";
 
 /** What NQ DJ understood from a typed / spoken request, and its answer. */
 export interface CommandResult {
   action: string;
+  query?: string;
+  /** Resolves when the DJ has finished saying the answer. */
+  spoken?: Promise<void>;
   heard: string;
   reply: VoiceLine;
   track_id?: number;
@@ -102,6 +107,12 @@ export const api = {
   track: (id: number) => req<TrackDetail>(`/library/${id}`),
   deleteTrack: (trackId: number) => req<{ ok: boolean; deleted_id: number; count: number }>(`/library/${trackId}`, { method: "DELETE" }),
   scan: (force = false) => post<{ started: boolean; files: number }>("/library/scan", { force }),
+  /** Another song's voice over this one, landing between two bars. Poll mashupStatus until it is ready. */
+  mashupPrepare: (id: number, after: number, before: number, avoid: number) => post<Mashup>(`/mashup/${id}/prepare?after=${after}&before=${before}&avoid=${avoid}`),
+  mashupStatus: (id: number) => req<Mashup>(`/mashup/${id}`),
+  padKit: () => req<{ fl: boolean; pads: Record<string, PadClip[]> }>("/pads"),
+  adlibsPrepare: (id: number) => post<{ status: "preparing" | "ready" | "none"; clips: AdlibClip[] }>(`/adlibs/${id}/prepare`),
+  adlibsStatus: (id: number) => req<{ status: "preparing" | "ready" | "none"; clips: AdlibClip[] }>(`/adlibs/${id}`),
   audioUrl: (id: number) => `${API}/audio/${id}`,
   startSet: (vibe: Vibe) => post<{ set_id: number; vibe: Vibe }>("/set/start", { vibe }),
   setVibe: (vibe: Vibe) => post("/set/vibe", { vibe }),
@@ -209,6 +220,14 @@ export const api = {
   resolveStreamCollection: (url: string) => req<OnlineCollection>(`/sources/stream/collection?url=${encodeURIComponent(url)}`),
   startCollectionMix: (body: { url: string; title?: string; artist?: string; kind?: "album" | "playlist"; auto_order?: boolean; shape?: OrderShape; start_index?: number }) =>
     post<{ radio: RadioStatus; first_track_id: number | null; title: string; artist: string; kind: string; track_count: number; order: OrderStatus }>("/radio/collection", body),
+  /** "Play some John Legend": a station of that artist, new music included. */
+  requestStation: (query: string) =>
+    post<{ radio: RadioStatus; first_track_id: number | null; order: OrderStatus; label: string; related: string[] }>("/radio/request", { query }),
+  /** Open the session on new music from the lanes this listener likes. */
+  startFresh: () =>
+    post<{ radio: RadioStatus; first_track_id: number | null; order: OrderStatus; seeds: string[] }>("/radio/fresh"),
+  tape: (since: number, until: number) => req<MixTape>(`/set/tape?since=${since}&until=${until}`),
+  learnTape: (tape: MixTape) => post<{ mixes: number; styles: string[]; already: boolean }>("/brain/learn-tape", tape),
   startForYouMix: () =>
     post<{ radio: RadioStatus; first_track_id: number | null; seeds: string[]; label: string; order: OrderStatus }>("/radio/for-you"),
   moodOptions: () => req<MoodOptions>("/mood/options"),
